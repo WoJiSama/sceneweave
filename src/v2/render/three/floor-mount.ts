@@ -5,6 +5,7 @@ import { createTerrainProvider, groundRain, hasNonZeroHeightfield, hasSpatialGro
 import { buildArchitectureSteps, type ArchitectureScene, type ThreeThemePack } from './architecture.js'
 import { onArchitectureDetail } from './architecture-details.js'
 import { cancelBuild, type BuildSteps } from './build-steps.js'
+import { buildThreeDecalLayer } from './decal-layer.js'
 import type { SurfaceTextureMode } from './engine.js'
 import { collectFloorLights, createProp, type LightSource } from './floor-lights.js'
 import type { LampShadows } from './lamp-shadows.js'
@@ -43,6 +44,7 @@ export interface ResidentFloor {
   tracker: ResourceTracker
   view: WorldViewV2
   surfaces: MountedSurfaces
+  decalLayer?: ReturnType<typeof buildThreeDecalLayer>
   props: Map<string, PropNode3D>
   trees: TreeWind
   treeShadow: TreeShadowDepth
@@ -190,6 +192,7 @@ export function* mountFloor(view: WorldViewV2, pack: ThreeThemePack, quality: Th
   const { tracker = new ResourceTracker(), interactive = false, meshes, lampShadows, query, queuePrograms, modelsPending, packs } = args
   const resolvePack = makePackResolver(pack, packs)
   let surfaces: MountedSurfaces | undefined
+  let decalLayer: ReturnType<typeof buildThreeDecalLayer> | undefined
   let batches: StaticPropBatches | undefined
   let overview: OverviewPropBatches | undefined
   let installed = false
@@ -242,6 +245,15 @@ export function* mountFloor(view: WorldViewV2, pack: ThreeThemePack, quality: Th
       }
     }
     const group = new THREE.Group().add(surfaces.terrain.group, surfaces.architecture.group)
+    if (view.decals?.length) {
+      const provider = surfaces.terrainProvider
+      decalLayer = buildThreeDecalLayer(view, {
+        sampleElevationMm: provider
+          ? (xMm, yMm) => provider.getGroundHeightAt(xMm / 1000, yMm / 1000) * 1000
+          : undefined,
+      })
+      group.add(decalLayer.group)
+    }
     const props = new Map<string, PropNode3D>()
     const staticBounds: StaticBounds | undefined = interactive && view.props.length >= largeViewPropCount ? new WeakMap() : undefined
     const trees = new TreeWind()
@@ -298,10 +310,11 @@ export function* mountFloor(view: WorldViewV2, pack: ThreeThemePack, quality: Th
       yield* batches.prepare()
     }
     installed = true
-    return { group, tracker, view, surfaces, props, trees, treeShadow, batches, overview, resourceScope, replacedProps,
+    return { group, tracker, view, surfaces, decalLayer, props, trees, treeShadow, batches, overview, resourceScope, replacedProps,
       staticBounds, grassPositions: undefined, propShadowBounds: knowsPropBounds ? propShadowBounds : undefined }
   } finally {
     if (!installed) {
+      decalLayer?.dispose()
       batches?.dispose()
       overview?.dispose()
       if (surfaces) {
@@ -325,7 +338,8 @@ export function* attachFloorLamps(lampShadows: LampShadows, surfaces: MountedSur
 }
 
 export function disposeFloor(layer: ResidentFloor, retire?: (tracker: ResourceTracker) => void) {
-  const { tracker, batches, overview, surfaces } = layer
+  const { tracker, batches, overview, surfaces, decalLayer } = layer
+  decalLayer?.dispose()
   batches.dispose(retire && tracker)
   overview?.dispose()
   surfaces.wallBatches.dispose(retire && surfaces.structureTracker)

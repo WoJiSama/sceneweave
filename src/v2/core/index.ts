@@ -20,6 +20,7 @@ export * from './audience.js'
 export { boundsOfPointsMm } from './assembly-geometry.js'
 export { onRingBoundary } from './spatial/privacy.js'
 export * from './map-labels.js'
+export * from './story-decals.js'
 export * from './commands.js'
 export { planDuplicateRoom, resolveDuplicateRoomOffsetMm, type DuplicateRoomOptions } from './room-copy.js'
 export {

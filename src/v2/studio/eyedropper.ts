@@ -1,5 +1,7 @@
 import {
+  DECAL_KIND_LABELS,
   getPackPropLabel,
+  type DecalKind,
   type DistrictV2,
   type FluidLiquidV2,
   type FluidSettingsV2,
@@ -166,6 +168,17 @@ export type EyedropperSample =
       kind: 'note'
       label: string
     }
+  | {
+      kind: 'decal'
+      label: string
+      decalKind: DecalKind
+      widthMm: number
+      depthMm: number
+      rotationDeg: number
+      opacity: number
+      tint?: string
+      visibility: Visibility
+    }
 
 function findDistrictForArea(
   view: WorldViewV2,
@@ -268,6 +281,14 @@ export function describeHit2D(
       if (!note) return { title: '注记', kindLabel: '注记' }
       const kindLabel = NOTE_KIND_LABELS[note.kind] ?? '注记'
       const title = note.title?.trim() || note.text.trim().slice(0, 24) || kindLabel
+      return { title, kindLabel }
+    }
+    case 'decal': {
+      const decal = view.decals?.find(item => item.id === hit.id)
+      if (!decal) return { title: '故事贴花', kindLabel: '贴花' }
+      const base = DECAL_KIND_LABELS[decal.kind] ?? '故事贴花'
+      const title = decal.label?.trim() || base
+      const kindLabel = decal.visibility === 'gm' && view.audience === 'gm' ? '私密贴花' : '贴花'
       return { title, kindLabel }
     }
     case 'privacyMask':
@@ -400,6 +421,22 @@ export function sampleEyedropperTarget(
         elevationMm: light.elevationMm,
         flicker: light.flicker ?? 0,
         visibility: light.visibility,
+      }
+    }
+    case 'decal': {
+      const decal = view.decals?.find(item => item.id === hit.id)
+      if (!decal) return null
+      const { title } = describeHit2D(view, hit, districts)
+      return {
+        kind: 'decal',
+        label: title,
+        decalKind: decal.kind,
+        widthMm: decal.widthMm,
+        depthMm: decal.depthMm,
+        rotationDeg: decal.rotationDeg,
+        opacity: decal.opacity,
+        ...(decal.tint !== undefined && { tint: decal.tint }),
+        visibility: decal.visibility,
       }
     }
     case 'note': {

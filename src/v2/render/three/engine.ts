@@ -64,6 +64,7 @@ import { LocalLights, type LocalLightSource } from './local-lights.js'
 import { attachFloorLamps, attachLampShadows, attachTree, disposeArchitecture, disposeFloor, largeShadowMapSpanMm,
   largeViewPropCount, mountArchitecture, mountFloor, mountSurfaces, playableBounds, type MountedArchitecture,
   type MountedSurfaces, type ResidentFloor } from './floor-mount.js'
+import { buildThreeDecalLayer } from './decal-layer.js'
 import { mountSurfaceDetails, surfaceVisuals } from './surface-visuals.js'
 import { attachSurfaceDetail, setSurfaceDetailFrame, setSurfaceDetailWater } from './surface-detail.js'
 import { SceneAirEffects } from './air-effects.js'
@@ -1803,9 +1804,26 @@ export class SceneweaveThreeEngine {
     if (!interactive && this.refinement) this.refineTerrain(true)
     if (sameVisuals && old === view && (this.mounted?.view === view || options?.spatial)) return
     if (sameVisuals && old && this.mounted && samePlacementScope(this.mounted.view, view) &&
-        sameJsonValue({ ...old, notes: view.notes, floor: { ...old.floor,
+        sameJsonValue({ ...old, notes: view.notes, decals: view.decals, floor: { ...old.floor,
           underlay: view.floor.underlay, environmentPaint: view.floor.environmentPaint } }, view)) {
       this.mounted.view = this.layerView = view
+      if (!sameJsonValue(old.decals, view.decals)) {
+        if (this.mounted.decalLayer) {
+          this.mounted.group.remove(this.mounted.decalLayer.group)
+          this.mounted.decalLayer.dispose()
+          this.mounted.decalLayer = undefined
+        }
+        if (view.decals?.length) {
+          const provider = this.mounted.surfaces.terrainProvider
+          const nextDecals = buildThreeDecalLayer(view, {
+            sampleElevationMm: provider
+              ? (xMm, yMm) => provider.getGroundHeightAt(xMm / 1000, yMm / 1000) * 1000
+              : undefined,
+          })
+          this.mounted.decalLayer = nextDecals
+          this.mounted.group.add(nextDecals.group)
+        }
+      }
       if (!sameJsonValue(old.floor.environmentPaint, view.floor.environmentPaint)) this.configurePaint(this.mounted, view.environment)
       this.syncLayers()
       this.renderFrame()

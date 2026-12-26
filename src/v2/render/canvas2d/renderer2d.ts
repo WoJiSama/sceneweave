@@ -1,7 +1,7 @@
 import { bridgeRailIds, CARTOGRAPHY_STYLES, cartographyHash, effectiveFluidBridgeProfile, getTacticalGrid, getTokenFootprintMm, hexCellCenterMm, hexCellCornersMm, isLayerHidden, isLayerLocked, measurePathDeckMm, projectFluidCenterlineMm,
   pointInPolygonMm, pointInResolvedMask, pointInWaterPolygon, projectEditorView, propFixtureGlow, propGlowPoint, propRotationAxes, resolveCartographyStyleId, resolveEntityPackId, resolveMapStylePresetId, resolveVisuals, themePlanAppearance, transformPropSightlinesToWorldMm, withFloorHeightfield } from '@sceneweave/core'
 import type {
-  ArtStyle2D, BoundsMm, CartographyStyleId, DerivedJunctionV2, DetailMode2D, EmbeddedAssetV2, Id, MaterialCategory, NaturalSurfaceStrokeV2, OpeningV2, PathSectionMm, PathV2, PointMm,
+  ArtStyle2D, BoundsMm, CartographyStyleId, DecalKind, DecalV2, DerivedJunctionV2, DetailMode2D, EmbeddedAssetV2, Id, MapLetteringStyle, MaterialCategory, NaturalSurfaceStrokeV2, OpeningV2, PathSectionMm, PathV2, PointMm,
   PropCategory, PropGlowV2, PropV2, ResolvedMaskPolygonV2, SurfaceAssetRefV2, SurfaceTones, TacticalGridV2, TerrainAreaV2, TerrainHeightfieldV2, WallV2, WorldViewV2,
 } from '@sceneweave/core'
 import { bindGeologyToView, geologyForView, groundWind, localEnvironment, daylightTime, lightReach, windowLights, decodeHeightfieldRle, hasNonZeroHeightfield, isWindTree, mapLight, projectRoadEndsMm, roadLandingsMm, sampleHeightfieldNormal, terrainAreaOrder, townPavingMm,
@@ -10,6 +10,8 @@ import { paintEnvironment, planEnvironment } from './environment-paint.js'
 import { drawMapLabels } from './map-labels.js'
 import { drawEnclosures2D, drawSpatialGround } from './spatial-paint.js'
 import { drawCavernExteriorRim2D, drawCavernMouthOpening2D, drawCavernWallSegment2D, drawSubterraneanBackdrop2D } from './cavern-paint.js'
+import { drawStoryDecal2D, drawStoryDecals2D } from './story-decals-paint.js'
+import { drawCurvedMapText2D, drawEncounterPin2D, drawStyledFreeLabel2D } from './curved-lettering.js'
 import type { MapLabelMode } from '@sceneweave/core'
 import { drawBuildingAttachments2D, drawBuildingFacade2D, drawBuildingRoofPattern2D, getBuildingDetails2D } from './building-appearance.js'
 import { getIllustratedPropSprite, hasIllustratedPropSprite } from './cartography-sprites.js'
@@ -101,6 +103,22 @@ export type PreviewOverlay2D = (
     radiusMm: number
     pointsMm: readonly PointMm[]
     stamps?: readonly PropAppearance2D[]
+  }
+  decalStamp?: {
+    kind: DecalKind
+    positionMm: PointMm
+    widthMm: number
+    depthMm: number
+    rotationDeg: number
+    opacity: number
+    tint?: string
+    seed: number
+  }
+  curvedLabelDraft?: {
+    pointsMm: PointMm[]
+    text: string
+    labelStyle: MapLetteringStyle
+    fontScale?: number
   }
 }
 
@@ -246,6 +264,7 @@ type PositionedReplacements = {
   props: PreviewReplacements<PropV2>
   lights: PreviewReplacements<WorldViewV2['lights'][number]>
   notes: PreviewReplacements<WorldViewV2['notes'][number]>
+  decals?: PreviewReplacements<DecalV2>
 }
 
 export interface TextureCache2D {
@@ -1999,7 +2018,9 @@ export const queryPaths = spatialQuery<PathV2>(path => boundsOfPlanPoints(path.c
   path.kind === 'road' || (path.kind === 'bridge' && !path.railing) ? path.widthMm / 2 : path.widthMm))
 export const queryWalls = spatialQuery<WallV2>(wall => boundsOfPlanPoints([wall.startMm, wall.endMm],
   wall.thicknessMm / 2 + wall.openings.reduce((width, opening) => Math.max(width, opening.widthMm), 0)))
-export const queryNotes = spatialQuery<WorldViewV2['notes'][number]>(note => pointBounds(note.positionMm))
+export const queryNotes = spatialQuery<WorldViewV2['notes'][number]>(note =>
+  note.curvePointsMm?.length ? boundsOfPlanPoints([note.positionMm, ...note.curvePointsMm]) : pointBounds(note.positionMm))
+export const queryDecals = spatialQuery<DecalV2>(decal => pointBounds(decal.positionMm, Math.hypot(decal.widthMm, decal.depthMm) / 2))
 export const queryLights = spatialQuery<WorldViewV2['lights'][number]>(light => pointBounds(light.positionMm, light.radiusMm))
 const queryMasks = spatialQuery<ResolvedMaskPolygonV2>(mask => boundsOfPlanPoints(mask.outerMm))
 const propsByView = new WeakMap<readonly PropV2[], ReadonlySet<Id>>()
@@ -3046,6 +3067,7 @@ function drawNotes(ctx: Context, view: WorldViewV2, masks: readonly ResolvedMask
   const notes = queryWithReplacements(queryNotes, view.notes, visible, 120 * pixel, 0, replacements?.notes)
   if (!notes.length) return
   const c = palettes[view.environment.artStyle2D]
+  const styleId = resolveCartographyStyleId(view.packId, view.environment.artStyle2D)
   ctx.save()
   if (view.audience === 'player') {
     // Intersect the visible complement of each mask so labels cannot draw over opaque coverage.
@@ -3059,8 +3081,16 @@ function drawNotes(ctx: Context, view: WorldViewV2, masks: readonly ResolvedMask
   }
   for (const note of notes) {
     if (maskedForPlayer(view, note.positionMm)) continue
-    const { x, y } = note.positionMm
     const selected = selectedIds.has(note.id)
+    if (note.pinNumber !== undefined) {
+      drawEncounterPin2D(ctx, note, styleId, pixel, selected)
+      continue
+    }
+    if (note.kind === 'label' && (note.curvePointsMm?.length || note.labelStyle || note.fontScale)) {
+      drawStyledFreeLabel2D(ctx, note, styleId, pixel, selected)
+      continue
+    }
+    const { x, y } = note.positionMm
     const fill = note.visibility === 'gm' || selected ? SELECTION : c.paper
     if (selected) {
       circle(ctx, x, y, 10 * pixel)
@@ -3367,7 +3397,7 @@ function drawHandles(ctx: Context, handles: readonly SelectionHandle2D[], surfac
   }
 }
 
-function drawPreview(ctx: Context, preview: PreviewOverlay2D, style: ArtStyle2D, pixel: number, grid: TacticalGridV2,
+function drawPreview(ctx: Context, preview: PreviewOverlay2D, style: ArtStyle2D, styleId: CartographyStyleId, pixel: number, grid: TacticalGridV2,
   texture: (id: Id | undefined, token?: boolean) => Artwork | undefined, docPackId: string, onPaper: boolean): void {
   const ink = onPaper ? PAPER_GUIDE : '#adf1e4'
   let label: { position: PointMm; text: string } | undefined
@@ -3591,6 +3621,45 @@ function drawPreview(ctx: Context, preview: PreviewOverlay2D, style: ArtStyle2D,
     }
   }
   ctx.setLineDash([])
+  if (preview.decalStamp) {
+    const stamp = preview.decalStamp
+    ctx.save()
+    ctx.globalAlpha = 0.72
+    drawStoryDecal2D(ctx, {
+      id: '__preview-decal__',
+      floorId: '',
+      kind: stamp.kind,
+      positionMm: stamp.positionMm,
+      widthMm: stamp.widthMm,
+      depthMm: stamp.depthMm,
+      rotationDeg: stamp.rotationDeg,
+      opacity: stamp.opacity,
+      tint: stamp.tint,
+      seed: stamp.seed,
+      visibility: 'public',
+    }, styleId, pixel, false)
+    ctx.restore()
+  }
+  if (preview.curvedLabelDraft && preview.curvedLabelDraft.pointsMm.length >= 2) {
+    const draft = preview.curvedLabelDraft
+    ctx.save()
+    ctx.strokeStyle = ink
+    ctx.lineWidth = 1.5 * pixel
+    ctx.setLineDash([5 * pixel, 4 * pixel])
+    ctx.beginPath()
+    trace(ctx, draft.pointsMm, false)
+    ctx.stroke()
+    ctx.setLineDash([])
+    drawCurvedMapText2D(ctx, draft.text, draft.pointsMm, {
+      styleId,
+      labelStyle: draft.labelStyle,
+      pixel,
+      fontScale: draft.fontScale,
+      selected: false,
+      isWater: draft.labelStyle === 'river',
+    })
+    ctx.restore()
+  }
   if (label && !preview.hud) tag(ctx, label.position, label.text, pixel, '#183c39', '#adf1e4')
   ctx.restore()
 }
@@ -3825,7 +3894,8 @@ export function visibleLayerView2D(view: WorldViewV2): WorldViewV2 {
     escarpments: source.escarpments?.filter(visible),
     excavations: source.excavations?.filter(visible), enclosures: source.enclosures?.filter(visible),
     walls: source.walls.filter(visible), terrainAreas: source.terrainAreas.filter(visible), paths: source.paths.filter(visible),
-    props: source.props.filter(visible), lights: source.lights.filter(visible), notes: source.notes.filter(visible) }))
+    props: source.props.filter(visible), lights: source.lights.filter(visible), notes: source.notes.filter(visible),
+    ...(source.decals ? { decals: source.decals.filter(visible) } : {}) }))
   if (view.excavations?.length || view.escarpments?.length || view.floor.surfaceHostFloorId) bindGeologyToView(filtered, geologyForView(view))
   return filtered
 }
@@ -4082,6 +4152,12 @@ function* drawWorldSteps(ctx: Context, source: WorldViewV2, viewport: Viewport2D
       if (options.onionSkin && (view.audience === 'gm' || options.onionSkin.view.audience === 'player')) {
         drawOnionSkin2D(ctx, options.onionSkin, viewport)
       }
+      if (view.decals?.length) {
+        const decalView = replacements?.decals?.size
+          ? { ...view, decals: view.decals.map(decal => replacements.decals!.get(decal) ?? decal) }
+          : view
+        drawStoryDecals2D(ctx, decalView, styleId, visible, pixel, selectedIds)
+      }
       for (const prop of props) {
         const selected = selectedIds.has(prop.id)
         if (!selected && prop.id !== options.hoveredId) continue
@@ -4337,6 +4413,12 @@ function* drawWorldSteps(ctx: Context, source: WorldViewV2, viewport: Viewport2D
       if (options.onionSkin && (view.audience === 'gm' || options.onionSkin.view.audience === 'player')) {
         drawOnionSkin2D(ctx, options.onionSkin, viewport)
       }
+      if (view.decals?.length) {
+        const decalView = replacements?.decals?.size
+          ? { ...view, decals: view.decals.map(decal => replacements.decals!.get(decal) ?? decal) }
+          : view
+        drawStoryDecals2D(ctx, decalView, styleId, visible, pixel, selectedIds)
+      }
 
       const paint = (prop: PropV2, dx?: number, dy?: number) => {
         if (underRoof(prop.positionMm)) return
@@ -4492,6 +4574,7 @@ function* drawWorldSteps(ctx: Context, source: WorldViewV2, viewport: Viewport2D
         props: view.props.map(prop => replacements.props.get(prop) ?? prop),
         lights: view.lights.map(light => replacements.lights.get(light) ?? light),
         notes: view.notes.map(note => replacements.notes.get(note) ?? note),
+        ...(view.decals && replacements.decals ? { decals: view.decals.map(decal => replacements.decals!.get(decal) ?? decal) } : {}),
       } : view
       if (preview?.terrainDraft) overlayView = { ...overlayView, floor: withFloorHeightfield(view.floor, preview.terrainDraft) }
       const context: CanvasOverlayDrawContextV2 = { ctx, view: overlayView, zoomPxPerM, worldToScreen: point => worldMmToScreen(point, frame) }
@@ -4511,10 +4594,11 @@ function* drawWorldSteps(ctx: Context, source: WorldViewV2, viewport: Viewport2D
       }
     }
     const masks = queryMasks(view.privacyMasks, visible, 2 * pixel)
-    drawMapLabels(ctx, view, visible, pixel, options.labelMode ?? 'auto', prepared ? Math.max(1, Math.max(widthPx, heightPx) / 1650) : 1)
+    const exportLabelScale = !interactive ? Math.max(1, Math.max(widthPx, heightPx) / 1080) : 1
+    drawMapLabels(ctx, view, visible, pixel, options.labelMode ?? 'auto', prepared ? Math.max(1, Math.max(widthPx, heightPx) / 1650) : exportLabelScale)
     if (options.entranceOpeningId) drawEntrance(ctx, view, options.entranceOpeningId, visible, Math.max(1, Math.max(widthPx, heightPx) / 460) * pixel)
     if (view.audience === 'gm') drawMasks(ctx, view, masks, visible, pixel)
-    if (options.labelMode !== 'none') drawNotes(ctx, view, masks, selectedIds, visible, pixel, surface, replacements)
+    if (options.labelMode !== 'none') drawNotes(ctx, view, masks, selectedIds, visible, pixel * exportLabelScale, surface, replacements)
     if (view.audience === 'player') drawMasks(ctx, view, masks, visible, pixel)
     if (view.audience === 'gm') {
       for (const room of rooms) {
@@ -4529,8 +4613,8 @@ function* drawWorldSteps(ctx: Context, source: WorldViewV2, viewport: Viewport2D
         for (const prop of propsWithSightlines.sort(compareProps)) drawSightlines(ctx, propSightlines(prop), pixel)
       }
       if (options.showClearanceHints && options.clearanceWarnings) drawWarnings(ctx, options.clearanceWarnings, pixel)
-      if (preview?.kind && preview.kind !== 'overlay') {
-        drawPreview(ctx, preview, style, pixel, grid, texture, view.packId, onPaper)
+      if (preview && ((preview.kind && preview.kind !== 'overlay') || preview.decalStamp || preview.curvedLabelDraft)) {
+        drawPreview(ctx, preview, style, styleId, pixel, grid, texture, view.packId, onPaper)
       }
       if (preview?.forbiddenMm) {
         const { x, y, width, height } = preview.forbiddenMm

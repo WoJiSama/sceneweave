@@ -16,12 +16,13 @@ export const groups = {
 export type LayerGroup = keyof typeof groups
 export const hitGroup = {
   room: 'rooms', wall: 'walls', opening: 'walls', terrainArea: 'terrainAreas', path: 'paths',
-  prop: 'props', light: 'lights', note: 'notes', privacyMask: 'privacyMasks',
+  prop: 'props', decal: 'props', light: 'lights', note: 'notes', privacyMask: 'privacyMasks',
 } as const satisfies Record<HitResult2D['kind'], LayerGroup>
 
 export function filterGroups(view: WorldViewV2, hidden: LayerGroup[]): WorldViewV2 {
   if (!hidden.length || view.audience !== 'gm') return view
   return projectEditorView(view, source => ({ ...source, ...Object.fromEntries(hidden.map(key => [key, []])),
+    ...(hidden.includes('props') && source.decals && { decals: [] }),
     ...(hidden.includes('privacyMasks') && source.privacyVolumes && { privacyVolumes: [] }) }))
 }
 

@@ -475,6 +475,8 @@ export interface MapLabelV2 {
   landmark?: boolean
   /** Relative to the entity's geometric anchor, in world millimetres. */
   offsetMm?: PointMm
+  /** Follow road/river centerline curve automatically when available (default true). */
+  curveAlongHost?: boolean
 }
 
 export interface StreetAddressV2 {
@@ -959,6 +961,9 @@ export interface PrivacyMaskV2 extends SpaceMembershipV2 {
   preservePublicRooms: boolean
 }
 
+export type NotePinTone = 'crimson' | 'amber' | 'cobalt' | 'emerald' | 'slate'
+export type MapLetteringStyle = 'region' | 'river' | 'road' | 'landmark' | 'banner'
+
 export interface NoteV2 extends SpaceMembershipV2 {
   id: Id
   floorId: Id
@@ -968,6 +973,47 @@ export interface NoteV2 extends SpaceMembershipV2 {
   text: string
   kind: 'note' | 'clue' | 'label'
   visibility: Visibility
+  /** Optional numbered encounter pin badge (1..99), rendered as a brass/wax-seal medallion. */
+  pinNumber?: number
+  /** Visual color accent for numbered encounter pins. */
+  pinTone?: NotePinTone
+  /** Optional curved polyline path (world mm) for freehand river/road/region cartographic lettering. */
+  curvePointsMm?: PointMm[]
+  /** Typography hierarchy for cartographic map lettering. */
+  labelStyle?: MapLetteringStyle
+  /** Relative typography scale multiplier (0.5..3, default 1). */
+  fontScale?: number
+}
+
+export type DecalKind =
+  | 'bloodstain'
+  | 'scorch'
+  | 'floor-crack'
+  | 'arcane-circle'
+  | 'woven-rug'
+  | 'footprints'
+  | 'wagon-ruts'
+  | 'rubble'
+  | 'oil-puddle'
+  | 'chalk-sigil'
+
+export interface DecalV2 extends SpaceMembershipV2 {
+  id: Id
+  floorId: Id
+  layerId?: Id
+  kind: DecalKind
+  positionMm: PointMm
+  widthMm: number
+  depthMm: number
+  rotationDeg: number
+  /** Visual opacity in [0.15, 1]. */
+  opacity: number
+  /** Optional CSS hex tint override (e.g. `#8b1e24`). */
+  tint?: string
+  /** Deterministic procedural variation seed. */
+  seed: number
+  visibility: Visibility
+  label?: string
 }
 
 export interface EmbeddedAssetV2 {
@@ -1111,6 +1157,7 @@ export interface WorldDocumentV2 {
   lights: LightV2[]
   privacyMasks: PrivacyMaskV2[]
   notes: NoteV2[]
+  decals?: DecalV2[]
   assets: Record<Id, EmbeddedAssetV2>
   /** Per-plugin JSON payloads, keyed by a safe extension ID. */
   extensions?: Record<string, unknown>
@@ -1156,6 +1203,7 @@ export interface WorldViewV2 {
   spatialReferences?: { floorId: Id; polygonMm: PointMm[] }[]
   spills?: readonly DerivedSpillV2[]
   notes: NoteV2[]
+  decals?: DecalV2[]
   assets: Record<Id, EmbeddedAssetV2>
   /** Player views contain only projections explicitly published by registered filters. */
   extensions?: Record<string, unknown>

@@ -202,7 +202,7 @@ export function resizeWallWithOpenings(wall: WallV2, startMm: PointMm, endMm: Po
 export function worldEntityIds(doc: WorldDocumentV2): Set<Id> {
   const ids = new Set([doc.id, ...Object.keys(doc.assets)])
   for (const entities of [doc.floors, doc.buildings, doc.rooms, doc.walls, doc.terrainAreas, doc.paths,
-    doc.props, doc.lights, doc.privacyMasks, doc.notes, doc.enclosures ?? [], doc.escarpments ?? [], doc.excavations ?? [], doc.cameraViewpoints ?? []]) {
+    doc.props, doc.lights, doc.privacyMasks, doc.notes, doc.decals ?? [], doc.enclosures ?? [], doc.escarpments ?? [], doc.excavations ?? [], doc.cameraViewpoints ?? []]) {
     for (const entity of entities) ids.add(entity.id)
   }
   for (const wall of doc.walls) for (const opening of wall.openings) ids.add(opening.id)

@@ -78,7 +78,7 @@ import {
 import { insertWallJoint, moveWallJoint, removeWallJoint, type WallJointEnd } from './wall-joints.js'
 import { hasNonZeroHeightfield, isTrustedPublicBackdropProp, MAX_TERRAIN_LANDFORM_RUNS, MAX_TERRAIN_LANDFORMS, withFloorHeightfield } from './world.js'
 import type {
-  AssemblyV2, BoundsMm, BuildingV2, EmbeddedAssetV2, EnvironmentV2, FloorV2, FloorUnderlayV2, FluidSettingsV2, FrontageV2, Id, LightV2, NoteV2, OpeningAssetRefV2, OpeningStyleKind, OpeningV2, PathV2, PointMm, PrivacyMaskV2, PropV2,
+  AssemblyV2, BoundsMm, BuildingV2, DecalV2, EmbeddedAssetV2, EnvironmentV2, FloorV2, FloorUnderlayV2, FluidSettingsV2, FrontageV2, Id, LightV2, NoteV2, OpeningAssetRefV2, OpeningStyleKind, OpeningV2, PathV2, PointMm, PrivacyMaskV2, PropV2,
   MapTokenAppearanceV2, MaterialCategory, RoomV2, RoofSpecV2, SurfaceAssetRefV2, TacticalGridV2, TerrainAreaV2, TerrainHeightfieldV2, TerrainLandformEditV2,
   TokenFootprintV2, UserLayerV2,
   Visibility, WallStyleKind, WallV2, WorldDocumentV2, WorldViewV2,
@@ -447,7 +447,15 @@ function batchIds(items: readonly BatchEntityRef[]) {
 
 function translateEntity<T extends MovableEntity>(doc: WorldDocumentV2, entity: T, offset: PointMm, rooms: RoomV2[], previousRooms = rooms): T | null {
   const positionMm = { x: entity.positionMm.x + offset.x, y: entity.positionMm.y + offset.y }
-  if ('text' in entity) return { ...entity, positionMm }
+  if ('text' in entity) {
+    return {
+      ...entity,
+      positionMm,
+      ...(entity.curvePointsMm?.length
+        ? { curvePointsMm: entity.curvePointsMm.map(pt => ({ x: pt.x + offset.x, y: pt.y + offset.y })) }
+        : {}),
+    }
+  }
   const room = rooms.findLast(candidate => pointInPolygonMm(positionMm, candidate.polygonMm))
   const previousRoom = previousRooms.find(candidate => candidate.id === entity.roomId)
     ?? previousRooms.findLast(candidate => pointInPolygonMm(entity.positionMm, candidate.polygonMm))
@@ -1392,6 +1400,7 @@ export class WorldStore {
         buildings: doc.buildings.filter(keep), rooms: doc.rooms.filter(keep), walls: doc.walls.filter(keep),
         terrainAreas: doc.terrainAreas.filter(keep), paths: doc.paths.filter(keep), props: doc.props.filter(keep).map(detachRoom),
         lights: doc.lights.filter(keep).map(detachRoom), privacyMasks: doc.privacyMasks.filter(keep), notes: doc.notes.filter(keep),
+        ...(doc.decals && { decals: doc.decals.filter(keep) }),
       }
     })
   }
@@ -2669,6 +2678,92 @@ export class WorldStore {
 
   deleteNote(id: Id): boolean {
     return this.deleteEntity('notes', id)
+  }
+
+  addDecal(input: NewEntity<DecalV2>): Id | null {
+    return this.edit(input, doc => {
+      if (!doc.floors.some(floor => floor.id === input.floorId)) return this.fail('找不到目标楼层')
+      if (!canAssignLayer(doc, input.layerId)) return this.fail('目标图层不存在或已锁定')
+      const id = this.entityId(doc, 'decal', input.id)
+      if (!id) return this.fail('该贴花 ID 已存在')
+      const decal: DecalV2 = {
+        ...input,
+        id,
+        positionMm: { x: Math.round(input.positionMm.x), y: Math.round(input.positionMm.y) },
+        widthMm: Math.max(200, Math.min(20_000, Math.round(input.widthMm))),
+        depthMm: Math.max(200, Math.min(20_000, Math.round(input.depthMm))),
+        rotationDeg: Number.isFinite(input.rotationDeg) ? input.rotationDeg : 0,
+        opacity: Math.max(0.15, Math.min(1, Number.isFinite(input.opacity) ? input.opacity : 0.88)),
+        seed: Math.round(Number.isFinite(input.seed) ? input.seed : 1),
+      }
+      return { doc: { ...doc, decals: [...(doc.decals ?? []), decal] }, result: id }
+    })
+  }
+
+  updateDecal(id: Id, patch: Partial<Omit<DecalV2, 'id' | 'floorId'>>): boolean {
+    return this.change({ id, patch }, doc => {
+      const decals = doc.decals ?? []
+      const index = decals.findIndex(item => item.id === id)
+      if (index < 0) return null
+      const current = decals[index]
+      if (isLayerLocked(doc, current.layerId)) return this.fail('目标图层已锁定，无法修改')
+      if (patch.layerId !== undefined && patch.layerId !== current.layerId && !canAssignLayer(doc, patch.layerId)) {
+        return this.fail('目标图层不存在或已锁定')
+      }
+      const next: DecalV2 = {
+        ...current,
+        ...patch,
+        positionMm: patch.positionMm
+          ? { x: Math.round(patch.positionMm.x), y: Math.round(patch.positionMm.y) }
+          : current.positionMm,
+        widthMm: patch.widthMm !== undefined
+          ? Math.max(200, Math.min(20_000, Math.round(patch.widthMm)))
+          : current.widthMm,
+        depthMm: patch.depthMm !== undefined
+          ? Math.max(200, Math.min(20_000, Math.round(patch.depthMm)))
+          : current.depthMm,
+        opacity: patch.opacity !== undefined
+          ? Math.max(0.15, Math.min(1, Number.isFinite(patch.opacity) ? patch.opacity : current.opacity))
+          : current.opacity,
+      }
+      if (patch.layerId === undefined && 'layerId' in patch) delete next.layerId
+      if (patch.tint === undefined && 'tint' in patch) delete next.tint
+      if (patch.label === undefined && 'label' in patch) delete next.label
+      return { ...doc, decals: decals.with(index, next) }
+    })
+  }
+
+  moveDecals(floorId: Id, ids: readonly Id[], deltaMm: PointMm): boolean {
+    return this.change({ floorId, ids, deltaMm }, doc => {
+      if (!Number.isFinite(deltaMm.x) || !Number.isFinite(deltaMm.y)) return null
+      const dx = Math.round(deltaMm.x)
+      const dy = Math.round(deltaMm.y)
+      if (dx === 0 && dy === 0) return null
+      const decals = doc.decals ?? []
+      const idSet = new Set(ids)
+      let changed = false
+      const next = decals.map(item => {
+        if (item.floorId !== floorId || !idSet.has(item.id) || isLayerLocked(doc, item.layerId)) return item
+        changed = true
+        return { ...item, positionMm: { x: item.positionMm.x + dx, y: item.positionMm.y + dy } }
+      })
+      return changed ? { ...doc, decals: next } : null
+    })
+  }
+
+  deleteDecal(id: Id): boolean {
+    return this.deleteDecals([id])
+  }
+
+  deleteDecals(ids: readonly Id[]): boolean {
+    return this.change({ ids }, doc => {
+      const decals = doc.decals ?? []
+      const idSet = new Set(ids)
+      if (!decals.some(item => idSet.has(item.id))) return null
+      const remaining = decals.filter(item => !idSet.has(item.id) || isLayerLocked(doc, item.layerId))
+      if (remaining.length === decals.length) return this.fail('目标图层已锁定，无法删除')
+      return { ...doc, decals: remaining }
+    })
   }
 
   batchMoveEntities(floorId: Id, items: readonly BatchEntityRef[], deltaMm: PointMm): boolean {

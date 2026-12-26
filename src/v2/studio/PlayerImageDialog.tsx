@@ -1,4 +1,4 @@
-import { Copy, Download } from 'lucide-react'
+import { Copy, FileArchive, Printer } from 'lucide-react'
 import { useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { collectMapLabels, getTacticalGrid, measureGridBounds, type Audience, type BoundsMm, type MapLabelMode, type WorldDocumentV2, type WorldViewV2 } from '@sceneweave/core'
 import { getPlayerEntrances2D, renderWorldView2DToCanvas } from '@sceneweave/render-canvas2d'
@@ -7,23 +7,61 @@ import { downloadBlob } from './download-blob.js'
 import { ExportCrop } from './ExportCrop.js'
 import { formatSize } from './MapUnits.js'
 import { hasPlanRoofs } from './scene-effects.js'
-import { composeMapImage, encodeMapImage } from './map-image-layout.js'
+import {
+  composeMapImage,
+  encodeMapImage,
+  MAP_FRAME_STYLES,
+  type MapFrameStyle,
+  type PinLegendEntry,
+} from './map-image-layout.js'
+import {
+  buildPrintTilesZip,
+  computeVttPixelBudget,
+  openPrintSheetWindow,
+  planPrintTiles,
+  type PrintOrientation,
+  type PrintPaperId,
+} from './print-tile-export.js'
 import './player-image.css'
 
 type ImageScope = 'floor' | 'viewport' | 'crop' | 'region'
 const legendOrder = new Intl.Collator('zh-CN', { numeric: true })
 
+const VTT_RESOLUTION_OPTIONS: readonly { value: string; label: string; pxPerGrid?: number }[] = [
+  { value: 'custom', label: '自定义长边' },
+  { value: '70', label: 'Roll20 (70 px/格)', pxPerGrid: 70 },
+  { value: '140', label: 'Foundry VTT (140 px/格)', pxPerGrid: 140 },
+  { value: '200', label: '高清 VTT (200 px/格)', pxPerGrid: 200 },
+]
+
+const PRINT_PAPER_OPTIONS: readonly { id: PrintPaperId; label: string }[] = [
+  { id: 'a4', label: 'A4' },
+  { id: 'a3', label: 'A3' },
+  { id: 'letter', label: 'Letter' },
+]
+
+const PRINT_ORIENTATION_OPTIONS: readonly { id: PrintOrientation; label: string }[] = [
+  { id: 'portrait', label: '纵向' },
+  { id: 'landscape', label: '横向' },
+]
+
 export interface ImageOptions {
   longEdgePx: number
+  vttPxPerGrid?: number
   engine?: 'vector' | 'ortho'
   world?: boolean
   transparentBackground: boolean
   pad: boolean
 }
 
-export function RasterExportSettings({ options, onChange, canPad }: {
-  options: ImageOptions; onChange: (options: ImageOptions) => void; canPad: boolean
+export function RasterExportSettings({ options, onChange, canPad, canVttPreset }: {
+  options: ImageOptions
+  onChange: (options: ImageOptions) => void
+  canPad: boolean
+  canVttPreset?: boolean
 }) {
+  const modeValue = canVttPreset && options.vttPxPerGrid ? String(options.vttPxPerGrid) : 'custom'
+
   return <>
     <label className="sw-field"><span>渲染引擎</span>
       <select value={options.engine ?? 'vector'} onChange={event => onChange({ ...options,
@@ -32,11 +70,26 @@ export function RasterExportSettings({ options, onChange, canPad }: {
         <option value="ortho">3D 实景俯视</option>
       </select>
     </label>
-    <label className="sw-field"><span>长边分辨率</span>
-      <select value={options.longEdgePx} onChange={event => onChange({ ...options, longEdgePx: Number(event.currentTarget.value) })}>
-        {[1024, 2048, 4096].map(size => <option key={size} value={size}>{size} px</option>)}
-      </select>
-    </label>
+    {canVttPreset && (
+      <label className="sw-field"><span>输出分辨率模式</span>
+        <select aria-label="输出分辨率模式" value={modeValue} onChange={event => {
+          const val = event.currentTarget.value
+          if (val === 'custom') onChange({ ...options, vttPxPerGrid: undefined })
+          else onChange({ ...options, vttPxPerGrid: Number(val) })
+        }}>
+          {VTT_RESOLUTION_OPTIONS.map(opt => (
+            <option key={opt.value} value={opt.value}>{opt.label}</option>
+          ))}
+        </select>
+      </label>
+    )}
+    {modeValue === 'custom' && (
+      <label className="sw-field"><span>长边分辨率</span>
+        <select value={options.longEdgePx} onChange={event => onChange({ ...options, longEdgePx: Number(event.currentTarget.value) })}>
+          {[1024, 2048, 4096].map(size => <option key={size} value={size}>{size} px</option>)}
+        </select>
+      </label>
+    )}
     <div className="sw-export-checks">
       <label><input type="checkbox" checked={options.transparentBackground}
         onChange={event => onChange({ ...options, transparentBackground: event.currentTarget.checked })} />
@@ -69,15 +122,21 @@ export default function PlayerImagePanel({ active, canShowWorld, audience, view,
   const [showRoofs, setShowRoofs] = useState<boolean | undefined>(initialCutaway ? false : undefined)
   const [labelMode, setLabelMode] = useState<MapLabelMode>('auto')
   const [scope, setScope] = useState<ImageScope>(initialBounds ? 'crop' : 'floor')
-  const [crop, setCrop] = useState(initialBounds)
+  const [crop, setCrop] = useState<BoundsMm | undefined>(initialBounds)
   const [regionId, setRegionId] = useState('')
   const [draft, setDraft] = useState<BoundsMm | null>(null)
   const [entranceOpeningId, setEntranceOpeningId] = useState('')
-  const [decoratedFrame, setDecoratedFrame] = useState(false)
+  const [frameStyle, setFrameStyle] = useState<MapFrameStyle>('none')
   const [title, setTitle] = useState('')
+  const [subtitle, setSubtitle] = useState('')
+  const [vignette, setVignette] = useState(false)
+  const [pinLegend, setPinLegend] = useState(false)
   const [legend, setLegend] = useState(false)
   const [north, setNorth] = useState(false)
   const [scale, setScale] = useState(false)
+  const [printPaper, setPrintPaper] = useState<PrintPaperId>('a4')
+  const [printOrientation, setPrintOrientation] = useState<PrintOrientation>('portrait')
+  const [exportingTiles, setExportingTiles] = useState(false)
   const [settingsAudience, setSettingsAudience] = useState(audience)
   // Reset audience-specific input before committing a new preview request.
   if (settingsAudience !== audience) {
@@ -88,6 +147,7 @@ export default function PlayerImagePanel({ active, canShowWorld, audience, view,
     setRegionId('')
     setEntranceOpeningId('')
     setTitle('')
+    setSubtitle('')
   }
   const entranceList = useMemo(() => view ? getPlayerEntrances2D(view) : [], [view])
   const grid = useMemo(() => getTacticalGrid(view ?? {}), [view])
@@ -103,7 +163,40 @@ export default function PlayerImagePanel({ active, canShowWorld, audience, view,
   const padding = useMemo(() => options.pad && grid.kind === 'square' && bounds
     ? measureGridBounds(bounds, grid) : null, [bounds, grid, options.pad])
   const frame = padding ? padding.paddedBoundsMm : bounds
+  const vttBudget = useMemo(() => (
+    grid.kind === 'square' && frame && options.vttPxPerGrid && options.vttPxPerGrid > 0
+      ? computeVttPixelBudget(frame, grid.sizeMm, options.vttPxPerGrid)
+      : null
+  ), [grid.kind, grid.sizeMm, frame, options.vttPxPerGrid])
+  const pinLegendEntries = useMemo<PinLegendEntry[]>(() => {
+    if (!view?.notes?.length) return []
+    return view.notes
+      .filter((note): note is typeof note & { pinNumber: number } => (
+        typeof note.pinNumber === 'number' && Number.isFinite(note.pinNumber)
+      ))
+      // Double-guard audience visibility so player exports strictly never list GM pins.
+      .filter(note => audience === 'gm' || note.visibility === 'public')
+      .sort((a, b) => a.pinNumber - b.pinNumber)
+      .map(note => ({
+        pinNumber: note.pinNumber,
+        title: note.title?.trim() || note.text.trim().slice(0, 32) || `注记 ${note.pinNumber}`,
+        tone: note.pinTone,
+        secret: audience === 'gm' && note.visibility === 'gm' ? true : undefined,
+      }))
+  }, [view?.notes, audience])
+  const tilePlan = useMemo(() => (
+    grid.kind === 'square' && frame
+      ? planPrintTiles(frame, grid.sizeMm, {
+          paper: printPaper,
+          orientation: printOrientation,
+          marginMm: 10,
+          overlapMm: 6,
+          inchPerGrid: 1,
+        })
+      : null
+  ), [grid.kind, grid.sizeMm, frame, printPaper, printOrientation])
   const renderRaster = ortho ? orthoRenderer : renderWorldView2DToCanvas
+  const decoratedFrame = frameStyle !== 'none'
   const request = useMemo(() => active && !draft && view && frame && bounds ? {
     source: bounds === view.boundsMm && vectorStyle !== 'lineArt' ? view : {
       ...view,
@@ -115,6 +208,7 @@ export default function PlayerImagePanel({ active, canShowWorld, audience, view,
     raster: {
       boundsMm: frame,
       longEdgePx: options.longEdgePx,
+      ...(vttBudget ? { pixelPerMeter: vttBudget.pixelPerMeter } : {}),
       transparentBackground: options.transparentBackground,
       showGrid: showGrid && grid.kind !== 'none',
       tacticalContrast: vectorStyle === 'tactical',
@@ -125,17 +219,27 @@ export default function PlayerImagePanel({ active, canShowWorld, audience, view,
       ...(vectorStyle === 'map' ? { detailMode: 'illustrated' as const } : {}),
     },
     layout: {
-      frame: decoratedFrame, title: title.trim(), north, scale,
+      frame: decoratedFrame,
+      frameStyle,
+      title: title.trim(),
+      subtitle: subtitle.trim() || undefined,
+      vignette,
+      north,
+      scale,
+      gridSizeMm: grid.kind === 'square' ? grid.sizeMm : undefined,
+      gridUnit: grid.unit,
+      pinLegend: pinLegend && pinLegendEntries.length > 0 ? pinLegendEntries : undefined,
       legend: legend && labelMode !== 'none' ? Array.from(new Set(collectMapLabels(view, bounds)
         .filter(entry => labelMode === 'full' || entry.name)
         .sort((a, b) => Number(b.landmark) - Number(a.landmark) || Number(!!b.name) - Number(!!a.name)
           || legendOrder.compare(a.name || a.address, b.name || b.address))
         .map(entry => [entry.name, entry.address].filter(Boolean).join(' · ')))) : [],
     },
-  } : null, [active, draft, view, frame, bounds, vectorStyle, options.longEdgePx, options.transparentBackground, showGrid,
-    grid.kind, labelMode, entranceList, entranceOpeningId, showBuildingRoofs, decoratedFrame, title, legend, north, scale, renderRaster])
+  } : null, [active, draft, view, frame, bounds, vectorStyle, options.longEdgePx, vttBudget, options.transparentBackground, showGrid,
+    grid.kind, grid.sizeMm, grid.unit, labelMode, entranceList, entranceOpeningId, showBuildingRoofs, decoratedFrame, frameStyle,
+    title, subtitle, vignette, pinLegend, pinLegendEntries, legend, north, scale, renderRaster])
   const [output, setOutput] = useState<{ request: typeof request; image?: {
-    url: string; blob: Blob; canvas: HTMLCanvasElement
+    url: string; blob: Blob; canvas: HTMLCanvasElement; mapCanvas: HTMLCanvasElement
   }; error?: string } | null>(null)
   const [action, setAction] = useState<{ request: typeof request; status?: string; error?: string } | null>(null)
   const canAct = useRef<typeof request>(null)
@@ -154,7 +258,7 @@ export default function PlayerImagePanel({ active, canShowWorld, audience, view,
         const blob = await encodeMapImage(canvas, 'png')
         if (!live) return
         url = URL.createObjectURL(blob)
-        setOutput({ request, image: { url, blob, canvas } })
+        setOutput({ request, image: { url, blob, canvas, mapCanvas: map } })
       } catch {
         if (live) setOutput({ request, error: '无法生成图片，请检查素材或降低分辨率。' })
       }
@@ -197,6 +301,43 @@ export default function PlayerImagePanel({ active, canShowWorld, audience, view,
     }
   }
 
+  async function exportPrintTilesZip() {
+    if (!rendered || !tilePlan || !frame || canAct.current !== request) return
+    setAction(null)
+    setExportingTiles(true)
+    try {
+      const blob = await buildPrintTilesZip(rendered.mapCanvas, frame, tilePlan, {
+        title: title.trim() || filename,
+        dpi: 150,
+        gridSizeMm: grid.sizeMm,
+      })
+      if (canAct.current !== request) return
+      downloadBlob(blob, `${filename}-print-tiles.zip`)
+      setAction({ request, status: `已导出拼印 ZIP（${tilePlan.totalPages} 页）${secret}。` })
+    } catch {
+      if (canAct.current === request) setAction({ request, error: '无法生成拼印 ZIP，请降低分辨率或检查范围。' })
+    } finally {
+      setExportingTiles(false)
+    }
+  }
+
+  function openPrintSheet() {
+    if (!rendered || !tilePlan || !frame || canAct.current !== request) return
+    setAction(null)
+    const opened = openPrintSheetWindow(rendered.mapCanvas, frame, tilePlan, {
+      title: title.trim() || filename,
+      gridSizeMm: grid.sizeMm,
+    })
+    if (!opened) {
+      setAction({ request, error: '浏览器拦截了打印窗口，请允许弹窗后重试。' })
+    } else {
+      setAction({ request, status: `已打开 1:1 打印页（${tilePlan.totalPages} 页）${secret}。` })
+    }
+  }
+
+  const paperLabel = PRINT_PAPER_OPTIONS.find(item => item.id === printPaper)?.label ?? printPaper.toUpperCase()
+  const orientationLabel = PRINT_ORIENTATION_OPTIONS.find(item => item.id === printOrientation)?.label ?? printOrientation
+
   if (!active || !view || !bounds) return null
   return <div className="sw-export-image-layout">
     <div className="sw-export-preview-column">
@@ -216,9 +357,14 @@ export default function PlayerImagePanel({ active, canShowWorld, audience, view,
             : !frame ? <p role="alert">输出超出有效尺寸，请取消补边。</p>
               : result?.error ? <p role="alert">{result.error}</p> : <p role="status">正在生成图片{secret}…</p>}
         </div>
-        {frame && <p className="sw-export-metric">图片范围 {formatSize(frame.width, frame.height, grid, 'm')}
-          {grid.kind === 'square' && ` · ${formatSize(frame.width, frame.height, grid, 'cell')} · 约 ${Number((options.longEdgePx * grid.sizeMm / Math.max(frame.width, frame.height)).toFixed(2))} px / 格`}
-        </p>}
+        {frame && (
+          <p className="sw-export-metric">
+            图片范围 {formatSize(frame.width, frame.height, grid, 'm')}
+            {grid.kind === 'square' && (vttBudget
+              ? ` · ${formatSize(frame.width, frame.height, grid, 'cell')} · ${vttBudget.widthPx} × ${vttBudget.heightPx} px · ${Number(vttBudget.effectivePxPerGrid.toFixed(1))} px / 格${vttBudget.clamped ? '（已按画布上限缩放）' : ''}`
+              : ` · ${formatSize(frame.width, frame.height, grid, 'cell')} · 约 ${Number((options.longEdgePx * grid.sizeMm / Math.max(frame.width, frame.height)).toFixed(2))} px / 格`)}
+          </p>
+        )}
       </>}
       <div className="sw-export-image-actions">
         <button type="button" className="sw-button sw-button-primary" disabled={!rendered} onClick={() => void copyImage()}>
@@ -265,7 +411,7 @@ export default function PlayerImagePanel({ active, canShowWorld, audience, view,
       </fieldset>
       <fieldset disabled={!!draft}>
         <legend>画面</legend>
-        <RasterExportSettings options={options} onChange={onOptionsChange} canPad={grid.kind === 'square'} />
+        <RasterExportSettings options={options} onChange={onOptionsChange} canPad={grid.kind === 'square'} canVttPreset={grid.kind === 'square'} />
         {ortho && canShowWorld && <label className="sw-check"><input type="checkbox" checked={!!options.world}
           onChange={event => onOptionsChange({ ...options, world: event.currentTarget.checked })} />整景俯视（受众可见楼层，标注取当前层）</label>}
         <label className="sw-field"><span>标注</span>
@@ -301,17 +447,70 @@ export default function PlayerImagePanel({ active, canShowWorld, audience, view,
       </fieldset>
       <fieldset disabled={!!draft}>
         <legend>排版</legend>
+        <label className="sw-field"><span>装帧风格</span>
+          <select aria-label="装帧风格" value={frameStyle}
+            onChange={event => setFrameStyle(event.currentTarget.value as MapFrameStyle)}>
+            {MAP_FRAME_STYLES.map(item => (
+              <option key={item.id} value={item.id} title={item.description}>{item.label}</option>
+            ))}
+          </select>
+        </label>
         <label className="sw-field"><span>公开标题</span>
           <input type="text" value={title} maxLength={80} placeholder="留空则省略标题" onChange={event => setTitle(event.currentTarget.value)} />
         </label>
+        <label className="sw-field"><span>副标题</span>
+          <input type="text" value={subtitle} maxLength={120} placeholder="可选副标题 / 区域说明" onChange={event => setSubtitle(event.currentTarget.value)} />
+        </label>
         <div className="sw-export-checks">
-          <label><input type="checkbox" checked={decoratedFrame} onChange={event => setDecoratedFrame(event.currentTarget.checked)} />图框</label>
+          <label><input type="checkbox" checked={decoratedFrame}
+            onChange={event => setFrameStyle(event.currentTarget.checked ? 'parchment-scroll' : 'none')} />图框</label>
+          <label><input type="checkbox" checked={vignette}
+            onChange={event => setVignette(event.currentTarget.checked)} />卷边暗角</label>
+          <label><input type="checkbox" checked={pinLegend && pinLegendEntries.length > 0}
+            disabled={pinLegendEntries.length === 0}
+            onChange={event => setPinLegend(event.currentTarget.checked)} />图钉图例</label>
           <label><input type="checkbox" checked={legend && labelMode !== 'none'} disabled={labelMode === 'none'}
             onChange={event => setLegend(event.currentTarget.checked)} />图例</label>
           <label><input type="checkbox" checked={north} onChange={event => setNorth(event.currentTarget.checked)} />指北针</label>
           <label><input type="checkbox" checked={scale} onChange={event => setScale(event.currentTarget.checked)} />比例尺</label>
         </div>
       </fieldset>
+      {grid.kind === 'square' && tilePlan && (
+        <fieldset disabled={!!draft} className="sw-export-print-tiles">
+          <legend>拼印</legend>
+          <div className="sw-export-tile-grid">
+            <label className="sw-field"><span>拼印纸张</span>
+              <select aria-label="拼印纸张" value={printPaper}
+                onChange={event => setPrintPaper(event.currentTarget.value as PrintPaperId)}>
+                {PRINT_PAPER_OPTIONS.map(opt => (
+                  <option key={opt.id} value={opt.id}>{opt.label}</option>
+                ))}
+              </select>
+            </label>
+            <label className="sw-field"><span>纸张方向</span>
+              <select aria-label="纸张方向" value={printOrientation}
+                onChange={event => setPrintOrientation(event.currentTarget.value as PrintOrientation)}>
+                {PRINT_ORIENTATION_OPTIONS.map(opt => (
+                  <option key={opt.id} value={opt.id}>{opt.label}</option>
+                ))}
+              </select>
+            </label>
+          </div>
+          <p className="sw-export-metric sw-export-tile-readout">
+            按 1 英寸 = 1 格需 {tilePlan.cols} 列 × {tilePlan.rows} 行 = {tilePlan.totalPages} 页（{paperLabel} {orientationLabel}）
+          </p>
+          <div className="sw-export-tile-actions">
+            <button type="button" className="sw-button" disabled={!rendered || exportingTiles}
+              onClick={() => void exportPrintTilesZip()}>
+              <FileArchive size={14} aria-hidden="true" />导出拼印 ZIP
+            </button>
+            <button type="button" className="sw-button" disabled={!rendered}
+              onClick={openPrintSheet}>
+              <Printer size={14} aria-hidden="true" />打开 1:1 打印页
+            </button>
+          </div>
+        </fieldset>
+      )}
     </div>
   </div>
 }

@@ -7,13 +7,13 @@ import {
   strokeFluidFootprintMm, strokeFootprintMm, transformFluidSettingsMm, WALL_SNAP_MM,
 } from '@sceneweave/core'
 import type {
-  AudienceSceneV2, BatchEntityRef, BoundsMm, EnvironmentStrokeV2, FluidSettingsV2, Id, LightV2, NaturalSurfaceStrokeV2, NoteV2, PathV2, PointMm, PrivacyMaskV2, PropV2, RoomCarveKind, ScatterPlacementMm, StrokeFootprintMm,
+  AudienceSceneV2, BatchEntityRef, BoundsMm, DecalKind, DecalV2, EnvironmentStrokeV2, FluidSettingsV2, Id, LightV2, MapLetteringStyle, NaturalSurfaceStrokeV2, NotePinTone, NoteV2, PathV2, PointMm, PrivacyMaskV2, PropV2, RoomCarveKind, ScatterPlacementMm, StrokeFootprintMm,
   ResolvedPropV2, TacticalGridV2, TerrainAreaV2, TerrainHeightfieldV2, TerrainLandformStampV2, Visuals3D, WallV2, WorldViewV2,
 } from '@sceneweave/core'
 import { beginTerrainStroke, inspectTerrain, type TerrainAnalysis, type TerrainSculptConfig, type TerrainStroke, type TerrainStrokePreview } from '@sceneweave/terrain'
 import {
   type CameraRaster2D, computeSelectionHandles2D, createTextureCache2D, drawCameraMotion2D, hitTestHandle2D, maskedForPlayer, pointInPrivacyMask2D,
-  propLayerOrder2D, queryLights, queryNotes, queryPaths, queryProps, queryRooms, queryTerrain, queryWalls,
+  propLayerOrder2D, queryDecals, queryLights, queryNotes, queryPaths, queryProps, queryRooms, queryTerrain, queryWalls,
   drawOpeningPlan, prepareEditorStage, renderWorldPositionPreview2D, renderWorldView2D, visibleLayerView2D,
 } from './renderer2d.js'
 import type { CanvasOverlayDrawerV2, PreviewOverlay2D, PropAppearance2D, Render2DOptions, SelectionHandle2D, SurfaceTheme2D, Viewport2D } from './renderer2d.js'
@@ -34,7 +34,7 @@ export { snapPointMm, snapToBoardMm } from './snap2d.js'
 export type { SnapMode2D } from './snap2d.js'
 
 export type EditorTool2D = 'select' | 'room' | 'wall' | 'door' | 'window' | 'terrain' | 'water' | PathV2['kind'] | 'prop' | 'light' | 'mask' | 'note'
-export type Tool2D = EditorTool2D | 'terrain-sculpt' | 'prop-scatter' | 'prop-line' | 'nature-brush'
+export type Tool2D = EditorTool2D | 'terrain-sculpt' | 'prop-scatter' | 'prop-line' | 'nature-brush' | 'decal'
 export type DrawShapeMode = 'rect' | 'polygon' | 'freehand' | 'brush' | 'circle'
 export type WallDrawMode = 'single' | 'chain'
 export type SnapStepMm = number
@@ -51,7 +51,7 @@ export interface PropScatterConfig2D {
 }
 
 export type HitResult2D = BatchEntityRef | { kind: 'opening'; id: Id; wallId: Id } | {
-  kind: 'wall' | 'path' | 'room' | 'terrainArea' | 'privacyMask'
+  kind: 'wall' | 'path' | 'room' | 'terrainArea' | 'privacyMask' | 'decal'
   id: Id
 }
 
@@ -123,6 +123,34 @@ function propContains(prop: ResolvedPropV2, point: PointMm, tolerance: number, g
   return x <= width / 2 + tolerance && y <= depth / 2 + tolerance
 }
 
+function decalContains(decal: DecalV2, point: PointMm, tolerance: number): boolean {
+  const { cos, sin } = propRotationAxes(decal.rotationDeg)
+  const dx = point.x - decal.positionMm.x
+  const dy = point.y - decal.positionMm.y
+  const x = Math.abs(dx * cos + dy * sin)
+  const y = Math.abs(dy * cos - dx * sin)
+  return x <= decal.widthMm / 2 + tolerance && y <= decal.depthMm / 2 + tolerance
+}
+
+function noteContains(note: NoteV2, point: PointMm, tolerance: number): boolean {
+  if (distance(point, note.positionMm) <= tolerance + 105) return true
+  const curve = note.curvePointsMm
+  if (!curve || curve.length < 2) return false
+  const hitRadius = tolerance + Math.max(180, 160 * (note.fontScale ?? 1))
+  for (let i = 1; i < curve.length; i++) {
+    const a = curve[i - 1]
+    const b = curve[i]
+    const projection = projectToSegment(point, a, b)
+    if (distance(point, projection?.point ?? a) <= hitRadius) return true
+  }
+  return false
+}
+
+function isDecalVisibleToView(view: WorldViewV2, decal: DecalV2): boolean {
+  if (view.audience === 'player' && decal.visibility === 'gm') return false
+  return !maskedForPlayer(view, decal.positionMm)
+}
+
 function pathContains(path: PathV2, point: PointMm, tolerance: number): boolean {
   if (path.kind === 'stairs' || path.kind === 'ramp') {
     const deck = measurePathDeckMm(path)
@@ -168,7 +196,7 @@ function hitKey(hit: HitResult2D): string {
 
 /**
  * Returns every hit at `ptMm` ordered top-to-bottom:
- * openings -> props -> notes -> lights -> walls -> paths -> rooms -> water -> ground terrain -> privacyMasks.
+ * openings -> props -> notes -> lights -> walls -> decals -> paths -> rooms -> water -> ground terrain -> privacyMasks.
  * Deduplicated by `(kind, id, wallId)`. Its `[0]` element matches `hitTestWorldView2D`.
  */
 export function hitTestStackWorldView2D(source: WorldViewV2, ptMm: PointMm, toleranceMm = 120): HitResult2D[] {
@@ -216,12 +244,17 @@ export function hitTestStackWorldView2D(source: WorldViewV2, ptMm: PointMm, tole
     || b.prop.elevationMm - a.prop.elevationMm
     || b.order - a.order)
 
-  const noteHits = queryNotes(view.notes, bounds, tolerance + 105)
-    .filter(note => distance(ptMm, note.positionMm) <= tolerance + 105 && !hidden(note.positionMm))
+  const noteHits = queryNotes(view.notes, bounds, tolerance + 300)
+    .filter(note => noteContains(note, ptMm, tolerance) && !hidden(note.positionMm))
     .reverse()
   const lightHits = queryLights(view.lights, bounds, tolerance + 100)
     .filter(light => distance(ptMm, light.positionMm) <= tolerance + 100 && !hidden(light.positionMm))
     .reverse()
+  const decalHits = view.decals?.length
+    ? queryDecals(view.decals, bounds, tolerance)
+      .filter(decal => isDecalVisibleToView(view, decal) && decalContains(decal, ptMm, tolerance))
+      .reverse()
+    : []
 
   const pathHits: { path: PathV2; order: number }[] = []
   let pathOrder = 0
@@ -269,6 +302,7 @@ export function hitTestStackWorldView2D(source: WorldViewV2, ptMm: PointMm, tole
   for (const note of noteHits) push({ kind: 'note', id: note.id })
   for (const light of lightHits) push({ kind: 'light', id: light.id })
   for (const entry of wallHits) push(entry.hit)
+  for (const decal of decalHits) push({ kind: 'decal', id: decal.id })
   for (const entry of pathHits) push({ kind: 'path', id: entry.path.id })
   for (const entry of roomHits) push({ kind: 'room', id: entry.room.id })
   for (const water of orderedWater) push({ kind: 'terrainArea', id: water.id })
@@ -319,13 +353,18 @@ export function hitTestWorldView2D(source: WorldViewV2, ptMm: PointMm, tolerance
       || (prop.layer === topProp.layer && prop.elevationMm >= topProp.elevationMm)) topProp = prop
   }
   if (topProp) return { kind: 'prop', id: topProp.id }
-  const note = queryNotes(view.notes, bounds, tolerance + 105)
-    .findLast(note => distance(ptMm, note.positionMm) <= tolerance + 105 && !hidden(note.positionMm))
+  const note = queryNotes(view.notes, bounds, tolerance + 300)
+    .findLast(note => noteContains(note, ptMm, tolerance) && !hidden(note.positionMm))
   if (note) return { kind: 'note', id: note.id }
   const light = queryLights(view.lights, bounds, tolerance + 100)
     .findLast(light => distance(ptMm, light.positionMm) <= tolerance + 100 && !hidden(light.positionMm))
   if (light) return { kind: 'light', id: light.id }
   if (wallHit) return wallHit
+  if (view.decals?.length) {
+    const decal = queryDecals(view.decals, bounds, tolerance)
+      .findLast(candidate => isDecalVisibleToView(view, candidate) && decalContains(candidate, ptMm, tolerance))
+    if (decal) return { kind: 'decal', id: decal.id }
+  }
 
   let topPath: PathV2 | undefined
   for (const path of queryPaths(view.paths, bounds, tolerance)) {
@@ -430,6 +469,11 @@ export function hitTestRectWorldView2D(source: WorldViewV2, rectMm: BoundsMm): H
   for (const [kind, entities] of [['light', queryLights(view.lights, box)], ['note', queryNotes(view.notes, box)]] as const) {
     for (const entity of entities) {
       if (contains(entity.positionMm) && !maskedForPlayer(view, entity.positionMm)) hits.push({ kind, id: entity.id })
+    }
+  }
+  if (view.decals?.length) {
+    for (const decal of queryDecals(view.decals, box)) {
+      if (contains(decal.positionMm) && isDecalVisibleToView(view, decal)) hits.push({ kind: 'decal', id: decal.id })
     }
   }
   return hits
@@ -552,6 +596,8 @@ export interface EditorToolConfig2D {
   lightRadiusMm?: number
   naturalBrush?: NaturalBrushConfig2D
   environmentBrush?: Omit<EnvironmentStrokeV2, 'pointsMm'>
+  decalStamp?: { kind: DecalKind; widthMm: number; depthMm: number; rotationDeg: number; opacity: number; tint?: string; seed: number }
+  noteConfig?: { mode: 'pin' | 'curved-label' | 'note'; pinNumber?: number; pinTone?: NotePinTone; labelStyle?: MapLetteringStyle; labelText?: string; fontScale?: number }
 }
 
 export type NaturalBrushConfig2D<Stroke extends NaturalSurfaceStrokeV2 = NaturalSurfaceStrokeV2> =
@@ -570,6 +616,8 @@ export type EditorDraft2D =
   | ({ tool: 'prop'; positionMm: PointMm; rotationDeg: number } & PropStamp2D)
   | { tool: 'light'; positionMm: PointMm; radiusMm: number }
   | { tool: 'note'; positionMm: PointMm }
+  | { tool: 'decal'; positionMm: PointMm }
+  | { tool: 'note-curve'; positionMm: PointMm; curvePointsMm: PointMm[] }
 
 export interface PointDraftState2D {
   pointCount: number
@@ -626,6 +674,7 @@ export interface Editor2DCallbacks {
   onCheckPlacement?(draft: EditorDraft2D): string | undefined
   onCheckMove?(items: readonly HitResult2D[], deltaMm: PointMm): string | undefined
   onMoveProp?(id: Id, newPosMm: PointMm): void
+  onMoveDecals?: (ids: Id[], deltaMm: PointMm) => void
   onAddPropSightline?(propId: Id, segmentLocalMm: [PointMm, PointMm]): void
   onCommitHeightfield?: (heightfield: TerrainHeightfieldV2, landform?: TerrainLandformStampV2) => void
   onTerrainPreview?: (preview?: TerrainStrokePreview) => void
@@ -685,13 +734,16 @@ type Gesture =
   | { kind: 'pan'; pointerId: number; startPx: ScreenPoint; centerMm: PointMm; moved?: boolean; click?: HitResult2D[]; place?: boolean; context?: boolean; lockedWarning?: boolean }
   | { kind: 'district'; pointerId: number; pointMm: PointMm }
   | { kind: 'draw'; pointerId: number; startPx: ScreenPoint; startMm: PointMm; straightPath: boolean }
+  | { kind: 'noteCurve'; pointerId: number; startPx: ScreenPoint; points: PointMm[] }
   | { kind: 'sightline'; pointerId: number; startMm: PointMm; propId: Id; transform: PropPlanTransform }
   | { kind: 'marquee'; pointerId: number; startPx: ScreenPoint; startMm: PointMm; hit: HitResult2D | null; additive: boolean; bounds?: BoundsMm }
   | { kind: 'move'; pointerId: number; startPx: ScreenPoint; startMm: PointMm; anchorMm: PointMm; deltaMm: PointMm;
-      items: BatchEntityRef[]; origins: Map<Id, PointMm>; clickSelection?: HitResult2D[]; anchorId: Id; moved: boolean; guide?: SnapGuide2D }
+      items: MovableHit[]; origins: Map<Id, PointMm>; clickSelection?: HitResult2D[]; anchorId: Id; moved: boolean; guide?: SnapGuide2D }
 
-function isMovable(hit: HitResult2D | null): hit is BatchEntityRef {
-  return hit?.kind === 'prop' || hit?.kind === 'light' || hit?.kind === 'note'
+type MovableHit = BatchEntityRef | { kind: 'decal'; id: Id }
+
+function isMovable(hit: HitResult2D | null): hit is MovableHit {
+  return hit?.kind === 'prop' || hit?.kind === 'light' || hit?.kind === 'note' || hit?.kind === 'decal'
 }
 
 function supportsPlanGroup(hit: HitResult2D) {
@@ -712,13 +764,15 @@ function uniqueHits(items: readonly HitResult2D[]): HitResult2D[] {
 
 function indexMovables(view: WorldViewV2) {
   type Movable = { positionMm: PointMm; locked: boolean } & (
-    { kind: 'prop'; entity: PropV2 } | { kind: 'light'; entity: LightV2 } | { kind: 'note'; entity: NoteV2 }
+    { kind: 'prop'; entity: PropV2 } | { kind: 'light'; entity: LightV2 } | { kind: 'note'; entity: NoteV2 } | { kind: 'decal'; entity: DecalV2 }
   )
   const index = new Map<Id, Movable>()
-  for (const [kind, entities] of [['prop', view.props], ['light', view.lights], ['note', view.notes]] as const) {
+  for (const [kind, entities] of [['prop', view.props], ['light', view.lights], ['note', view.notes], ['decal', view.decals ?? []]] as const) {
     for (const entity of entities) {
       const { id, positionMm, layerId } = entity
-      if (!maskedForPlayer(view, positionMm)) index.set(id, { kind, positionMm, locked: isLayerLocked(view, layerId), entity } as Movable)
+      if (kind === 'decal' && !isDecalVisibleToView(view, entity as DecalV2)) continue
+      if (kind !== 'decal' && maskedForPlayer(view, positionMm)) continue
+      index.set(id, { kind, positionMm, locked: isLayerLocked(view, layerId), entity } as Movable)
     }
   }
   return index
@@ -1642,15 +1696,17 @@ export class SceneweaveCanvas2DEditor {
       const props = new Map<PropV2, PropV2>()
       const lights = new Map<LightV2, LightV2>()
       const notes = new Map<NoteV2, NoteV2>()
+      const decals = new Map<DecalV2, DecalV2>()
       for (const [id, origin] of gesture.origins) {
         const original = this.movables.get(id)
         if (!original) continue
         const positionMm = translated(origin, gesture.deltaMm)
         if (original.kind === 'prop') props.set(original.entity, { ...original.entity, positionMm })
         else if (original.kind === 'light') lights.set(original.entity, { ...original.entity, positionMm })
-        else notes.set(original.entity, { ...original.entity, positionMm })
+        else if (original.kind === 'note') notes.set(original.entity, { ...original.entity, positionMm })
+        else decals.set(original.entity, { ...original.entity, positionMm })
       }
-      renderWorldPositionPreview2D(this.ctx, view, this.viewport, options, this.textures, { props, lights, notes }, this.motion)
+      renderWorldPositionPreview2D(this.ctx, view, this.viewport, options, this.textures, { props, lights, notes, decals }, this.motion)
     } else renderWorldView2D(this.ctx, view, this.viewport, options, this.textures, this.motion,
       !!gesture || !!terrainDraft || !!this.pinch || this.wheelEnd !== undefined || !!this.motion?.placement || !!this.sweep)
     const fluid = this.fluidArea(view)
@@ -1841,6 +1897,7 @@ export class SceneweaveCanvas2DEditor {
       case 'prop':
       case 'light':
       case 'note':
+      case 'decal':
         return !!this.movables.get(hit.id)?.locked
       case 'wall': {
         const wall = view.walls.find(item => item.id === hit.id)
@@ -2397,8 +2454,30 @@ export class SceneweaveCanvas2DEditor {
       } : undefined
       return { kind: 'prop', guide, prop, hud, group: group?.length ? group : undefined }
     }
+    if (gesture?.kind === 'noteCurve' && tool === 'note') {
+      const noteConfig = this.toolConfig.noteConfig
+      const labelStyle: MapLetteringStyle = noteConfig?.labelStyle ?? 'river'
+      const text = noteConfig?.labelText?.trim() || '地名标注'
+      const pts = cursorMm && (!gesture.points.at(-1) || distance(gesture.points.at(-1)!, cursorMm) >= 50)
+        ? [...gesture.points, cursorMm]
+        : gesture.points
+      return {
+        curvedLabelDraft: { pointsMm: pts, text, labelStyle, fontScale: noteConfig?.fontScale },
+        hud: cursorMm ? { pointMm: cursorMm, text: `曲线标注 · ${pts.length} 点` } : undefined,
+      }
+    }
     if (tool === 'light') return { kind: 'light', guide, pointMm: endMm, radiusMm: positiveMm(this.toolConfig.lightRadiusMm, 2700) }
-    if (tool === 'note') return { kind: 'note', guide, pointMm: endMm }
+    if (tool === 'decal') {
+      const stamp = this.toolConfig.decalStamp
+      if (!stamp) return { guide }
+      return { guide, decalStamp: { ...stamp, positionMm: endMm } }
+    }
+    if (tool === 'note') {
+      if (this.toolConfig.noteConfig?.mode === 'curved-label') {
+        return { kind: 'note', guide, pointMm: endMm, hud: { pointMm: endMm, text: '拖动绘制曲线标注 / 轻点放置' } }
+      }
+      return { kind: 'note', guide, pointMm: endMm }
+    }
     return { guide }
   }
 
@@ -2475,7 +2554,7 @@ export class SceneweaveCanvas2DEditor {
       return
     }
     if (distance(gesture.startPx, point) > TAP_PX) {
-      if (tool === 'light' || tool === 'note') {
+      if (tool === 'light' || tool === 'note' || tool === 'decal') {
         this.callbacks.onDrawingError?.('点击时鼠标移动过大未落点，请原地轻点放置。')
       }
       return
@@ -2485,6 +2564,7 @@ export class SceneweaveCanvas2DEditor {
     } else if (tool === 'light') {
       this.create({ tool, positionMm: endMm, radiusMm: positiveMm(this.toolConfig.lightRadiusMm, 2700) })
     } else if (tool === 'note') this.create({ tool, positionMm: endMm })
+    else if (tool === 'decal') this.create({ tool: 'decal', positionMm: endMm })
   }
 
   private resolveRectangle(tool: RectTool, polygon: PointMm[]): readonly PointMm[] | null {
@@ -2959,9 +3039,12 @@ export class SceneweaveCanvas2DEditor {
     if (!items.length || (!deltaMm.x && !deltaMm.y)) return
     const error = this.callbacks.onCheckMove?.(items, deltaMm)
     if (error) return this.callbacks.onDrawingError?.(error)
-    if (items.length === 1 && items[0].kind === 'prop' && this.callbacks.onMoveProp) {
-      this.callbacks.onMoveProp(items[0].id, { x: gesture.anchorMm.x + deltaMm.x, y: gesture.anchorMm.y + deltaMm.y })
-    } else this.callbacks.onBatchMove?.(items, deltaMm)
+    const decalIds = items.filter(item => item.kind === 'decal').map(item => item.id)
+    const batchItems = items.filter((item): item is BatchEntityRef => item.kind !== 'decal')
+    if (decalIds.length) this.callbacks.onMoveDecals?.(decalIds, deltaMm)
+    if (batchItems.length === 1 && batchItems[0].kind === 'prop' && !decalIds.length && this.callbacks.onMoveProp) {
+      this.callbacks.onMoveProp(batchItems[0].id, { x: gesture.anchorMm.x + deltaMm.x, y: gesture.anchorMm.y + deltaMm.y })
+    } else if (batchItems.length) this.callbacks.onBatchMove?.(batchItems, deltaMm)
   }
 
   private beginSculpt(view: WorldViewV2, pointerId: number, point: ScreenPoint): TerrainSculptGesture | null {
@@ -3149,6 +3232,9 @@ export class SceneweaveCanvas2DEditor {
         const stroke: StrokeGesture = { kind: 'stroke', pointerId, points: [], seed: ++this.strokeNumber, placements: [], brush }
         this.updateStroke(stroke, point)
         this.gesture = stroke
+      } else if (this.tool === 'note' && this.toolConfig.noteConfig?.mode === 'curved-label') {
+        const startMm = this.drawingPoint(point).pointMm
+        this.gesture = { kind: 'noteCurve', pointerId, startPx: point, points: [startMm] }
       } else this.gesture = {
         kind: 'draw', pointerId, startPx: point, startMm: this.drawingPoint(point).pointMm, straightPath: this.canDragStraightPath,
       }
@@ -3214,6 +3300,17 @@ export class SceneweaveCanvas2DEditor {
     }
     if (gesture?.kind === 'pan') this.panPreview(gesture, point)
     if (gesture?.kind === 'move') this.movePreview(gesture, point)
+    if (gesture?.kind === 'noteCurve') {
+      for (const sample of event.getCoalescedEvents?.() ?? []) {
+        const nextMm = screenToWorldMm(this.screenPoint(sample), this.viewport)
+        const last = gesture.points.at(-1)
+        if (!last || distance(last, nextMm) >= 200) gesture.points.push(nextMm)
+      }
+      const nextMm = screenToWorldMm(point, this.viewport)
+      const last = gesture.points.at(-1)
+      if (!last || distance(last, nextMm) >= 200) gesture.points.push(nextMm)
+    }
+    if (gesture?.kind === 'draw') { /* live preview reads cursor */ }
     if (gesture?.kind === 'marquee') this.marqueePreview(gesture, point)
     if (gesture?.kind === 'sculpt') gesture.stroke.advance(screenToWorldMm(point, this.viewport))
     this.refreshHover()
@@ -3272,6 +3369,21 @@ export class SceneweaveCanvas2DEditor {
       const a = integerPoint(propLocalPoint(gesture.transform, gesture.startMm))
       const b = integerPoint(propLocalPoint(gesture.transform, screenToWorldMm(point, this.viewport)))
       if (!samePoint(a, b)) this.callbacks.onAddPropSightline?.(gesture.propId, [a, b])
+    }
+    if (gesture.kind === 'noteCurve') {
+      const endMm = screenToWorldMm(point, this.viewport)
+      if (distance(gesture.startPx, point) > 12) {
+        const last = gesture.points.at(-1)
+        const raw = !last || distance(last, endMm) >= 50 ? [...gesture.points, endMm] : gesture.points
+        const smoothed = simplifyAndSmoothPolylineMm(raw)
+        const curvePointsMm = smoothed.length >= 2 ? smoothed : raw
+        if (curvePointsMm.length >= 2) {
+          const mid = curvePointsMm[Math.floor(curvePointsMm.length / 2)]
+          this.create({ tool: 'note-curve', positionMm: integerPoint(mid), curvePointsMm })
+        }
+      } else {
+        this.create({ tool: 'note', positionMm: this.drawingPoint(point).pointMm })
+      }
     }
     if (gesture.kind === 'draw') this.commitDrawing(gesture, point)
     if (gesture.kind === 'move') this.finishMove(gesture, point)

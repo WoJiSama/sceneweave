@@ -255,16 +255,83 @@ input.sw-ws-name:is(:focus, :hover) { border-color: var(--sw-line); background: 
   min-width: 3.2ch;
   color: var(--sw-muted);
 }
-.sw-ws-linear-prop select {
+.sw-ws-linear-prop select, .sw-ws-decal select, .sw-ws-note-bar select {
   min-width: 0;
   min-height: 26px;
-  max-width: 10rem;
+  max-width: 9.5rem;
   border: 1px solid var(--sw-line);
   border-radius: 8px;
   background: var(--sw-panel);
-  color: var(--sw-text);
-  padding: 2px 5px;
-  font: inherit;
+  color: inherit;
+  padding: 2px 6px;
+  font-size: 12px;
+}
+.sw-ws-decal, .sw-ws-note-bar, .sw-ws-decal-slider {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  font-size: 12px;
+}
+.sw-ws-decal > *, .sw-ws-note-bar > * { flex: none; }
+.sw-ws-decal input[type="range"] {
+  accent-color: var(--sw-gold);
+  width: 46px;
+  padding: 0;
+  min-height: 24px;
+}
+.sw-ws-decal input[type="range"] + span {
+  min-width: 3.1ch;
+  color: var(--sw-muted);
+}
+.sw-ws-decal .sw-ws-button, .sw-ws-note-bar .sw-ws-button {
+  min-height: 26px;
+  padding: 3px 6px;
+  gap: 3px;
+  border-color: var(--sw-line);
+}
+.sw-ws-note-bar .sw-ws-segments > button { min-height: 26px; padding-inline: 6px; gap: 3px; }
+.sw-ws-note-bar input[type="text"] {
+  min-height: 26px;
+  width: 11.5rem;
+  border: 1px solid var(--sw-line);
+  border-radius: 8px;
+  background: var(--sw-panel);
+  color: inherit;
+  padding: 2px 7px;
+  font-size: 12px;
+}
+.sw-ws-pin-tones {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding-inline: 2px;
+}
+.sw-ws-pin-tone {
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border-radius: 999px;
+  border: 2px solid transparent;
+  cursor: pointer;
+}
+.sw-ws-pin-tone[aria-pressed="true"] {
+  border-color: var(--sw-text);
+  box-shadow: 0 0 0 1px var(--sw-panel);
+}
+.sw-ws-pin-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding-inline: 4px;
+  border-radius: 999px;
+  background: var(--sw-accent-soft, rgba(164, 58, 42, 0.14));
+  color: inherit;
+  font-size: 11px;
+  font-weight: 700;
 }
 .sw-ws-district-more {
   position: relative;

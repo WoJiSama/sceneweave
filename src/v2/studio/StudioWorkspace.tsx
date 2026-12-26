@@ -6,13 +6,13 @@ import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useId, useLayou
 import type { PointerEvent as ReactPointerEvent, ReactNode } from 'react'
 import type { BufferGeometry, Material, Object3D, Texture } from 'three'
 import {
-  ARCHIVE_LIMITS, ATMOSPHERE_MOODS, buildDefaultPropSightlinesMm, collectViewPackIds, computeClearanceWarnings, defaultCarveDefaults, defaultWeatheringForPack, districtForestRole, emptyPlayerView, filterWorldForAudience, visibleAudienceFloors, getMapStylePreset, getPackPropLabel, inspectImageBytes as inspectStaticImageBytes,
-  clampOpeningOnWall, createNaturalSurface, footprintInside, getAssemblyFocus, getTacticalGrid, getTokenFootprintMm, isBuildingLocked, isLayerLocked, MAP_STYLE_PRESETS, matchesConstructionSite, MAX_NATURAL_STROKES, PackRegistry, pointInPolygonMm,
+  ARCHIVE_LIMITS, ATMOSPHERE_MOODS, buildDefaultPropSightlinesMm, collectViewPackIds, computeClearanceWarnings, DECAL_KIND_LABELS, defaultCarveDefaults, defaultWeatheringForPack, districtForestRole, emptyPlayerView, extractNearestHostCurveMm, filterWorldForAudience, visibleAudienceFloors, getMapStylePreset, getPackPropLabel, getStoryDecalPreset, inspectImageBytes as inspectStaticImageBytes,
+  clampOpeningOnWall, createNaturalSurface, footprintInside, getAssemblyFocus, getTacticalGrid, getTokenFootprintMm, isBuildingLocked, isLayerLocked, MAP_STYLE_PRESETS, matchesConstructionSite, MAX_NATURAL_STROKES, nextEncounterPinNumber, PackRegistry, pointInPolygonMm, STORY_DECAL_PRESETS,
   adaptsVegetation, canAdaptVegetation, joinedPropIds, layoutBuildingDetails, moodEnvironmentPatch, propFixtureGlow, relationGroupIds, resolveAssemblyLayerId, resolveLookStyle, resolveMapStylePresetId, resolveMood, resolveWeathering, sameJsonValue, setNaturalSurfacePreset, wallLengthMm, WorldStore, type BatchEntityRef, type RelationGroupRef,
 } from '@sceneweave/core'
 import type {
   CreateDistrictInput, DistrictEdit, DistrictV2,
-  ArtStyle2D, AssetUsageRole, AtmosphereMood, Audience, AudienceSceneV2, BoundsMm, BuildingV2, CameraViewpointV2, FlagshipMapStyleId, FloorCompositionV2, DerivedRelationRecordV2, EmbeddedAssetV2, EnvironmentV2, FloorUnderlayV2, FloorV2, FluidSettingsV2, Id, MapTokenPlacementV2, MaterialCategory, NoteV2, OpeningAssetRefV2, OpeningV2, PathV2, PointMm, PropV2,
+  ArtStyle2D, AssetUsageRole, AtmosphereMood, Audience, AudienceSceneV2, BoundsMm, BuildingV2, CameraViewpointV2, DecalKind, FlagshipMapStyleId, FloorCompositionV2, DerivedRelationRecordV2, EmbeddedAssetV2, EnvironmentV2, FloorUnderlayV2, FloorV2, FluidSettingsV2, Id, MapLetteringStyle, MapTokenPlacementV2, MaterialCategory, NotePinTone, NoteV2, OpeningAssetRefV2, OpeningV2, PathV2, PointMm, PropV2,
   FrontageV2, LightingLook, NaturalSeasonV2, NaturalSurfaceV2, RoofMaterialKind, RoofMode, RoomCarveKind, RoomFusionModeV2, StageMode3D, SurfaceAssetRefV2, TimeOfDay, TokenFootprintV2, TownRoofTone, Visibility, WallStyleKind, WeatheringLevel, WorldDocumentV2, WorldViewV2,
 } from '@sceneweave/core'
 import {
@@ -50,9 +50,9 @@ import { placementMotion } from './placement-motion.js'
 import { groundOnly, groundProjection, placementChecks } from './placement-support.js'
 import { categories, categoryOf, MapToolRail, railTools, ToolChoices, type Category } from './MapToolRail.js'
 import {
-  CanvasContextMenu, CarveBarControls, DISTRICT_ECOLOGIES, DistrictActions, DistrictCutInsertBar, DistrictInlineBar, LinearPropControls, ToolContextBar, ViewportRail, WorkspaceFooter, WorkspaceTopBar,
+  CanvasContextMenu, CarveBarControls, DecalBarControls, DISTRICT_ECOLOGIES, DistrictActions, DistrictCutInsertBar, DistrictInlineBar, LinearPropControls, NoteBarControls, ToolContextBar, ViewportRail, WorkspaceFooter, WorkspaceTopBar,
   atmospherePeriod, nextOnionSkinMode, readWorkspaceLayout, saveWorkspaceLayout, shouldAutoOpenLeftPanel,
-  type CarveOperation, type CarveShape, type DistrictDrawingSettings, type DistrictInlineBarProps, type OnionSkinMode, type SelectionOwner, type WorkspaceIntent, type WorkspaceLayout, type WorkspaceMenu,
+  type CarveOperation, type CarveShape, type DistrictDrawingSettings, type DistrictInlineBarProps, type NoteToolMode, type OnionSkinMode, type SelectionOwner, type WorkspaceIntent, type WorkspaceLayout, type WorkspaceMenu,
 } from './workspace/index.js'
 import { describeHit2D, sampleEyedropperTarget, type EyedropperSample } from './eyedropper.js'
 import { getLinearPropPreset, LINEAR_PROP_PRESETS, planLinearPropPlacements, type LinearPropPresetId } from './linear-prop-presets.js'
@@ -89,7 +89,7 @@ import { FeedbackOverlay } from './FeedbackOverlay.js'
 import { PRESET_ASSET_TAGS, ROLE_LABELS } from './pack-asset-metadata.js'
 import { bakePersonalModelThumbnails, requestLazyModelThumb } from './thumb-baker.js'
 import {
-  LightInspector, LightToolPresets, MultiInspector, NoteInspector, OpeningInspector, OpeningToolPresets,
+  DecalInspector, LightInspector, LightToolPresets, MultiInspector, NoteInspector, OpeningInspector, OpeningToolPresets,
   PathInspector, PrivacyMaskInspector, PropInspector, RoomInspector, TerrainInspector, WallInspector, WaterExtraFields,
   type LightToolPreset, type MultiSelectionSummaryItem, type OpeningToolPreset,
 } from './inspector/index.js'
@@ -375,7 +375,7 @@ const toolHints: Record<Tool2D, string> = {
   terrain: '拖出地面区域', water: '拖出水域', road: '逐点绘制 · 双击或 Enter 完成', bridge: '逐点绘制 · 双击或 Enter 完成',
   stairs: '逐点绘制楼梯 · 双击或 Enter 完成', ramp: '逐点绘制坡道 · 双击或 Enter 完成', 'terrain-sculpt': '拖动雕塑地形',
   'nature-brush': '拖动绘制地表 · 松开应用笔画 · Esc 取消当前笔画',
-  'prop-scatter': '拖动笔刷批量撒点 · 单步撤销', 'prop-line': '按住拖出路径沿线连续铺设物件 · 单步撤销', prop: '点击放置 · 可旋转印章', light: '点击放置光源', mask: '拖出玩家遮罩', note: '点击放置注记',
+  'prop-scatter': '拖动笔刷批量撒点 · 单步撤销', 'prop-line': '按住拖出路径沿线连续铺设物件 · 单步撤销', prop: '点击放置 · 可旋转印章', decal: '点击铺设故事贴花 · R 旋转 · 单步撤销', light: '点击放置光源', mask: '拖出玩家遮罩', note: '点击放置图钉/注记 · 弯曲地名模式下拖出弧线',
 }
 
 const scatterPresets = { forest: '林地树丛', meadow: '草地花灌', rocks: '乱石废墟', camp: '营地杂物', current: '当前物件' }
@@ -387,7 +387,7 @@ const snapSteps: readonly SnapStepMm[] = [1000, 500, 250, 100]
 const placementModes: Record<PropPlacementMode3D, string> = { auto: '自动', ground: '贴地', surface: '桌面', wall: '贴墙' }
 function isPathTool(tool: Tool2D): tool is PathV2['kind'] { return Object.hasOwn(pathNames, tool) }
 
-const geometryCollections = ['layers', 'floors', 'buildings', 'rooms', 'walls', 'terrainAreas', 'paths', 'props', 'lights', 'privacyMasks', 'notes', 'assets', 'enclosures', 'excavations', 'escarpments'] as const
+const geometryCollections = ['layers', 'floors', 'buildings', 'rooms', 'walls', 'terrainAreas', 'paths', 'props', 'decals', 'lights', 'privacyMasks', 'notes', 'assets', 'enclosures', 'excavations', 'escarpments'] as const
 const lightingLookLabels: Record<LightingLook, string> = { miniature: '清透微缩', monumental: '史诗巨构' }
 
 // Studio reads the URL before loading the renderer. Keep this in sync with a4-contract.ts.
@@ -1163,6 +1163,16 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const [linearPropPresetId, setLinearPropPresetId] = useState<LinearPropPresetId>(LINEAR_PROP_PRESETS[0].id)
   const [linearPropSpacingMm, setLinearPropSpacingMm] = useState<number>(LINEAR_PROP_PRESETS[0].defaultSpacingMm)
   const [linearPropJitter, setLinearPropJitter] = useState<boolean>(LINEAR_PROP_PRESETS[0].defaultJitterMm > 0)
+  const [decalKind, setDecalKind] = useState<DecalKind>('bloodstain')
+  const [decalSizeScale, setDecalSizeScale] = useState<number>(1)
+  const [decalOpacity, setDecalOpacity] = useState<number>(0.85)
+  const [decalRotationDeg, setDecalRotationDeg] = useState<number>(0)
+  const [decalVisibility, setDecalVisibility] = useState<Visibility>('public')
+  const [decalSeed, setDecalSeed] = useState<number>(17)
+  const [noteToolMode, setNoteToolMode] = useState<NoteToolMode>('note')
+  const [notePinTone, setNotePinTone] = useState<NotePinTone>('crimson')
+  const [noteLabelStyle, setNoteLabelStyle] = useState<MapLetteringStyle>('region')
+  const [noteCurveText, setNoteCurveText] = useState<string>('微光河谷')
   const [areaShape, setAreaShape] = useState<Exclude<DrawShapeMode, 'brush'>>('rect')
   const [terrainShape, setTerrainShape] = useState<Exclude<DrawShapeMode, 'circle'>>('rect')
   const [brushWidthMm, setBrushWidthMm] = useState(1500)
@@ -1562,7 +1572,9 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const slotContext = { view, selectedProp, store, setNaturalSeason }
   const selectedLight = hit?.kind === 'light' ? view.lights.find(light => light.id === hit.id) : undefined
   const selectedNote = hit?.kind === 'note' ? view.notes.find(note => note.id === hit.id) : undefined
-  const layerOwner = selectedRoom ?? selectedWall ?? selectedArea ?? selectedPath ?? selectedProp ?? selectedLight ?? selectedNote
+  const selectedDecal = hit?.kind === 'decal' ? view.decals?.find(item => item.id === hit.id) : undefined
+  const nextPinNumber = useMemo(() => nextEncounterPinNumber(doc, activeFloor.id), [doc, activeFloor.id])
+  const layerOwner = selectedRoom ?? selectedWall ?? selectedArea ?? selectedPath ?? selectedProp ?? selectedDecal ?? selectedLight ?? selectedNote
   const editingLayer = isGM && assemblyFocus ? layers.find(layer => layer.id === assemblyFocus.layerId && layer.assemblyId === assemblyFocus.assemblyId) : undefined
   const activeLayerId = editingLayer?.id
   const practicing = isGM && practiceFloor === activeFloor.id && !editingLayer
@@ -3248,10 +3260,74 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         if (id) selectNew('privacyMask', `${id}:0`)
         break
       }
-      case 'note':
-        selectNew('note', apply(() => store.addNote({ floorId, layerId: activeLayerId, positionMm: draft.positionMm,
-          visibility: noteScope, kind: noteScope === 'gm' ? 'note' : 'label', text: noteText.trim() || '注记' }, site)))
+      case 'decal': {
+        const preset = getStoryDecalPreset(decalKind)
+        const id = apply(() => store.addDecal({
+          floorId,
+          layerId: activeLayerId,
+          kind: decalKind,
+          positionMm: draft.positionMm,
+          widthMm: Math.round(preset.defaultWidthMm * decalSizeScale),
+          depthMm: Math.round(preset.defaultDepthMm * decalSizeScale),
+          rotationDeg: decalRotationDeg,
+          opacity: decalOpacity,
+          ...(preset.defaultTint ? { tint: preset.defaultTint } : {}),
+          seed: decalSeed,
+          visibility: decalVisibility,
+        }))
+        if (id) {
+          setDecalSeed(s => (s + 37) >>> 0)
+          selectNew('decal', id)
+        }
         break
+      }
+      case 'note-curve': {
+        const labelText = noteCurveText.trim() || noteText.trim() || '地名标注'
+        selectNew('note', apply(() => store.addNote({
+          floorId,
+          layerId: activeLayerId,
+          positionMm: draft.positionMm,
+          visibility: noteScope,
+          kind: 'label',
+          text: labelText,
+          curvePointsMm: draft.curvePointsMm,
+          labelStyle: noteLabelStyle,
+          fontScale: noteLabelStyle === 'region' ? 1.25 : 1,
+        }, site)))
+        break
+      }
+      case 'note': {
+        if (noteToolMode === 'pin') {
+          const pinNum = nextEncounterPinNumber(store.getSnapshot(), floorId)
+          selectNew('note', apply(() => store.addNote({
+            floorId,
+            layerId: activeLayerId,
+            positionMm: draft.positionMm,
+            visibility: noteScope,
+            kind: 'note',
+            title: noteText.trim() || `遭遇点 ${pinNum}`,
+            text: noteText.trim() || '',
+            pinNumber: pinNum,
+            pinTone: notePinTone,
+          }, site)))
+        } else if (noteToolMode === 'curved-label') {
+          const labelText = noteCurveText.trim() || noteText.trim() || '地名标注'
+          selectNew('note', apply(() => store.addNote({
+            floorId,
+            layerId: activeLayerId,
+            positionMm: draft.positionMm,
+            visibility: noteScope,
+            kind: 'label',
+            text: labelText,
+            labelStyle: noteLabelStyle,
+            fontScale: noteLabelStyle === 'region' ? 1.25 : 1,
+          }, site)))
+        } else {
+          selectNew('note', apply(() => store.addNote({ floorId, layerId: activeLayerId, positionMm: draft.positionMm,
+            visibility: noteScope, kind: noteScope === 'gm' ? 'note' : 'label', text: noteText.trim() || '注记' }, site)))
+        }
+        break
+      }
     }
   }
 
@@ -3879,6 +3955,9 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         const refs = items.filter(isMovable)
         if (isGM && !modal && refs.length) apply(() => store.batchMoveEntities(activeFloor.id, refs, deltaMm))
       },
+      onMoveDecals(ids, deltaMm) {
+        if (isGM && !modal && ids.length) apply(() => store.moveDecals(activeFloor.id, ids, deltaMm))
+      },
       onContextMenu(info) {
         if (!isGM || modal) return
         setEyedropperActive(false)
@@ -4128,10 +4207,34 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
             seed: carveSeed,
           }
         : undefined,
+      decalStamp: canvasTool === 'decal' && isGM
+        ? (() => {
+            const preset = getStoryDecalPreset(decalKind)
+            return {
+              kind: decalKind,
+              widthMm: Math.round(preset.defaultWidthMm * decalSizeScale),
+              depthMm: Math.round(preset.defaultDepthMm * decalSizeScale),
+              rotationDeg: decalRotationDeg,
+              opacity: decalOpacity,
+              ...(preset.defaultTint ? { tint: preset.defaultTint } : {}),
+              seed: decalSeed,
+            }
+          })()
+        : undefined,
+      noteConfig: canvasTool === 'note' && isGM
+        ? {
+            mode: noteToolMode,
+            pinNumber: nextPinNumber,
+            pinTone: notePinTone,
+            labelStyle: noteLabelStyle,
+            labelText: noteCurveText.trim() || '地名标注',
+            fontScale: noteLabelStyle === 'region' ? 1.25 : 1,
+          }
+        : undefined,
       naturalBrush: editingNature ? naturalBrush : undefined,
       environmentBrush: editingLocal ? localBrush : undefined,
     })
-  }, [show2D, isGM, canvasTool, allowAirborne, stamp, armedAsset, personalStamp, propSample, furniture, tokenStamp, pose, pathWidthMm, brushWidthMm, carveBrushWidthMm, carveKind, carveOp, carveMergeExplicit, carveSeed, linearPropPresetId, linearPropSpacingMm, linearPropJitter, riverStroke, shapeMode, wallMode, step, snapMm, snapMode, snapToEndpoints, snapToEdges, scatter, editingNature, naturalBrush, editingLocal, localBrush, extensionHost, catalogPackId, doc.packId])
+  }, [show2D, isGM, canvasTool, allowAirborne, stamp, armedAsset, personalStamp, propSample, furniture, tokenStamp, pose, pathWidthMm, brushWidthMm, carveBrushWidthMm, carveKind, carveOp, carveMergeExplicit, carveSeed, linearPropPresetId, linearPropSpacingMm, linearPropJitter, decalKind, decalSizeScale, decalRotationDeg, decalOpacity, decalSeed, noteToolMode, nextPinNumber, notePinTone, noteLabelStyle, noteCurveText, riverStroke, shapeMode, wallMode, step, snapMm, snapMode, snapToEndpoints, snapToEdges, scatter, editingNature, naturalBrush, editingLocal, localBrush, extensionHost, catalogPackId, doc.packId])
 
   useLayoutEffect(() => {
     if (isGM && show2D && editor.current) {
@@ -4787,6 +4890,16 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         chooseRailTool('light')
         break
       }
+      case 'decal': {
+        const preset = getStoryDecalPreset(sample.decalKind)
+        setDecalKind(sample.decalKind)
+        setDecalSizeScale(Math.max(0.5, Math.min(2, Number((sample.widthMm / preset.defaultWidthMm).toFixed(2)))))
+        setDecalOpacity(sample.opacity)
+        setDecalRotationDeg(sample.rotationDeg)
+        setDecalVisibility(sample.visibility)
+        chooseRailTool('decal')
+        break
+      }
       case 'note': {
         chooseRailTool('note')
         break
@@ -4843,6 +4956,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       }
     }
     if (props.length) apply(() => store.batchRotateProps(props.map(prop => prop.id), reverse ? -90 : 90))
+    else if (selectedDecal) apply(() => store.updateDecal(selectedDecal.id, { rotationDeg: (selectedDecal.rotationDeg + (reverse ? -45 : 45) + 360) % 360 }))
   }
 
   function deleteSelection() {
@@ -4866,6 +4980,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         case 'opening': return store.deleteOpening(hit.wallId, hit.id)
         case 'path': return store.deletePath(hit.id)
         case 'terrainArea': return store.deleteTerrainArea(hit.id)
+        case 'decal': return store.deleteDecal(hit.id)
         case 'privacyMask': return store.deletePrivacyMask(hit.id.replace(/:\d+$/, ''))
       }
     })
@@ -4893,6 +5008,10 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   function toggleQuickVisibility() {
     if (movable.length === 1) {
       toggleVisibility(movable[0])
+      return
+    }
+    if (selectedDecal) {
+      apply(() => store.updateDecal(selectedDecal.id, { visibility: selectedDecal.visibility === 'gm' ? 'public' : 'gm' }))
       return
     }
     const source = selectedRoom ?? selectedPath ?? selectedArea
@@ -5103,6 +5222,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       event.stopImmediatePropagation()
       if (!event.repeat) {
         if (tool === 'prop') rotateStamp(event.shiftKey)
+        else if (tool === 'decal') setDecalRotationDeg(deg => (deg + (event.shiftKey ? 315 : 45)) % 360)
         else rotateSelection(event.shiftKey)
       }
     } else return
@@ -5245,7 +5365,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   }
 
   function renderLayerField() {
-    if (!layerOwner || !hit || hit.kind === 'privacyMask') return null
+    if (!layerOwner || !hit || hit.kind === 'privacyMask' || hit.kind === 'decal') return null
     const ref = hit.kind === 'opening' ? { kind: 'wall' as const, id: hit.wallId } : { kind: hit.kind, id: hit.id }
     return <>
       <div className="sw-inline-field"><label htmlFor={entityLayerId}>{hit.kind === 'opening' ? '墙体所属图层' : '所属图层'}</label>
@@ -6904,6 +7024,17 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         onDelete={() => { apply(() => store.deleteLight(selectedLight.id)) }}
       /></>
     }
+    if (selectedDecal) {
+      return <DecalInspector
+        decal={selectedDecal}
+        grid={grid}
+        layers={doc.layers ?? []}
+        locked={selectedLocked}
+        lockedReason={selectedLockReason}
+        onUpdate={patch => { apply(() => store.updateDecal(selectedDecal.id, patch)) }}
+        onDelete={() => { if (apply(() => store.deleteDecal(selectedDecal.id))) setSelectedItems([]) }}
+      />
+    }
     if (selectedNote) {
       return <NoteInspector
         note={selectedNote}
@@ -6911,6 +7042,18 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         layers={doc.layers ?? []}
         locked={selectedLocked}
         lockedReason={selectedLockReason}
+        onSnapCurveToHost={() => {
+          const snapped = extractNearestHostCurveMm(view, selectedNote.positionMm)
+          if (!snapped) {
+            notifyToast('附近 4.5 米内未找到道路或河道中心线。', { tone: 'info' })
+            return
+          }
+          apply(() => store.updateNote(selectedNote.id, {
+            kind: 'label',
+            curvePointsMm: snapped.curvePointsMm,
+            labelStyle: snapped.labelStyle,
+          }))
+        }}
         onUpdate={patch => {
           if ('layerId' in patch) {
             apply(() => store.setEntityLayer({ kind: 'note', id: selectedNote.id }, patch.layerId ?? null))
@@ -6994,9 +7137,10 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const minimumStoreys = quickBuilding ? Math.max(1, ...convertedStoreys(doc, frontage && selectedRoom
     ? [selectedRoom.id] : quickBuilding.roomIds).map(room => room.storeySection!.storeyNumber)) : 1
   const quickBuildingLocked = selectedLocked || housesLocked || (!!quickBuilding && isBuildingLocked(doc, quickBuilding))
-  const quickVisibility = (selectedRoom ?? selectedProp ?? selectedPath ?? selectedArea ?? selectedLight ?? selectedNote)?.visibility
+  const quickVisibility = (selectedRoom ?? selectedProp ?? selectedDecal ?? selectedPath ?? selectedArea ?? selectedLight ?? selectedNote)?.visibility
   const quickLabel = visibleSelection.length > 1 ? `已选 ${visibleSelection.length} 项`
     : selectedRoom?.mapLabel?.name || selectedRoom?.name || selectedProp?.name || selectedNote?.title
+      || (selectedDecal ? (selectedDecal.label?.trim() || DECAL_KIND_LABELS[selectedDecal.kind]) : undefined)
       || selectedArea?.mapLabel?.name || selectedPath?.mapLabel?.name || selectedOpening?.name
       || railTools.find(entry => entry.tool === (selectedPath?.kind ?? selectedOpening?.kind))?.label
       || (selectedArea ? selectedArea.kind === 'water' ? '水域' : '地形'
@@ -7189,8 +7333,8 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         {isPathTool(tool) && !pointDraft?.extendingPathId &&
           <Segmented label="路径形状" choices={{ polygon: '折线', freehand: '手绘' }} value={pathShape} onChange={setPathShape} />}
       </>}
-      {(tool === 'prop' || tool === 'prop-scatter' || tool === 'prop-line') && <Segmented label="物件放置模式"
-        choices={{ prop: '单点印章', 'prop-scatter': '撒点笔刷', 'prop-line': '沿线刷' }}
+      {(tool === 'prop' || tool === 'prop-scatter' || tool === 'prop-line' || tool === 'decal') && <Segmented label="物件放置模式"
+        choices={{ prop: '单点印章', 'prop-scatter': '撒点笔刷', 'prop-line': '沿线刷', decal: '故事贴花' }}
         value={tool} onChange={chooseTool} />}
       {tool === 'prop-line' && <LinearPropControls
         presets={LINEAR_PROP_PRESETS}
@@ -7200,6 +7344,35 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         onPresetChange={selectLinearPropPreset}
         onSpacingChange={setLinearPropSpacingMm}
         onJitterChange={setLinearPropJitter}
+      />}
+      {tool === 'decal' && <DecalBarControls
+        presets={STORY_DECAL_PRESETS}
+        kind={decalKind}
+        sizeScale={decalSizeScale}
+        opacity={decalOpacity}
+        rotationDeg={decalRotationDeg}
+        visibility={decalVisibility}
+        onKindChange={next => {
+          setDecalKind(next)
+          setDecalOpacity(getStoryDecalPreset(next).defaultOpacity)
+        }}
+        onSizeScaleChange={setDecalSizeScale}
+        onOpacityChange={setDecalOpacity}
+        onRotate={() => setDecalRotationDeg(deg => (deg + 45) % 360)}
+        onVisibilityChange={setDecalVisibility}
+      />}
+      {tool === 'note' && <NoteBarControls
+        mode={noteToolMode}
+        nextPinNumber={nextPinNumber}
+        pinTone={notePinTone}
+        labelStyle={noteLabelStyle}
+        labelText={noteCurveText}
+        visibility={noteScope}
+        onModeChange={setNoteToolMode}
+        onPinToneChange={setNotePinTone}
+        onLabelStyleChange={setNoteLabelStyle}
+        onLabelTextChange={setNoteCurveText}
+        onVisibilityChange={setNoteScope}
       />}
       {tool === 'prop' && !tokenStamp && <label className="sw-check"><input type="checkbox" checked={continuous}
         onChange={event => setContinuous(event.currentTarget.checked)} />连续放置</label>}
@@ -7264,9 +7437,9 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
               }}><i style={{ backgroundColor: roofMaterialColors[material] }} /></button>)}
         </div>
       </>}
-      {(buildingGroup || movable.some(item => item.kind === 'prop')) &&
+      {(buildingGroup || movable.some(item => item.kind === 'prop') || !!selectedDecal) &&
         <button type="button" className="sw-button" disabled={selectedLocked} onClick={() => rotateSelection()}>
-          <RotateCw size={14} aria-hidden="true" />旋转 90°
+          <RotateCw size={14} aria-hidden="true" />{selectedDecal ? '旋转 45°' : '旋转 90°'}
         </button>}
       {quickVisibility && <button type="button" className="sw-button" aria-pressed={quickVisibility === 'gm'}
         title={quickVisibility === 'gm' ? '设为公开' : '设为秘密'} disabled={selectedLocked} onClick={toggleQuickVisibility}>

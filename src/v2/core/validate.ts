@@ -39,7 +39,12 @@ const id = z.string().min(1)
 const mm = z.number().int()
 const pointMm = z.object({ x: mm, y: mm })
 const signText = z.string().trim().min(1).max(48).regex(/^[^\r\n\t]+$/u)
-const mapLabel = z.strictObject({ name: signText, landmark: z.boolean().optional(), offsetMm: pointMm.optional() }).optional()
+const mapLabel = z.strictObject({
+  name: signText,
+  landmark: z.boolean().optional(),
+  offsetMm: pointMm.optional(),
+  curveAlongHost: z.boolean().optional(),
+}).optional()
 const streetAddress = z.strictObject({ streetId: id, number: signText.max(12) }).optional()
 const ringMm = z.array(pointMm).min(3)
 const visibility = z.enum(['public', 'gm'])
@@ -617,9 +622,33 @@ const maskSchema = z.object({
   bottomElevationMm: spatialElevation.optional(), topElevationMm: spatialElevation.optional(),
 }).refine(mask => mask.bottomElevationMm === undefined ? mask.topElevationMm === undefined
   : mask.topElevationMm !== undefined && mask.topElevationMm > mask.bottomElevationMm, '遮罩需同时设置底部和顶部，顶部必须高于底部')
+const notePinToneSchema = z.enum(['crimson', 'amber', 'cobalt', 'emerald', 'slate'])
+const mapLetteringStyleSchema = z.enum(['region', 'river', 'road', 'landmark', 'banner'])
+const decalKindSchema = z.enum([
+  'bloodstain', 'scorch', 'floor-crack', 'arcane-circle', 'woven-rug',
+  'footprints', 'wagon-ruts', 'rubble', 'oil-puddle', 'chalk-sigil',
+])
 const noteSchema = z.object({
   ...layerable, positionMm: pointMm, title: z.string().optional(), text: z.string(),
   kind: z.enum(['note', 'clue', 'label']), visibility,
+  pinNumber: mm.min(1).max(99).optional(),
+  pinTone: notePinToneSchema.optional(),
+  curvePointsMm: z.array(pointMm).min(2).max(64).optional(),
+  labelStyle: mapLetteringStyleSchema.optional(),
+  fontScale: z.number().finite().min(0.5).max(3).optional(),
+})
+const decalSchema = z.object({
+  ...layerable,
+  kind: decalKindSchema,
+  positionMm: pointMm,
+  widthMm: mm.min(200).max(20_000),
+  depthMm: mm.min(200).max(20_000),
+  rotationDeg: z.number().finite(),
+  opacity: z.number().finite().min(0.15).max(1),
+  tint: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional(),
+  seed: mm,
+  visibility,
+  label: z.string().max(80).optional(),
 })
 const assetSchema = z.object({
   id, mimeType: z.enum(['image/png', 'image/jpeg', 'image/webp', 'model/gltf-binary']),
@@ -684,7 +713,9 @@ const worldFields = z.object({
   environment: environmentSchema, floors: z.array(floorSchema).min(1), buildings: z.array(buildingSchema),
   rooms: z.array(roomSchema), walls: z.array(wallSchema), terrainAreas: z.array(terrainSchema),
   paths: z.array(pathSchema), props: z.array(propSchema), lights: z.array(lightSchema),
-  privacyMasks: z.array(maskSchema), notes: z.array(noteSchema), assets: z.record(id, assetSchema), extras,
+  privacyMasks: z.array(maskSchema), notes: z.array(noteSchema),
+  decals: z.array(decalSchema).max(4096).optional(),
+  assets: z.record(id, assetSchema), extras,
   extensions: z.record(z.string(), z.unknown()).optional(),
 })
 
@@ -942,7 +973,7 @@ export function* parseOpeningSteps(text: string, options: ExtensionOptions): Gen
     raw && typeof raw === 'object' ? Object.getOwnPropertyDescriptor(raw, 'extensions')?.value : undefined)
   const terrain = { floors: true, terrainAreas: true, escarpments: true } as const
   const structures = { buildings: true, rooms: true, walls: true } as const
-  const contents = { paths: true, props: true, notes: true, lights: true } as const
+  const contents = { paths: true, props: true, notes: true, decals: true, lights: true } as const
   const a = worldFields.pick(terrain).parse(raw)
   yield
   const b = worldFields.pick(structures).parse(raw)

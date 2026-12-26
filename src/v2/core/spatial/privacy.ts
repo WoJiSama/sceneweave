@@ -207,6 +207,7 @@ export function spatialDocument(doc: WorldDocumentV2, audience: Audience, concea
       ? { ...wall, openings: [], surfaceAssetRef: undefined } : wall),
     paths: doc.paths.filter(accessible), props: doc.props.filter(occupant), lights: doc.lights.filter(occupant),
     privacyMasks: doc.privacyMasks.filter(accessible), notes: doc.notes.filter(accessible),
+    ...(doc.decals?.length ? { decals: doc.decals.filter(accessible) } : {}),
   }
 }
 

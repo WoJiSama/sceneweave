@@ -35,7 +35,7 @@ describe('workspace registry', () => {
       P: 'road', G: 'terrain', T: 'terrain-sculpt', O: 'prop', B: 'prop-scatter',
       V: 'select', L: 'light', M: 'mask', N: 'note',
     })
-    expect(new Set(WORKSPACE_RAIL_TOOLS.map(item => item.tool)).size).toBe(18)
+    expect(new Set(WORKSPACE_RAIL_TOOLS.map(item => item.tool)).size).toBe(19)
     expect(categoryOfTool('nature-brush')).toBe('terrain')
     expect(categoryOfTool('terrain-sculpt')).toBe('terrain')
     expect(categoryOfTool('stairs')).toBe('inside')
@@ -44,6 +44,7 @@ describe('workspace registry', () => {
     expect(categoryOfTool('road')).toBe('paths')
     expect(categoryOfTool('prop-scatter')).toBe('items')
     expect(categoryOfTool('prop-line')).toBe('items')
+    expect(categoryOfTool('decal')).toBe('items')
     expect(categoryOfTool('note')).toBe('gm')
   })
 

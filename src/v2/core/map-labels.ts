@@ -14,6 +14,10 @@ export interface MapLabelEntry {
   positionMm: PointMm
   elevationMm: number
   spanMm: number
+  /** Optional host centerline for curved cartographic lettering along roads & rivers. */
+  curveMm?: PointMm[]
+  /** Distinguishes curved river lettering from land/road lettering. */
+  isWater?: boolean
 }
 
 type Place = RoomV2 | PathV2 | TerrainAreaV2
@@ -82,8 +86,19 @@ export function collectMapLabels(view: WorldViewV2, bounds: BoundsMm = view.boun
       const [a, b] = place.polygonMm
       spanMm = Math.hypot(a.x - b.x, a.y - b.y)
     }
+    let curveMm: PointMm[] | undefined
+    const isWater = 'kind' in place && place.kind === 'water'
+    if (place.mapLabel?.curveAlongHost !== false && !place.mapLabel?.offsetMm) {
+      if ('centerlineMm' in place && place.centerlineMm.length >= 2) {
+        curveMm = place.centerlineMm
+      } else if ('fluid' in place && place.fluid?.centerlineMm && place.fluid.centerlineMm.length >= 2) {
+        curveMm = place.fluid.centerlineMm
+      }
+    }
     labels.push({ id: place.id, kind, positionMm, name, elevationMm: place.elevationMm, spanMm,
       ...(place.spaceId && { spaceId: place.spaceId }),
+      ...(curveMm && { curveMm }),
+      ...(isWater && { isWater: true }),
       landmark: !!place.mapLabel?.landmark, streetId: street ? address?.streetId : undefined,
       address: street && address ? street + '-' + address.number : '', number: street && address ? address.number : '' })
   }
