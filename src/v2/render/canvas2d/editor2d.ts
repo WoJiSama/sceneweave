@@ -1,5 +1,5 @@
 import {
-  bridgeRailIds, buildCirclePolygonMm, clampOpeningOnWall, constrainAnglePointMm, createUnmaskedAreaTest, diagnoseRoomBoundaryFailureMm, escarpmentTrace, expandedBoundsMm, generateScatterPointsMm, getTacticalGrid,
+  bridgeRailIds, buildCirclePolygonMm, cartographyHash, clampOpeningOnWall, constrainAnglePointMm, createUnmaskedAreaTest, diagnoseRoomBoundaryFailureMm, escarpmentTrace, expandedBoundsMm, generateScatterPointsMm, getTacticalGrid,
   MAX_ROUND_TOWER_RADIUS_MM, MIN_ROUND_TOWER_RADIUS_MM,
   getTokenFootprintMm, isFluidGuideInsideMm, isLayerLocked, MAX_BRUSH_STROKE_POINTS, MAX_FLUID_BANK_OVERRIDES, MAX_NATURAL_STROKE_POINTS,
   isSimplePolygonMm, measurePathDeckMm, pointInPolygonMm, polygonAreaMm2, polylineLengthMm, propJointSpanMm, propRotationAxes,
@@ -7,7 +7,7 @@ import {
   strokeFluidFootprintMm, strokeFootprintMm, transformFluidSettingsMm, WALL_SNAP_MM,
 } from '@sceneweave/core'
 import type {
-  AudienceSceneV2, BatchEntityRef, BoundsMm, EnvironmentStrokeV2, FluidSettingsV2, Id, LightV2, NaturalSurfaceStrokeV2, NoteV2, PathV2, PointMm, PrivacyMaskV2, PropV2, ScatterPlacementMm, StrokeFootprintMm,
+  AudienceSceneV2, BatchEntityRef, BoundsMm, EnvironmentStrokeV2, FluidSettingsV2, Id, LightV2, NaturalSurfaceStrokeV2, NoteV2, PathV2, PointMm, PrivacyMaskV2, PropV2, RoomCarveKind, ScatterPlacementMm, StrokeFootprintMm,
   ResolvedPropV2, TacticalGridV2, TerrainAreaV2, TerrainHeightfieldV2, TerrainLandformStampV2, Visuals3D, WallV2, WorldViewV2,
 } from '@sceneweave/core'
 import { beginTerrainStroke, inspectTerrain, type TerrainAnalysis, type TerrainSculptConfig, type TerrainStroke, type TerrainStrokePreview } from '@sceneweave/terrain'
@@ -16,7 +16,7 @@ import {
   propLayerOrder2D, queryLights, queryNotes, queryPaths, queryProps, queryRooms, queryTerrain, queryWalls,
   drawOpeningPlan, prepareEditorStage, renderWorldPositionPreview2D, renderWorldView2D, visibleLayerView2D,
 } from './renderer2d.js'
-import type { CanvasOverlayDrawerV2, PreviewOverlay2D, Render2DOptions, SelectionHandle2D, SurfaceTheme2D, Viewport2D } from './renderer2d.js'
+import type { CanvasOverlayDrawerV2, PreviewOverlay2D, PropAppearance2D, Render2DOptions, SelectionHandle2D, SurfaceTheme2D, Viewport2D } from './renderer2d.js'
 import { distance, integerPoint, projectToSegment, propSnap2D, samePoint, snapPointMm, snapToBoardMm, snapToleranceMm, structureSnap2D } from './snap2d.js'
 import type { PropSnap2D, SnapGuide2D, SnapMode2D, StructureSnap2D } from './snap2d.js'
 import type { OnionSkinConfig2D } from './onion-skin2d.js'
@@ -34,7 +34,7 @@ export { snapPointMm, snapToBoardMm } from './snap2d.js'
 export type { SnapMode2D } from './snap2d.js'
 
 export type EditorTool2D = 'select' | 'room' | 'wall' | 'door' | 'window' | 'terrain' | 'water' | PathV2['kind'] | 'prop' | 'light' | 'mask' | 'note'
-export type Tool2D = EditorTool2D | 'terrain-sculpt' | 'prop-scatter' | 'nature-brush'
+export type Tool2D = EditorTool2D | 'terrain-sculpt' | 'prop-scatter' | 'prop-line' | 'nature-brush'
 export type DrawShapeMode = 'rect' | 'polygon' | 'freehand' | 'brush' | 'circle'
 export type WallDrawMode = 'single' | 'chain'
 export type SnapStepMm = number
@@ -152,6 +152,16 @@ function sameHit(a: HitResult2D, b: HitResult2D): boolean {
   return true
 }
 
+function pointInRoom2D(ptMm: PointMm, room: WorldViewV2['rooms'][number]): boolean {
+  if (!pointInPolygonMm(ptMm, room.polygonMm)) return false
+  if (room.holesMm?.length) {
+    for (const hole of room.holesMm) {
+      if (hole.length >= 3 && pointInPolygonMm(ptMm, hole)) return false
+    }
+  }
+  return true
+}
+
 function hitKey(hit: HitResult2D): string {
   return hit.kind === 'opening' ? `${hit.kind}:${hit.wallId}:${hit.id}` : `${hit.kind}:${hit.id}`
 }
@@ -228,7 +238,7 @@ export function hitTestStackWorldView2D(source: WorldViewV2, ptMm: PointMm, tole
   let roomOrder = 0
   for (const candidate of queryRooms(view.rooms, bounds)) {
     const order = roomOrder++
-    if (pointInPolygonMm(ptMm, candidate.polygonMm)) roomHits.push({ room: candidate, order })
+    if (pointInRoom2D(ptMm, candidate)) roomHits.push({ room: candidate, order })
   }
   roomHits.sort((a, b) => b.room.elevationMm - a.room.elevationMm || b.order - a.order)
 
@@ -324,7 +334,7 @@ export function hitTestWorldView2D(source: WorldViewV2, ptMm: PointMm, tolerance
   }
   if (topPath) return { kind: 'path', id: topPath.id }
   const room = queryRooms(view.rooms, bounds).reduce<WorldViewV2['rooms'][number] | undefined>((top, candidate) =>
-    (!top || candidate.elevationMm >= top.elevationMm) && pointInPolygonMm(ptMm, candidate.polygonMm) ? candidate : top, undefined)
+    (!top || candidate.elevationMm >= top.elevationMm) && pointInRoom2D(ptMm, candidate) ? candidate : top, undefined)
   if (room) return { kind: 'room', id: room.id }
   const terrainHits = queryTerrain(view.terrainAreas, bounds).filter(candidate => pointInPolygonMm(ptMm, candidate.polygonMm))
   const waterHits = terrainHits.filter(area => area.kind === 'water')
@@ -458,12 +468,72 @@ export function findClosestWallSnap(source: WorldViewV2, ptMm: PointMm, maxDistM
 
 export type PropStamp2D = Pick<PropV2, 'category' | 'sizeMm'> & Partial<Omit<PropV2, 'id' | 'floorId' | 'positionMm' | 'category' | 'sizeMm'>>
 
+export interface RoomCarveConfig2D {
+  carveKind: RoomCarveKind
+  operation: 'add' | 'erase'
+  brushWidthMm: number
+  mergeExplicit?: boolean
+}
+
+export interface PropLineConfig2D {
+  spacingMm: number
+  stamp: PropAppearance2D
+  jitterMm?: number
+  angleJitterDeg?: number
+  seed?: number
+}
+
+/** Sample evenly spaced, tangent-aligned prop ghost stamps along a polyline. */
+export function samplePropLineStamps2D(pointsMm: readonly PointMm[], config: PropLineConfig2D): PropAppearance2D[] {
+  if (pointsMm.length < 2) return []
+  const spacing = Math.max(50, Number.isFinite(config.spacingMm) ? config.spacingMm : 1000)
+  const jitter = Math.max(0, config.jitterMm ?? 0)
+  const angleJitter = Math.max(0, config.angleJitterDeg ?? 0)
+  const seed = config.seed ?? 1
+  const out: PropAppearance2D[] = []
+  let carry = 0
+  let stampIndex = 0
+  for (let i = 1; i < pointsMm.length; i++) {
+    const a = pointsMm[i - 1]
+    const b = pointsMm[i]
+    const dx = b.x - a.x
+    const dy = b.y - a.y
+    const segLen = Math.hypot(dx, dy)
+    if (segLen < 1) continue
+    const tx = dx / segLen
+    const ty = dy / segLen
+    const nx = -ty
+    const ny = tx
+    const baseDeg = Math.atan2(ty, tx) * 180 / Math.PI
+    let s = carry
+    while (s <= segLen) {
+      const h1 = cartographyHash(`prop-line:${seed}:${stampIndex}:1`) / 4294967296 - 0.5
+      const h2 = cartographyHash(`prop-line:${seed}:${stampIndex}:2`) / 4294967296 - 0.5
+      const h3 = cartographyHash(`prop-line:${seed}:${stampIndex}:3`) / 4294967296 - 0.5
+      const px = a.x + tx * s + (jitter > 0 ? nx * h1 * 2 * jitter + tx * h2 * jitter : 0)
+      const py = a.y + ty * s + (jitter > 0 ? ny * h1 * 2 * jitter + ty * h2 * jitter : 0)
+      const rot = baseDeg + (angleJitter > 0 ? h3 * 2 * angleJitter : 0)
+      out.push({
+        ...config.stamp,
+        positionMm: integerPoint({ x: px, y: py }),
+        rotationDeg: ((rot % 360) + 360) % 360,
+      })
+      stampIndex++
+      s += spacing
+    }
+    carry = s - segLen
+  }
+  return out
+}
+
 export interface EditorToolConfig2D {
   shapeMode?: DrawShapeMode
   brushWidthMm?: number
   riverStroke?: boolean
   wallMode?: WallDrawMode
   scatter?: PropScatterConfig2D
+  roomCarve?: RoomCarveConfig2D
+  propLine?: PropLineConfig2D
   snapMode?: SnapMode2D
   /** Editing step in millimetres. Zero disables rounding to the editing grid. */
   snapMm?: SnapStepMm
@@ -491,6 +561,8 @@ export type { TerrainSculptConfig }
 
 export type EditorDraft2D =
   | { tool: 'room' | 'terrain' | 'water' | 'mask'; polygonMm: PointMm[]; riverStroke?: { centerlineMm: PointMm[]; widthMm: number }; tower?: { centerMm: PointMm; radiusMm: number } }
+  | { kind: 'room-carve'; operation: 'add' | 'erase'; polygonMm: PointMm[]; mode: 'brush' | 'rect' | 'polygon' }
+  | { kind: 'prop-line'; pointsMm: PointMm[] }
   | { tool: 'wall'; startMm: PointMm; endMm: PointMm; thicknessMm: number }
   | { tool: 'door' | 'window'; wallId: Id; centerOffsetMm: number; widthMm: number }
   | { tool: 'road' | 'bridge'; centerlineMm: PointMm[]; widthMm: number }
@@ -709,16 +781,22 @@ function rectangle(a: PointMm, b: PointMm): PointMm[] {
   return [{ x, y }, { x: right, y }, { x: right, y: bottom }, { x, y: bottom }]
 }
 
-function fitOpening(wall: WallV2, snap: WallSnap2D, width: number): WallSnap2D | null {
+function fitOpening(wall: WallV2, snap: WallSnap2D, width: number): (WallSnap2D & { widthMm: number }) | null {
   const length = distance(wall.startMm, wall.endMm)
-  const half = width / 2
-  if (width > length) return null
+  // Natural cavern walls are composed of shorter organic rock facets: adapt wider presets cleanly down to the facet span.
+  const maxOrganicFit = wall.style === 'cavern-rock' ? Math.floor(length - 2 * OPENING_MARGIN_MM) : 0
+  const targetWidth = wall.style === 'cavern-rock' && width > maxOrganicFit && maxOrganicFit >= 500
+    ? maxOrganicFit
+    : width
+  const half = targetWidth / 2
+  if (targetWidth > length) return null
   const offset = Math.max(half, Math.min(length - half, snap.centerOffsetMm))
-  if (wall.openings.some(opening => Math.abs(opening.centerOffsetMm - offset) < (opening.widthMm + width) / 2)) return null
-  const fit = clampOpeningOnWall(wall, offset, width)
-  if (!fit || fit.widthMm !== width) return null
+  if (wall.openings.some(opening => Math.abs(opening.centerOffsetMm - offset) < (opening.widthMm + targetWidth) / 2)) return null
+  const fit = clampOpeningOnWall(wall, offset, targetWidth)
+  if (!fit || fit.widthMm !== targetWidth) return null
   return {
     ...snap,
+    widthMm: fit.widthMm,
     centerOffsetMm: fit.centerOffsetMm,
     pointMm: integerPoint({ x: wall.startMm.x + Math.cos(snap.angleRad) * fit.centerOffsetMm,
       y: wall.startMm.y + Math.sin(snap.angleRad) * fit.centerOffsetMm }),
@@ -1064,7 +1142,11 @@ export class SceneweaveCanvas2DEditor {
     const defaultShape = isPathTool(tool) ? 'polygon' : 'rect'
     const drawingModeChanged = tool === 'wall' ? (this.toolConfig.wallMode ?? 'single') !== (toolConfig.wallMode ?? 'single')
       : (isRectTool(tool) || isPathTool(tool)) && (this.toolConfig.shapeMode ?? defaultShape) !== (toolConfig.shapeMode ?? defaultShape)
-    if (tool !== this.tool || drawingModeChanged || !!toolConfig.riverStroke !== !!this.toolConfig.riverStroke
+    const carveChanged = tool === 'room' && (
+      this.toolConfig.roomCarve?.operation !== toolConfig.roomCarve?.operation
+      || this.toolConfig.roomCarve?.carveKind !== toolConfig.roomCarve?.carveKind
+    )
+    if (tool !== this.tool || drawingModeChanged || carveChanged || !!toolConfig.riverStroke !== !!this.toolConfig.riverStroke
       || (this.gesture?.kind === 'nature' && (toolConfig.naturalBrush !== this.toolConfig.naturalBrush || toolConfig.environmentBrush !== this.toolConfig.environmentBrush))) this.cancelDraft()
     if (tool !== this.tool) {
       this.sightlineEditPropId = null
@@ -1708,7 +1790,7 @@ export class SceneweaveCanvas2DEditor {
   }
 
   private diagnoseAreaFailure(tool: RectTool, points: readonly PointMm[], roomId?: Id): string {
-    if (tool === 'room') {
+    if (tool === 'room' && !this.usesExplicitRoomCarve) {
       const diagnosis = diagnoseRoomBoundaryFailureMm(points, this.floorWalls, {
         editingRoomId: roomId,
         minAreaMm2: MIN_POLYGON_AREA_MM2,
@@ -1817,7 +1899,32 @@ export class SceneweaveCanvas2DEditor {
     if (this.tool === 'prop-scatter') this.refreshScatter(g)
   }
 
+  private get isRoomCarveBrush(): boolean {
+    if (this.tool !== 'room') return false
+    const shape = this.toolConfig.shapeMode
+    if (shape === 'brush') return true
+    if (this.toolConfig.roomCarve?.operation === 'erase' && shape !== 'rect' && shape !== 'polygon' && shape !== 'freehand' && shape !== 'circle') {
+      return true
+    }
+    return false
+  }
+
+  private get usesExplicitRoomCarve(): boolean {
+    const carve = this.toolConfig.roomCarve
+    if (!carve || this.tool !== 'room') return false
+    return carve.operation === 'erase' || !!carve.mergeExplicit || carve.carveKind !== 'room'
+  }
+
+  private roomCarveOperation(mode: 'brush' | 'rect' | 'polygon'): 'add' | 'erase' {
+    const base = this.toolConfig.roomCarve?.operation ?? 'add'
+    if (mode === 'brush' && this.alt) return 'erase'
+    return base
+  }
+
   private get brushWidthMm(): number {
+    if (this.tool === 'room' && this.toolConfig.roomCarve?.brushWidthMm !== undefined) {
+      return Math.max(250, Math.min(6000, positiveMm(this.toolConfig.roomCarve.brushWidthMm, 1500)))
+    }
     return Math.max(250, Math.min(6000, positiveMm(this.toolConfig.brushWidthMm, 1500)))
   }
 
@@ -1833,6 +1940,22 @@ export class SceneweaveCanvas2DEditor {
 
   private commitStroke(g: StrokeGesture): void {
     if (this.view?.audience !== 'gm') return
+    if (g.brush && this.isRoomCarveBrush) {
+      const result = this.brushResult(g, g.brush)
+      if ('polygonMm' in result) {
+        this.create({
+          kind: 'room-carve',
+          operation: this.roomCarveOperation('brush'),
+          polygonMm: result.polygonMm,
+          mode: 'brush',
+        })
+      } else {
+        const text = brushIssues[result.reason]
+        this.drawingError = { pointMm: g.points.at(-1)!, text }
+        this.callbacks.onDrawingError?.(text)
+      }
+      return
+    }
     if (g.brush && isTerrainPaintTool(this.tool)) {
       const result = this.brushResult(g, g.brush)
       if ('polygonMm' in result) this.create({ tool: this.tool, polygonMm: result.polygonMm,
@@ -1841,6 +1964,16 @@ export class SceneweaveCanvas2DEditor {
         const text = brushIssues[result.reason]
         this.drawingError = { pointMm: g.points.at(-1)!, text }
         this.callbacks.onDrawingError?.(text)
+      }
+      return
+    }
+    if (this.tool === 'prop-line') {
+      const smoothed = simplifyAndSmoothPolylineMm(g.points)
+      const pointsMm = smoothed.length >= 2 ? smoothed : g.points.filter((p, i) => i === 0 || !samePoint(p, g.points[i - 1]))
+      if (pointsMm.length < 2) {
+        this.callbacks.onDrawingError?.('绘制路径过短，请拖出更长线段后再松手。')
+      } else {
+        this.create({ kind: 'prop-line', pointsMm })
       }
       return
     }
@@ -1898,10 +2031,11 @@ export class SceneweaveCanvas2DEditor {
         continue
       }
       const landingDistance = distance(point, fit.pointMm)
+      const fittedWidthMm = fit.widthMm
       if (!best || landingDistance < best.separation) best = { separation: landingDistance, preview: {
-        kind: 'wallSnap', ...fit, widthMm, opening: kind,
+        kind: 'wallSnap', ...fit, widthMm: fittedWidthMm, opening: kind,
         guide: { kind: atMidpoint ? 'midpoint' : 'wall', pointMm: fit.pointMm, fromMm: point, segments },
-        hud: { pointMm: fit.pointMm, text: `宽 ${lengthLabel(widthMm)} · 距近端 ${lengthLabel(Math.min(fit.centerOffsetMm, projection.length - fit.centerOffsetMm))}` },
+        hud: { pointMm: fit.pointMm, text: `宽 ${lengthLabel(fittedWidthMm)} · 距近端 ${lengthLabel(Math.min(fit.centerOffsetMm, projection.length - fit.centerOffsetMm))}` },
       } }
     }
     if (best) return { preview: best.preview }
@@ -2003,7 +2137,7 @@ export class SceneweaveCanvas2DEditor {
   }
 
   private areaBoundary(tool: RectTool, points: readonly PointMm[], roomId?: Id): readonly PointMm[] | null {
-    if (tool === 'room') {
+    if (tool === 'room' && !this.usesExplicitRoomCarve) {
       return diagnoseRoomBoundaryFailureMm(points, this.floorWalls, {
         editingRoomId: roomId,
         minAreaMm2: MIN_POLYGON_AREA_MM2,
@@ -2064,18 +2198,36 @@ export class SceneweaveCanvas2DEditor {
     const tool = this.tool
     const gesture = this.gesture
     const cursorMm = screen ? screenToWorldMm(screen, this.viewport) : undefined
-    if (isTerrainPaintTool(tool) && this.toolConfig.shapeMode === 'brush') {
+    if (this.isRoomCarveBrush || (isTerrainPaintTool(tool) && this.toolConfig.shapeMode === 'brush')) {
       const error = this.drawingError
       const guide = error ? { pointMm: error.pointMm, invalid: true } : undefined
       if (!cursorMm) return error ? { hud: error, guide } : null
       const brush = gesture?.kind === 'stroke' ? gesture.brush : undefined
       const footprint = gesture?.kind === 'stroke' && brush
         ? this.brushResult(gesture, brush) : strokeFootprintMm([cursorMm], this.brushWidthMm)
-      if ('polygonMm' in footprint) return { kind: 'polygon', pointsMm: footprint.polygonMm, freehand: true,
-        guide, hud: error ?? { pointMm: cursorMm, text: `直径 ${lengthLabel(brush?.widthMm ?? this.brushWidthMm)}` },
-        expansion: brush ? this.expansionFor(footprint.polygonMm, cursorMm) : undefined }
+      const isRoomBrush = this.isRoomCarveBrush
+      const op = isRoomBrush ? this.roomCarveOperation('brush') : undefined
+      const variant = isRoomBrush ? (op === 'erase' ? 'carve-erase' : 'carve-add') : undefined
+      const hudLabel = isRoomBrush
+        ? `${op === 'erase' ? '擦除洞室' : '雕琢洞室'} · 直径 ${lengthLabel(brush?.widthMm ?? this.brushWidthMm)}`
+        : `直径 ${lengthLabel(brush?.widthMm ?? this.brushWidthMm)}`
+      if ('polygonMm' in footprint) return { kind: 'polygon', pointsMm: footprint.polygonMm, freehand: true, variant,
+        guide, hud: error ?? { pointMm: cursorMm, text: hudLabel },
+        expansion: brush && op !== 'erase' ? this.expansionFor(footprint.polygonMm, cursorMm) : undefined }
       return { sketch: { pointsMm: gesture?.kind === 'stroke' ? gesture.points : [cursorMm], freehand: true, invalid: true },
         hud: { pointMm: cursorMm, text: brushIssues[footprint.reason] } }
+    }
+    if (tool === 'prop-line') {
+      if (gesture?.kind === 'stroke' && cursorMm) {
+        const last = gesture.points.at(-1)
+        const samples = last && samePoint(last, cursorMm) ? gesture.points : [...gesture.points, cursorMm]
+        const smoothed = simplifyAndSmoothPolylineMm(samples)
+        const previewLine = smoothed.length >= 2 ? smoothed : samples
+        const stamps = this.toolConfig.propLine ? samplePropLineStamps2D(previewLine, this.toolConfig.propLine) : []
+        return { kind: 'propLine', pointsMm: previewLine, stamps,
+          hud: { pointMm: cursorMm, text: `${stamps.length} 个 · ${lengthLabel(polylineLengthMm(previewLine))}` } }
+      }
+      return screen ? { guide: this.drawingPoint(screen) } : null
     }
     if (tool === 'prop-scatter' && cursorMm && this.toolConfig.scatter && !this.pinch) {
       const { radiusMm, previewStamps } = this.toolConfig.scatter
@@ -2215,8 +2367,11 @@ export class SceneweaveCanvas2DEditor {
             hud: { pointMm: resolvedGuide.pointMm, text: `${(w / 1000).toFixed(2)} × ${(h / 1000).toFixed(2)} m · ${areaLabel(boundary)}` } }
         }
         const w = Math.abs(startMm.x - endMm.x) / 1000, h = Math.abs(startMm.y - endMm.y) / 1000
-        const expansion = tool !== 'mask' && boundary ? this.expansionFor(boundary, endMm) : undefined
-        return { kind: 'rect', startMm, endMm, expansion, guide,
+        const carveVariant = tool === 'room' && this.usesExplicitRoomCarve
+          ? (this.roomCarveOperation('rect') === 'erase' ? 'carve-erase' : 'carve-add')
+          : undefined
+        const expansion = tool !== 'mask' && carveVariant !== 'carve-erase' && boundary ? this.expansionFor(boundary, endMm) : undefined
+        return { kind: 'rect', startMm, endMm, variant: carveVariant, expansion, guide,
           hud: { pointMm: endMm, text: `${w.toFixed(2)} × ${h.toFixed(2)} m · ${(w * h).toFixed(2)} m²` } }
       }
       if (tool === 'wall') {
@@ -2304,7 +2459,11 @@ export class SceneweaveCanvas2DEditor {
         this.callbacks.onDrawingError?.(this.diagnoseAreaFailure(tool, polygonMm))
         return
       }
-      this.create({ tool, polygonMm })
+      if (tool === 'room' && this.usesExplicitRoomCarve) {
+        this.create({ kind: 'room-carve', operation: this.roomCarveOperation('rect'), polygonMm, mode: 'rect' })
+      } else {
+        this.create({ tool, polygonMm })
+      }
       return
     }
     if (tool === 'wall') {
@@ -2329,7 +2488,7 @@ export class SceneweaveCanvas2DEditor {
   }
 
   private resolveRectangle(tool: RectTool, polygon: PointMm[]): readonly PointMm[] | null {
-    return tool === 'room'
+    return tool === 'room' && !this.usesExplicitRoomCarve
       ? diagnoseRoomBoundaryFailureMm(polygon, this.floorWalls, { minAreaMm2: MIN_POLYGON_AREA_MM2 }).boundary
       : polygon
   }
@@ -2439,7 +2598,13 @@ export class SceneweaveCanvas2DEditor {
     const tool = this.tool
     const points = this.draftPoints
     this.clearPointDraft()
-    if (isRectTool(tool)) this.create({ tool, polygonMm: points })
+    if (isRectTool(tool)) {
+      if (tool === 'room' && this.usesExplicitRoomCarve) {
+        this.create({ kind: 'room-carve', operation: this.roomCarveOperation('polygon'), polygonMm: points, mode: 'polygon' })
+      } else {
+        this.create({ tool, polygonMm: points })
+      }
+    }
     else if (tool === 'wall') {
       const thicknessMm = positiveMm(this.toolConfig.wallThicknessMm, 240)
       if (this.callbacks.onCreateWallChain) this.callbacks.onCreateWallChain({ pointsMm: points, thicknessMm })
@@ -2974,10 +3139,13 @@ export class SceneweaveCanvas2DEditor {
     else if (this.view.audience === 'gm') {
       if (this.tool === 'terrain-sculpt') this.gesture = this.beginSculpt(this.view, pointerId, point)
       else if (this.tool === 'nature-brush') this.gesture = this.beginNaturalStroke(this.view, pointerId, point)
-      else if (this.tool === 'prop-scatter' || (this.toolConfig.shapeMode === 'freehand' && (isPathTool(this.tool) || isRectTool(this.tool)))
+      else if (this.tool === 'prop-scatter' || this.tool === 'prop-line' || (this.toolConfig.shapeMode === 'freehand' && (isPathTool(this.tool) || isRectTool(this.tool)))
+        || this.isRoomCarveBrush
         || (isTerrainPaintTool(this.tool) && this.toolConfig.shapeMode === 'brush')) {
-        const brush = isTerrainPaintTool(this.tool) && this.toolConfig.shapeMode === 'brush'
-          ? { widthMm: this.brushWidthMm, river: this.tool === 'water' && !!this.toolConfig.riverStroke } : undefined
+        const brush = this.isRoomCarveBrush
+          ? { widthMm: this.brushWidthMm, river: false }
+          : isTerrainPaintTool(this.tool) && this.toolConfig.shapeMode === 'brush'
+            ? { widthMm: this.brushWidthMm, river: this.tool === 'water' && !!this.toolConfig.riverStroke } : undefined
         const stroke: StrokeGesture = { kind: 'stroke', pointerId, points: [], seed: ++this.strokeNumber, placements: [], brush }
         this.updateStroke(stroke, point)
         this.gesture = stroke

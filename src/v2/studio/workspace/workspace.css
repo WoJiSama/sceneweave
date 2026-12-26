@@ -220,6 +220,52 @@ input.sw-ws-name:is(:focus, :hover) { border-color: var(--sw-line); background: 
 .sw-ws-district input[type="range"] + span { width: 3.6ch; }
 .sw-ws-district input[type="number"] { width: 5.5em; }
 .sw-ws-district select { max-width: 9em; }
+
+/* Unified carve bar and linear prop brush inline controls. */
+.sw-ws-carve, .sw-ws-linear-prop, .sw-ws-carve-brush, .sw-ws-linear-spacing {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 4px;
+}
+.sw-ws-carve, .sw-ws-linear-prop {
+  flex: 0 1 auto;
+  min-width: 0;
+  white-space: nowrap;
+  font-size: 12px;
+}
+.sw-ws-carve > *, .sw-ws-linear-prop > * { flex: none; }
+.sw-ws-context:has(.sw-ws-carve) .sw-tool-choices { gap: 2px; }
+.sw-ws-context:has(.sw-ws-carve) .sw-tool-choices > button { min-height: 28px; padding: 3px 6px; gap: 3px; font-size: 12px; }
+.sw-ws-carve .sw-ws-segments > button { min-height: 26px; padding-inline: 5px; gap: 3px; }
+.sw-ws-carve .sw-ws-button, .sw-ws-linear-prop .sw-ws-button {
+  min-height: 26px;
+  padding: 3px 6px;
+  gap: 3px;
+  border-color: var(--sw-line);
+}
+.sw-ws-carve-brush, .sw-ws-linear-spacing { padding-inline: 2px; }
+.sw-ws-carve input[type="range"], .sw-ws-linear-prop input[type="range"] {
+  accent-color: var(--sw-gold);
+  width: 44px;
+  padding: 0;
+  min-height: 24px;
+}
+.sw-ws-carve input[type="range"] + span, .sw-ws-linear-prop input[type="range"] + span {
+  min-width: 3.2ch;
+  color: var(--sw-muted);
+}
+.sw-ws-linear-prop select {
+  min-width: 0;
+  min-height: 26px;
+  max-width: 10rem;
+  border: 1px solid var(--sw-line);
+  border-radius: 8px;
+  background: var(--sw-panel);
+  color: var(--sw-text);
+  padding: 2px 5px;
+  font: inherit;
+}
 .sw-ws-district-more {
   position: relative;
   flex: none;

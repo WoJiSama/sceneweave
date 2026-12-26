@@ -37,12 +37,15 @@ const WALL_STYLE_LABELS: Readonly<Record<WallStyleKind, string>> = {
   'timber-cabin': '木屋原木',
   'ruins-stone': '遗迹石墙',
   'plaster-timber': '灰泥木架',
+  'dungeon-stone': '地城深石',
+  'cavern-rock': '天然岩壁',
 }
 
 const OPENING_STYLE_LABELS: Readonly<Record<OpeningStyleKind, string>> = {
   single: '标准单开门',
   double: '双开大门',
   archway: '开放拱门',
+  'cavern-mouth': '山洞敞口',
   gate: '城门/铁门',
   'iron-bars': '铁栅栏门',
   sliding: '推拉门',

@@ -120,7 +120,7 @@ function wallApertures(view: WorldViewV2) {
     if (!len) continue
     for (const opening of wall.openings) {
       if (opening.secret && !opening.revealed || effectiveOpeningBlocksSight(opening)) continue
-      const arch = opening.style === 'archway'
+      const arch = opening.style === 'archway' || opening.style === 'cavern-mouth'
       const sill = wall.elevationMm + opening.sillMm
       const height = Math.min(opening.heightMm, wall.heightMm - opening.sillMm)
       if (height <= 0) continue

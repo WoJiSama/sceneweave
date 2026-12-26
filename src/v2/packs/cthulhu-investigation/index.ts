@@ -25,6 +25,13 @@ const facadeStyles: Record<WallStyleKind, FacadeStyle3D> = {
     corner: { kind: 'post', color: '#565447', widthMm: 206, reliefMm: 50 },
     baseWeathering: { stainColor: '#59574d', mossColor: '#576046', patchesPerMeter: 0.55 },
   },
+  'dungeon-stone': {
+    corner: { kind: 'quoins', color: '#45484f', widthMm: 278, reliefMm: 52 },
+    baseWeathering: { stainColor: '#292c32', mossColor: '#3f4f38', patchesPerMeter: 0.78 },
+  },
+  'cavern-rock': {
+    baseWeathering: { stainColor: '#332e29', mossColor: '#415037', patchesPerMeter: 0.74 },
+  },
 }
 
 export function createCthulhuInvestigationPack(): ThemePack3D<typeof THREE, THREE.Object3D, THREE.Texture> {

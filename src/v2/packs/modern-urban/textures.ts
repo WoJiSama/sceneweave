@@ -399,7 +399,80 @@ const coping: Recipe = {
   },
 }
 
-const walls: Record<WallStyleKind, { exterior: Recipe; interior: Recipe; trimColor: string }> = {
+const dungeonStoneCap: Recipe = {
+  seed: 8911,
+  material: { color: '#383b41', roughness: 0.92, metalness: 0, bumpScale: 0.028, repeatMeters: [1.9, 0.7] },
+  paint(tile, rand) {
+    tile.fill(['#32353b', 112, 244])
+    for (let x = 0; x < size; x += 64) {
+      tile.rect(x + 2, 2, 60, size - 4, ['#45484e', 146, 236])
+      tile.rect(x, 0, 2, size, ['#1f2125', 74, 250])
+    }
+    flecks(tile, rand, 680, [['#26292e', 98, 248], ['#5d6169', 162, 224], ['#44523a44', 124, 246]], undefined, [3.2, 2.1])
+  },
+}
+
+const cavernCap: Recipe = {
+  seed: 8977,
+  material: { color: '#453e38', roughness: 0.94, metalness: 0, bumpScale: 0.036, repeatMeters: [2.4, 1.2] },
+  paint(tile, rand) {
+    tile.fill(['#453e38', 128, 246])
+    flecks(tile, rand, 900, [['#2a2521', 88, 252], ['#5e544b', 164, 228], ['#3f493640', 118, 248]], undefined, [6.5, 2.8])
+  },
+}
+
+function dungeonAshlarWall(seed: number, tones: readonly string[]): Recipe {
+  return {
+    seed,
+    material: { color: tones[0], roughness: 0.91, metalness: 0, bumpScale: 0.032, repeatMeters: [2.6, 2.5] },
+    paint(tile, rand) {
+      tile.fill(['#1f2125', 66, 252])
+      const cols = 4, rows = 5
+      const w = size / cols, h = size / rows
+      for (let row = 0; row < rows; row++) {
+        const y = row * h
+        const shift = (row % 2) * (w * 0.5)
+        for (let col = -1; col <= cols; col++) {
+          const x = col * w - shift
+          const color = tones[Math.floor(rand() * tones.length)]
+          tile.rect(x + 2, y + 2, w - 4, h - 4, [color, 146, 234])
+          tile.rect(x + 3, y + 2, w - 6, 2, ['#696d7540', 176, 218])
+          tile.rect(x + 3, y + h - 4, w - 6, 2, ['#1e202460', 96, 246])
+          flecks(tile, rand, 36, [['#2b2d32', 114, 246], ['#686c7344', 170, 220]], [x + 4, y + 4, w - 8, h - 8], [5.5, 1.4])
+        }
+      }
+      // Damp moss along the bottom edge.
+      flecks(tile, rand, 220, [['#3e4d3588', 138, 248], ['#51604166', 148, 244]], [0, size - 68, size, 68], [5.0, 3.2])
+    },
+  }
+}
+
+function cavernBedrockWall(seed: number, base: string, light: string, dark: string): Recipe {
+  return {
+    seed,
+    material: { color: base, roughness: 0.94, metalness: 0, bumpScale: 0.042, repeatMeters: [2.9, 2.6] },
+    paint(tile, rand) {
+      tile.fill([base, 128, 244])
+      for (let row = 0; row < 7; row++) {
+        const y0 = row * (size / 7) + 18
+        const phase = rand() * Math.PI * 2
+        const pts: Point[] = Array.from({ length: 17 }, (_, i) => [
+          (i / 16) * size, y0 + Math.sin(i * 0.8 + phase) * 9 + Math.cos(i * 1.7 - phase) * 4,
+        ])
+        tile.stroke(pts, 4.5, [dark, 72, 250])
+        tile.stroke(pts.map(([x, y]) => [x, y - 3]), 2.2, [light, 184, 224])
+      }
+      for (let i = 0; i < 28; i++) {
+        const x = rand() * size, y = rand() * size
+        const dx = (rand() - 0.5) * 44, dy = 18 + rand() * 44
+        tile.stroke([[x, y], [x + dx * 0.45 + (rand() - 0.5) * 10, y + dy * 0.5], [x + dx, y + dy]], 2.2, [dark, 64, 252])
+      }
+      flecks(tile, rand, 1350, [[dark, 96, 250], [light, 168, 228], ['#3f4d3544', 132, 246]], undefined, [4.2, 2.2])
+    },
+  }
+}
+
+const walls: Record<WallStyleKind, { exterior: Recipe; interior: Recipe; cap?: Recipe; trimColor: string }> = {
   'tavern-masonry': { exterior: curtainWall, interior: drywall(7128, '#d7dcdd', false), trimColor: '#4b555c' },
   'plaster-timber': { exterior: drywall(7117, '#d8dfdc', true), interior: drywall(7153, '#e6e2d9', false), trimColor: '#6b7372' },
   'ruins-stone': { exterior: boardForm(8824, '#939b99'), interior: boardForm(8852, '#b2b1aa'), trimColor: '#636a68' },
@@ -407,6 +480,18 @@ const walls: Record<WallStyleKind, { exterior: Recipe; interior: Recipe; trimCol
     exterior: slats(6231, ['#74675a', '#817263', '#6a6055']),
     interior: slats(9271, ['#ae8058', '#bd956b', '#c5a079']),
     trimColor: '#463e37',
+  },
+  'dungeon-stone': {
+    exterior: dungeonAshlarWall(8901, ['#4b4e54', '#3b3d42', '#52565c', '#42454b']),
+    interior: dungeonAshlarWall(8902, ['#3b3d42', '#35383e', '#484b51', '#3f4248']),
+    cap: dungeonStoneCap,
+    trimColor: '#363940',
+  },
+  'cavern-rock': {
+    exterior: cavernBedrockWall(8951, '#574e45', '#6e6257', '#2a2521'),
+    interior: cavernBedrockWall(8952, '#47413c', '#5d534a', '#24201c'),
+    cap: cavernCap,
+    trimColor: '#413a34',
   },
 }
 
@@ -461,8 +546,8 @@ export function createModernUrbanTextures() {
       getMaterial(three, category === 'path-gravel' ? street : footway),
     getRoofMaterial: (three: typeof THREE, material: RoofMaterialKind) => getMaterial(three, roofs[material]),
     getWallMaterials(three: typeof THREE, style: WallStyleKind) {
-      const { exterior, interior, trimColor } = walls[style]
-      return { exterior: getMaterial(three, exterior), interior: getMaterial(three, interior), cap: getMaterial(three, coping), trimColor }
+      const { exterior, interior, cap = coping, trimColor } = walls[style]
+      return { exterior: getMaterial(three, exterior), interior: getMaterial(three, interior), cap: getMaterial(three, cap), trimColor }
     },
     disposeAll() {
       for (const { map, bumpMap, roughnessMap } of cache.values()) {

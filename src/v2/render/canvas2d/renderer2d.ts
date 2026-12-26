@@ -9,6 +9,7 @@ import { bindGeologyToView, geologyForView, groundWind, localEnvironment, daylig
 import { paintEnvironment, planEnvironment } from './environment-paint.js'
 import { drawMapLabels } from './map-labels.js'
 import { drawEnclosures2D, drawSpatialGround } from './spatial-paint.js'
+import { drawCavernExteriorRim2D, drawCavernMouthOpening2D, drawCavernWallSegment2D, drawSubterraneanBackdrop2D } from './cavern-paint.js'
 import type { MapLabelMode } from '@sceneweave/core'
 import { drawBuildingAttachments2D, drawBuildingFacade2D, drawBuildingRoofPattern2D, getBuildingDetails2D } from './building-appearance.js'
 import { getIllustratedPropSprite, hasIllustratedPropSprite } from './cartography-sprites.js'
@@ -65,12 +66,13 @@ export interface SelectionHandle2D {
 
 export type PreviewOverlay2D = (
   | { kind?: 'overlay' }
-  | { kind: 'rect'; startMm: PointMm; endMm: PointMm }
+  | { kind: 'rect'; startMm: PointMm; endMm: PointMm; variant?: 'carve-add' | 'carve-erase' }
   | { kind: 'line'; startMm: PointMm; endMm: PointMm; widthMm?: number }
-  | { kind: 'polygon' | 'polyline'; pointsMm: readonly PointMm[]; widthMm?: number; freehand?: boolean }
+  | { kind: 'polygon' | 'polyline'; pointsMm: readonly PointMm[]; widthMm?: number; freehand?: boolean; variant?: 'carve-add' | 'carve-erase' }
   | { kind: 'pathDraft'; pointsMm: readonly PointMm[]; pendingSegmentMm?: readonly [PointMm, PointMm]; widthMm: number }
   | { kind: 'wallSnap'; pointMm: PointMm; angleRad: number; widthMm: number; opening: OpeningV2['kind'] }
   | { kind: 'prop'; prop: PropAppearance2D; group?: readonly PropAppearance2D[] }
+  | { kind: 'propLine'; pointsMm: readonly PointMm[]; stamps: readonly PropAppearance2D[] }
   | { kind: 'light'; pointMm: PointMm; radiusMm: number }
   | { kind: 'note'; pointMm: PointMm }
   | { kind: 'sightline'; startMm: PointMm; endMm: PointMm }
@@ -823,16 +825,17 @@ function surfacePaint(ctx: Context, material: MaterialCategory, style: ArtStyle2
   return materialPaint(ctx, material, style, tones)
 }
 
-function fillSurface(ctx: Context, material: MaterialCategory, style: ArtStyle2D, image?: Artwork, tileSizeMm = TILE_MM, tones?: SurfaceTones): void {
+function fillSurface(ctx: Context, material: MaterialCategory, style: ArtStyle2D, image?: Artwork, tileSizeMm = TILE_MM, tones?: SurfaceTones,
+  fillRule: CanvasFillRule = 'nonzero'): void {
   const texture = image && pattern(ctx, image, artworkSize(image), tileSizeMm)
   ctx.fillStyle = materialPaint(ctx, material, style, tones)
   if (texture && style === 'original') ctx.fillStyle = texture
-  ctx.fill()
+  ctx.fill(fillRule)
   if (texture && style !== 'original') {
     ctx.save()
     ctx.globalAlpha *= style === 'tea' ? 0.24 : 0.52
     ctx.fillStyle = texture
-    ctx.fill()
+    ctx.fill(fillRule)
     ctx.restore()
   }
 }
@@ -2448,15 +2451,20 @@ function drawOpening(ctx: Context, opening: OpeningV2, thickness: number, angle:
   const strokeMain = tactical ? '#17252e' : c.ink
 
   ctx.save()
-  ctx.lineWidth = tactical ? Math.max(pixel, thickness * 0.095) : pixel
-  ctx.strokeStyle = strokeMain
-  ctx.fillStyle = tactical ? '#f8f9f3' : opening.kind === 'window' ? c.stone : c.wood
-  for (const x of [lo, hi - jamb]) {
-    ctx.fillRect(x, -thickness / 2, jamb, thickness)
-    ctx.strokeRect(x, -thickness / 2, jamb, thickness)
+  const isCavernMouth = opening.kind === 'door' && opening.style === 'cavern-mouth'
+  if (isCavernMouth) {
+    drawCavernMouthOpening2D(ctx, opening, thickness, resolveCartographyStyleId(view.packId, view.environment.artStyle2D), pixel)
+  } else {
+    ctx.lineWidth = tactical ? Math.max(pixel, thickness * 0.095) : pixel
+    ctx.strokeStyle = strokeMain
+    ctx.fillStyle = tactical ? '#f8f9f3' : opening.kind === 'window' ? c.stone : c.wood
+    for (const x of [lo, hi - jamb]) {
+      ctx.fillRect(x, -thickness / 2, jamb, thickness)
+      ctx.strokeRect(x, -thickness / 2, jamb, thickness)
+    }
   }
 
-  if (opening.kind === 'window') {
+  if (!isCavernMouth && opening.kind === 'window') {
     const winStyle = opening.style ?? 'mullion'
     const sill = thickness * 0.7
     ctx.fillStyle = tactical ? '#a7dce9' : c.paper
@@ -2551,7 +2559,7 @@ function drawOpening(ctx: Context, opening: OpeningV2, thickness: number, angle:
       drawOpeningLeaf(ctx, lo + jamb, casementLen, casementThick, 1, dirY, openAngle, tactical ? '#d4f0f7' : c.glass, strokeMain, Math.max(0.9 * pixel, casementThick * 0.2), pixel, undefined, true)
       drawOpeningLeaf(ctx, hi - jamb, casementLen, casementThick, -1, dirY, openAngle, tactical ? '#d4f0f7' : c.glass, strokeMain, Math.max(0.9 * pixel, casementThick * 0.2), pixel, undefined, true)
     }
-  } else {
+  } else if (!isCavernMouth) {
     const doorStyle = opening.style ?? 'single'
     const swing = isOpen ? 72 * DEG : 0
     const length = width - jamb
@@ -2657,8 +2665,10 @@ function scalePlacement(ctx: Context, placement: EnvironmentMotion2D['placement'
 }
 
 function drawWalls(ctx: Context, spans: WallSpan[], view: WorldViewV2, pixel: number, tactical: boolean,
-  placement?: EnvironmentMotion2D['placement'], lookupTexture?: (id: Id | undefined) => Artwork | undefined): void {
+  placement?: EnvironmentMotion2D['placement'], lookupTexture?: (id: Id | undefined) => Artwork | undefined,
+  styleId?: CartographyStyleId): void {
   const style = view.environment.artStyle2D
+  const resolvedStyleId = styleId ?? resolveCartographyStyleId(view.packId, style)
   const c = palettes[style]
   const fenceWallIds = view.derivedRelations?.fenceWallIds?.length ? new Set(view.derivedRelations.fenceWallIds) : undefined
   if (style !== 'lineArt') {
@@ -2666,7 +2676,7 @@ function drawWalls(ctx: Context, spans: WallSpan[], view: WorldViewV2, pixel: nu
     ctx.fillStyle = 'rgba(28, 24, 22, 0.26)'
     ctx.translate(pixel * 2, pixel * 3)
     for (const { wall, angle, bands } of spans) {
-      if (fenceWallIds?.has(wall.id)) continue
+      if (fenceWallIds?.has(wall.id) || wall.style === 'cavern-rock' || wall.style === 'dungeon-stone') continue
       ctx.save()
       scalePlacement(ctx, placement, wall.id)
       ctx.translate(wall.startMm.x, wall.startMm.y)
@@ -2709,6 +2719,16 @@ function drawWalls(ctx: Context, spans: WallSpan[], view: WorldViewV2, pixel: nu
           ctx.strokeRect(px - postHalf, -postHalf, postHalf * 2, postHalf * 2)
         }
       }
+      for (const opening of openings) drawOpening(ctx, opening, wall.thicknessMm, angle, view, pixel, tactical, lookupTexture)
+      ctx.restore()
+      continue
+    }
+    if (!tactical && (wall.style === 'cavern-rock' || wall.style === 'dungeon-stone')) {
+      ctx.save()
+      scalePlacement(ctx, placement, wall.id)
+      ctx.translate(wall.startMm.x, wall.startMm.y)
+      ctx.rotate(angle)
+      for (const [lo, hi] of bands) drawCavernWallSegment2D(ctx, wall, lo, hi, resolvedStyleId, pixel)
       for (const opening of openings) drawOpening(ctx, opening, wall.thicknessMm, angle, view, pixel, tactical, lookupTexture)
       ctx.restore()
       continue
@@ -3368,6 +3388,14 @@ function drawPreview(ctx: Context, preview: PreviewOverlay2D, style: ArtStyle2D,
       const y = Math.min(preview.startMm.y, preview.endMm.y)
       const w = Math.abs(preview.startMm.x - preview.endMm.x)
       const h = Math.abs(preview.startMm.y - preview.endMm.y)
+      if (preview.variant === 'carve-erase') {
+        ctx.strokeStyle = '#d95b43'
+        ctx.fillStyle = 'rgba(224, 114, 72, 0.22)'
+        ctx.setLineDash([6 * pixel, 4 * pixel])
+      } else if (preview.variant === 'carve-add') {
+        ctx.strokeStyle = onPaper ? '#356a4b' : '#9ee09f'
+        ctx.fillStyle = 'rgba(130, 198, 128, 0.24)'
+      }
       ctx.fillRect(x, y, w, h)
       ctx.strokeRect(x, y, w, h)
       label = { position: { x: x + w / 2, y: y - 14 * pixel }, text: `${metres(w)} × ${metres(h)} m` }
@@ -3378,9 +3406,18 @@ function drawPreview(ctx: Context, preview: PreviewOverlay2D, style: ArtStyle2D,
     case 'polygon': {
       const points = preview.kind === 'line' ? [preview.startMm, preview.endMm] : preview.pointsMm
       if (!points.length) break
+      const carveVariant = preview.kind === 'polygon' ? preview.variant : undefined
+      if (carveVariant === 'carve-erase') {
+        ctx.strokeStyle = '#d95b43'
+        ctx.fillStyle = 'rgba(224, 114, 72, 0.24)'
+        ctx.setLineDash([6 * pixel, 4 * pixel])
+      } else if (carveVariant === 'carve-add') {
+        ctx.strokeStyle = onPaper ? '#356a4b' : '#9ee09f'
+        ctx.fillStyle = 'rgba(138, 196, 126, 0.24)'
+      }
       ctx.beginPath()
       const freehand = preview.kind !== 'line' && preview.freehand
-      if (freehand) ctx.setLineDash([])
+      if (freehand && carveVariant !== 'carve-erase') ctx.setLineDash([])
       trace(ctx, points, preview.kind === 'polygon')
       if (preview.kind === 'polygon') ctx.fill()
       if (preview.widthMm && preview.kind !== 'polygon') {
@@ -3397,7 +3434,7 @@ function drawPreview(ctx: Context, preview: PreviewOverlay2D, style: ArtStyle2D,
       for (const point of freehand ? [] : points) {
         circle(ctx, point.x, point.y, 2.6 * pixel)
         ctx.save()
-        ctx.fillStyle = ink
+        ctx.fillStyle = carveVariant === 'carve-erase' ? '#d95b43' : carveVariant === 'carve-add' ? (onPaper ? '#356a4b' : '#9ee09f') : ink
         ctx.fill()
         ctx.restore()
       }
@@ -3406,6 +3443,35 @@ function drawPreview(ctx: Context, preview: PreviewOverlay2D, style: ArtStyle2D,
       const end = points[points.length - 1]
       if (preview.kind === 'polygon' && points.length > 2) distance += Math.hypot(end.x - points[0].x, end.y - points[0].y)
       if (distance > 0) label = { position: { x: end.x, y: end.y - 14 * pixel }, text: lengthLabel(distance) }
+      break
+    }
+    case 'propLine': {
+      if (preview.pointsMm.length >= 2) {
+        ctx.beginPath()
+        trace(ctx, preview.pointsMm, false)
+        ctx.stroke()
+      }
+      ctx.save()
+      ctx.setLineDash([])
+      for (const prop of preview.stamps) {
+        const { width, depth } = propFootprint(prop)
+        ctx.save()
+        ctx.translate(prop.positionMm.x, prop.positionMm.y)
+        ctx.rotate(prop.rotationDeg * DEG)
+        if (prop.mirrored) ctx.scale(1, -1)
+        ctx.globalAlpha = 0.56
+        paintProp(ctx, prop, style, width, depth, texture(prop.textureAssetId, !!prop.token), docPackId)
+        ctx.globalAlpha = 0.72
+        ctx.strokeStyle = ink
+        ctx.lineWidth = pixel * 1.1
+        ctx.strokeRect(-width / 2, -depth / 2, width, depth)
+        ctx.restore()
+      }
+      ctx.restore()
+      if (preview.pointsMm.length >= 2) {
+        const end = preview.pointsMm[preview.pointsMm.length - 1]
+        label = { position: { x: end.x, y: end.y - 14 * pixel }, text: `${preview.stamps.length} 个` }
+      }
       break
     }
     case 'wallSnap': {
@@ -4204,6 +4270,7 @@ function* drawWorldSteps(ctx: Context, source: WorldViewV2, viewport: Viewport2D
         }) : []
       const detailsByRoomId = new Map(buildingDetails.map(item => [item.room.id, item.layout]))
       const hasExterior = (room: WorldViewV2['rooms'][number]) => {
+        if (room.carveKind === 'cavern' || room.carveKind === 'dungeon') return false
         const layout = detailsByRoomId.get(room.id)
         return (room.purpose === 'district-exterior' || (!tactical && options.showBuildingRoofs && layout))
           && room.storeySection?.hasRoof !== false && (layout?.roof.style ?? room.frontage?.roof.style) !== 'none'
@@ -4211,18 +4278,26 @@ function* drawWorldSteps(ctx: Context, source: WorldViewV2, viewport: Viewport2D
       const exteriorRooms = options.showBuildingRoofs && !tactical ? rooms.filter(hasExterior) : []
       const underRoof = (point: PointMm) => exteriorRooms.some(room => pointInPolygonMm(point, room.polygonMm))
       const deferIllustratedRoofs = illustrated && exteriorRooms.length > 0
+      if (!transparent && !traceOverlay && view.floor.subterraneanBackdrop) {
+        drawSubterraneanBackdrop2D(ctx, view, styleId, viewport)
+      }
       for (const room of rooms) {
         if (deferIllustratedRoofs && hasExterior(room)) continue
         ctx.save()
         scalePlacement(ctx, motion?.placement, room.id)
         ctx.beginPath()
         trace(ctx, room.polygonMm, true)
+        if (room.holesMm?.length) {
+          for (const hole of room.holesMm) {
+            if (hole.length >= 3) trace(ctx, hole, true)
+          }
+        }
         if (hasExterior(room)) {
           const layout = detailsByRoomId.get(room.id)
           drawExteriorRoof(ctx, room, palette, pixel, view.packId, layout, styleId, illustrated)
           if (layout) {
             ctx.save()
-            ctx.clip()
+            ctx.clip('evenodd')
             drawBuildingAttachments2D(ctx, layout, palette, pixel, style === 'lineArt', true, illustrated ? styleId : undefined)
             ctx.restore()
             ctx.beginPath()
@@ -4230,19 +4305,22 @@ function* drawWorldSteps(ctx: Context, source: WorldViewV2, viewport: Viewport2D
           }
         } else if (tactical) {
           ctx.fillStyle = surfaceTones(room.floorMaterial, 'lineArt')[0]
-          ctx.fill()
+          ctx.fill('evenodd')
         } else {
           ctx.strokeStyle = 'rgba(32, 24, 19, 0.24)'
           ctx.lineWidth = 7 * pixel
           ctx.stroke()
           const roomSurface = surfaceArtwork(room.surfaceAssetRef, room.floorTextureAssetId)
           const roomTones = cartographySurfaceTones(room.floorMaterial, resolveEntityPackId(room.packId, view.packId), style, illustrated)
-          fillSurface(ctx, room.floorMaterial, style, roomSurface?.image, roomSurface?.tileSizeMm, roomTones)
+          fillSurface(ctx, room.floorMaterial, style, roomSurface?.image, roomSurface?.tileSizeMm, roomTones, 'evenodd')
         }
         ctx.strokeStyle = palette.softInk
         ctx.lineWidth = 1.2 * pixel
         ctx.stroke()
         ctx.restore()
+      }
+      if (!transparent && !traceOverlay && view.rooms.some(r => r.carveKind === 'cavern' || r.carveKind === 'dungeon' || (r.holesMm && r.holesMm.length > 0))) {
+        drawCavernExteriorRim2D(ctx, view, styleId, viewport)
       }
       for (const path of paths) if ((path.kind === 'stairs' || path.kind === 'ramp') && !path.centerlineMm.every(underRoof)) {
         drawInclinedPath(ctx, path, style, pixel, surfaceArtwork(path.surfaceAssetRef))
@@ -4350,13 +4428,13 @@ function* drawWorldSteps(ctx: Context, source: WorldViewV2, viewport: Viewport2D
       } else for (const prop of props) paint(prop)
       yield
       const walls = queryWalls(view.walls, visible, 27 * pixel)
-      const paintWalls = (target: Context) => drawWalls(target, walls.map(wallSpan).filter(span => span !== null), paintView, pixel, tactical, motion?.placement, texture)
+      const paintWalls = (target: Context) => drawWalls(target, walls.map(wallSpan).filter(span => span !== null), paintView, pixel, tactical, motion?.placement, texture, styleId)
       // Even one wall pattern can move the whole animated canvas to software
       // rendering. Isolate it before capturing the grass and water layers.
       if (motion && !transparent && walls.length && (walls.length >= 64 || useNature || terrain.some(area => area.kind === 'water'))
         && !(motion.placement && walls.some(wall => motion.placement?.has(wall.id)))) {
         const { minute, lamps } = settings.light
-        motion.cache.walls.draw(ctx, [view.audience, walls, style, pixel, tactical, view.environment.timeOfDay, minute, lamps, view.derivedRelations?.fenceWallIds], paintWalls)
+        motion.cache.walls.draw(ctx, [view.audience, walls, style, styleId, pixel, tactical, view.environment.timeOfDay, minute, lamps, view.derivedRelations?.fenceWallIds], paintWalls)
       } else paintWalls(ctx)
       for (const { room, layout } of buildingDetails) {
         if (pixel > 85) break

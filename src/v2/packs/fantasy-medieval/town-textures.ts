@@ -7,6 +7,8 @@ const wallColors: Record<WallStyleKind, string> = {
   'tavern-masonry': '#cdb896',
   'timber-cabin': '#8c694b',
   'ruins-stone': '#8e8777',
+  'dungeon-stone': '#4b4e54',
+  'cavern-rock': '#574e45',
 }
 
 const roofColors: Record<TownRoofTone, string> = {
@@ -28,6 +30,8 @@ const wallSettings: Record<WallStyleKind, { name: string; bumpScale: number; rep
   'tavern-masonry': { name: 'tavern-plaster', bumpScale: 0.015, repeatMeters: [2.4, 2.4] },
   'timber-cabin': { name: 'timber', bumpScale: 0.021, repeatMeters: [2.6, 2.4] },
   'ruins-stone': { name: 'ruins-stone', bumpScale: 0.024, repeatMeters: [2.6, 2.3] },
+  'dungeon-stone': { name: 'dungeon-stone', bumpScale: 0.029, repeatMeters: [2.6, 2.5] },
+  'cavern-rock': { name: 'cavern-rock', bumpScale: 0.036, repeatMeters: [2.9, 2.6] },
 }
 
 const weathering: Record<Weathering, { brightness: number; saturation: number; roughness: number; bump: number }> = {
@@ -210,9 +214,27 @@ function gravel(u: number, v: number): ReturnType<Sample> {
     125 + speck * 18 + pebble * 1.1 + earth * 0.45, 239 + speck * 8 + pebble * 0.3]
 }
 
+function cavernRock(seed: number): Sample {
+  return (u, v) => {
+    const warp = field(u, v, 4, seed) * 0.12 + field(u, v, 9, seed + 1) * 0.05
+    const strata = Math.sin((v + warp) * Math.PI * 10) * 18 + field(u, v, 6, seed + 2) * 34
+    const fissure = Math.abs(field(u, v, 11, seed + 3) + field(u, v, 23, seed + 4) * 0.45)
+    const crack = 1 - smooth(fissure / 0.065)
+    const micro = field(u, v, 31, seed + 5) * 16 + grit(u, v, seed + 6) * 11
+    const baseMoss = smooth((1 - v - 0.58 + field(u, v, 7, seed + 7) * 0.25) / 0.22) * 0.48
+    const shade = strata + micro - crack * 46
+    const r = mix(106 + shade, 68, baseMoss)
+    const g = mix(97 + shade * 0.94, 82, baseMoss)
+    const b = mix(86 + shade * 0.88, 56, baseMoss)
+    return [r, g, b, 132 + strata * 1.4 + micro * 1.2 - crack * 76, 236 + crack * 12 + micro * 0.4]
+  }
+}
+
 const samples: Record<string, Sample> = {
   plaster: plaster(145), 'tavern-plaster': plaster(246), timber,
   'ruins-stone': stone({ seed: 330, columns: 5, phases: [0.1, 0.59, 0.25, 0.78, 0.39, 0.92], grout: [106, 102, 95] }),
+  'dungeon-stone': stone({ seed: 519, columns: 4, phases: [0.08, 0.57, 0.22, 0.74, 0.38], grout: [31, 33, 37] }),
+  'cavern-rock': cavernRock(617),
   dado: stone({ seed: 470, columns: 5, phases: [0.15, 0.64, 0.31, 0.84], grout: [113, 103, 92] }),
   terracotta: roofing('terracotta'), slate: roofing('slate'), 'wood-shingle': roofing('wood-shingle'), thatch,
   paving: stone({ seed: 671, columns: 6, phases: [0.12, 0.62, 0.26, 0.77, 0.39, 0.9], grout: [107, 99, 86], rounded: true }),
@@ -274,6 +296,8 @@ const quaterniusWall: Record<WallStyleKind, { key: QuaterniusSurfaceKey; color: 
   'tavern-masonry': { key: 'plaster', color: '#f1e7d5' },
   'timber-cabin': { key: 'wood-dark', color: '#f0e6dc' },
   'ruins-stone': { key: 'uneven-stone', color: '#ede7dc' },
+  'dungeon-stone': { key: 'uneven-stone', color: '#6b6f78' },
+  'cavern-rock': { key: 'uneven-stone', color: '#70655a' },
 }
 
 const quaterniusRoof: Record<TownRoofTone, { key: QuaterniusSurfaceKey; color: string }> = {

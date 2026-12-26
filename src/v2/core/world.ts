@@ -93,7 +93,8 @@ export type ArtStyle2D = 'original' | 'handDrawn' | 'tea' | 'lineArt'
 export type StageMode3D = 'plinth' | 'landscape'
 export type RoofMode = 'exterior' | 'cutaway' | 'floor'
 export type RoofMaterialKind = 'terracotta' | 'slate' | 'wood-shingle' | 'thatch' | 'stone'
-export type WallStyleKind = 'tavern-masonry' | 'timber-cabin' | 'ruins-stone' | 'plaster-timber'
+export type WallStyleKind = 'tavern-masonry' | 'timber-cabin' | 'ruins-stone' | 'plaster-timber' | 'dungeon-stone' | 'cavern-rock'
+export type RoomCarveKind = 'room' | 'dungeon' | 'cavern'
 
 export type MaterialCategory =
   | 'wood-floor'
@@ -351,6 +352,8 @@ export interface FloorV2 {
   implicitWaterLevel?: 'inset' | 'bed'
   nature?: NaturalSurfaceV2
   environmentPaint?: EnvironmentStrokeV2[]
+  /** When enabled, uncarved space outside rooms renders as subterranean rock strata in 2D. */
+  subterraneanBackdrop?: boolean
 }
 
 /** Old flat maps inset water below the floor, while sculpted maps used the bed elevation.
@@ -375,7 +378,7 @@ export type SurfaceAssetRefV2 =
   | { source: 'embedded'; assetId: Id; tileSizeMm?: number }
 
 export const OPENING_STYLE_KINDS = [
-  'single', 'double', 'archway', 'gate', 'iron-bars', 'sliding', 'glass',
+  'single', 'double', 'archway', 'cavern-mouth', 'gate', 'iron-bars', 'sliding', 'glass',
   'mullion', 'arched', 'shuttered', 'barred', 'modern',
 ] as const
 export type OpeningStyleKind = (typeof OPENING_STYLE_KINDS)[number]
@@ -494,6 +497,10 @@ export interface RoomV2 extends SpaceMembershipV2 {
   purpose: string
   /** Ordered closed polygon vertices in integer millimetres. */
   polygonMm: PointMm[]
+  /** Optional interior solid rock/pillar cutouts inside the room footprint. */
+  holesMm?: PointMm[][]
+  /** Optional room/dungeon/cavern carving archetype; omitted defaults to `'room'`. */
+  carveKind?: RoomCarveKind
   /** Optional footprint shape descriptor; omitted defaults to `'polygon'`. */
   footprintKind?: 'polygon' | 'circle'
   /** Parametric round-tower metadata when `footprintKind === 'circle'`. */
@@ -554,7 +561,7 @@ export function effectiveOpeningBlocksSight(opening: OpeningV2): boolean {
   if (opening.kind === 'window') {
     return opening.style === 'shuttered' && opening.state === 'closed'
   }
-  if (opening.style === 'archway' || opening.style === 'iron-bars' || opening.style === 'glass') return false
+  if (opening.style === 'archway' || opening.style === 'cavern-mouth' || opening.style === 'iron-bars' || opening.style === 'glass') return false
   return opening.state !== 'open' || opening.locked
 }
 
@@ -562,7 +569,7 @@ export function effectiveOpeningBlocksMovement(opening: OpeningV2): boolean {
   if (opening.blocksMovement !== undefined) return opening.blocksMovement
   if (opening.secret && !opening.revealed) return true
   if (opening.kind === 'window') return true
-  if (opening.style === 'archway') return false
+  if (opening.style === 'archway' || opening.style === 'cavern-mouth') return false
   return opening.state !== 'open' || opening.locked
 }
 

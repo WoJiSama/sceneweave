@@ -466,6 +466,35 @@ const coralStone: Recipe = {
   seed: 1987, material: matte('#c6b399', [2.25, 2.65], 0.93, 0.058), paint: masonry(coral, 3, 6, 0.24),
 }
 
+const dungeonBasalt: StonePalette = {
+  joint: '#1e2126', faces: ['#4b4e54', '#3b3d42', '#52565c', '#42454b'], edge: '#62666f', pore: '#1c1f2488',
+}
+function cavernStrata(base: string, ridge: string, crack: string): Painter {
+  return (tile, rand) => {
+    tile.rect(0, 0, tileSize, tileSize, [base, 128, 242])
+    for (let row = 0; row < 7; row++) {
+      const y0 = row * (tileSize / 7) + 18
+      const phase = rand() * turn
+      const pts: Point[] = Array.from({ length: 17 }, (_, i) => [
+        (i / 16) * tileSize, y0 + Math.sin(i * 0.8 + phase) * 9 + Math.cos(i * 1.9 - phase) * 4,
+      ])
+      tile.stroke(pts, 4.4, [crack, 70, 250])
+      tile.stroke(pts.map(([x, y]) => [x, y - 2.6]), 2, [ridge, 182, 226])
+    }
+    for (let i = 0; i < 24; i++) {
+      const x = rand() * tileSize, y = rand() * tileSize
+      tile.stroke([[x, y], [x + (rand() - 0.5) * 32, y + 18 + rand() * 36]], 2.1, [crack, 62, 252])
+    }
+    tile.grain(rand, 720, [ridge, 168, 228], [crack, 96, 250], 2.2)
+  }
+}
+const dungeonWallCap: Recipe = {
+  seed: 3911, material: matte('#363940', [1.8, 0.7], 0.92, 0.036), paint: masonry(dungeonBasalt, 3, 2, 0.16),
+}
+const cavernWallCap: Recipe = {
+  seed: 3917, material: matte('#3e3832', [2.2, 1.1], 0.94, 0.044), paint: cavernStrata('#3e3832', '#524940', '#241f1b'),
+}
+
 const walls: Record<WallStyleKind, { exterior: Recipe; interior: Recipe; cap: Recipe; trimColor: string }> = {
   'plaster-timber': { exterior: plaster, interior: limeInterior, cap: blueTile, trimColor: portBlue },
   'tavern-masonry': {
@@ -474,6 +503,16 @@ const walls: Record<WallStyleKind, { exterior: Recipe; interior: Recipe; cap: Re
   },
   'timber-cabin': { exterior: hullTimber, interior: surfaces['wood-floor'], cap: roofs['wood-shingle'], trimColor: '#938774' },
   'ruins-stone': { exterior: coralStone, interior: surfaces['stone-floor'], cap: roofs.stone, trimColor: '#c7b596' },
+  'dungeon-stone': {
+    exterior: { seed: 3923, material: matte('#4b4e54', [2.5, 2.5], 0.91, 0.056), paint: masonry(dungeonBasalt, 4, 5, 0.18) },
+    interior: { seed: 3929, material: matte('#3b3d42', [2.5, 2.5], 0.92, 0.056), paint: masonry(dungeonBasalt, 4, 5, 0.18) },
+    cap: dungeonWallCap, trimColor: '#363940',
+  },
+  'cavern-rock': {
+    exterior: { seed: 3931, material: matte('#574e45', [2.8, 2.6], 0.94, 0.066), paint: cavernStrata('#574e45', '#6e6257', '#26211d') },
+    interior: { seed: 3943, material: matte('#47413c', [2.8, 2.6], 0.94, 0.066), paint: cavernStrata('#47413c', '#5c5249', '#211d19') },
+    cap: cavernWallCap, trimColor: '#413a34',
+  },
 }
 
 function canvasContext(): CanvasRenderingContext2D | null {

@@ -1,6 +1,6 @@
 import {
   ArrowUpRight, Box, BrickWall, Bridge, DoorOpen, DoorStairwell, Grid2X2, LandPlot, Lightbulb,
-  Mountain, MousePointer2, NotebookPen, Route, SprayCan, Square, SquareDashed, Waves, type LucideIcon,
+  Mountain, MousePointer2, NotebookPen, Route, SprayCan, Square, SquareDashed, Waves, Waypoints, type LucideIcon,
 } from 'lucide-react'
 import type { DistrictV2, Id } from '@sceneweave/core'
 import type { DistrictEditOverlay, Tool2D } from '@sceneweave/render-canvas2d'
@@ -66,6 +66,7 @@ export const WORKSPACE_RAIL_TOOLS = [
   { tool: 'bridge', label: '桥梁', key: null, group: 'paths', icon: Bridge },
   { tool: 'prop', label: '物件', key: 'O', group: 'items', icon: Box },
   { tool: 'prop-scatter', label: '撒点', key: 'B', group: 'items', icon: SprayCan },
+  { tool: 'prop-line', label: '沿线刷', key: null, group: 'items', icon: Waypoints },
   { tool: 'light', label: '光源', key: 'L', group: 'gm', icon: Lightbulb },
   { tool: 'mask', label: '遮罩', key: 'M', group: 'gm', icon: SquareDashed },
   { tool: 'note', label: '注记', key: 'N', group: 'gm', icon: NotebookPen },

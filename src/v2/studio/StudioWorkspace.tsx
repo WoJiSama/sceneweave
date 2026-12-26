@@ -6,14 +6,14 @@ import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useId, useLayou
 import type { PointerEvent as ReactPointerEvent, ReactNode } from 'react'
 import type { BufferGeometry, Material, Object3D, Texture } from 'three'
 import {
-  ARCHIVE_LIMITS, ATMOSPHERE_MOODS, buildDefaultPropSightlinesMm, collectViewPackIds, computeClearanceWarnings, defaultWeatheringForPack, districtForestRole, emptyPlayerView, filterWorldForAudience, visibleAudienceFloors, getMapStylePreset, getPackPropLabel, inspectImageBytes as inspectStaticImageBytes,
+  ARCHIVE_LIMITS, ATMOSPHERE_MOODS, buildDefaultPropSightlinesMm, collectViewPackIds, computeClearanceWarnings, defaultCarveDefaults, defaultWeatheringForPack, districtForestRole, emptyPlayerView, filterWorldForAudience, visibleAudienceFloors, getMapStylePreset, getPackPropLabel, inspectImageBytes as inspectStaticImageBytes,
   clampOpeningOnWall, createNaturalSurface, footprintInside, getAssemblyFocus, getTacticalGrid, getTokenFootprintMm, isBuildingLocked, isLayerLocked, MAP_STYLE_PRESETS, matchesConstructionSite, MAX_NATURAL_STROKES, PackRegistry, pointInPolygonMm,
   adaptsVegetation, canAdaptVegetation, joinedPropIds, layoutBuildingDetails, moodEnvironmentPatch, propFixtureGlow, relationGroupIds, resolveAssemblyLayerId, resolveLookStyle, resolveMapStylePresetId, resolveMood, resolveWeathering, sameJsonValue, setNaturalSurfacePreset, wallLengthMm, WorldStore, type BatchEntityRef, type RelationGroupRef,
 } from '@sceneweave/core'
 import type {
   CreateDistrictInput, DistrictEdit, DistrictV2,
   ArtStyle2D, AssetUsageRole, AtmosphereMood, Audience, AudienceSceneV2, BoundsMm, BuildingV2, CameraViewpointV2, FlagshipMapStyleId, FloorCompositionV2, DerivedRelationRecordV2, EmbeddedAssetV2, EnvironmentV2, FloorUnderlayV2, FloorV2, FluidSettingsV2, Id, MapTokenPlacementV2, MaterialCategory, NoteV2, OpeningAssetRefV2, OpeningV2, PathV2, PointMm, PropV2,
-  FrontageV2, LightingLook, NaturalSeasonV2, NaturalSurfaceV2, RoofMaterialKind, RoofMode, RoomFusionModeV2, StageMode3D, SurfaceAssetRefV2, TimeOfDay, TokenFootprintV2, TownRoofTone, Visibility, WallStyleKind, WeatheringLevel, WorldDocumentV2, WorldViewV2,
+  FrontageV2, LightingLook, NaturalSeasonV2, NaturalSurfaceV2, RoofMaterialKind, RoofMode, RoomCarveKind, RoomFusionModeV2, StageMode3D, SurfaceAssetRefV2, TimeOfDay, TokenFootprintV2, TownRoofTone, Visibility, WallStyleKind, WeatheringLevel, WorldDocumentV2, WorldViewV2,
 } from '@sceneweave/core'
 import {
   PlanLayerCache2D, roundTowerDraft, SceneweaveCanvas2DEditor, snapPointMm, snapToBoardMm, togglePlanSelection, visibleLayerView2D, type Canvas2DEditorOptions, type DrawShapeMode, type Editor2DCallbacks, type EditorDraft2D, type HitResult2D,
@@ -45,16 +45,17 @@ import { MapDrawingSession } from './map-drawing-session.js'
 import { MapLabelEditor } from './MapLabels.js'
 import type { MapLabelMode } from '@sceneweave/core'
 import { DrawingOptions } from './DrawingOptions.js'
-import { districtBounds, fillElasticCavity, FILL_VARIANT_SEEDS, planDistrict, planRoomFurnishing, ROOM_FURNISH_PURPOSES, type RoomFurnishPurpose } from '@sceneweave/generators'
+import { defaultFurnishPurposeForCarveKind, districtBounds, fillElasticCavity, FILL_VARIANT_SEEDS, planDistrict, planRoomFurnishing, ROOM_FURNISH_PURPOSES, type RoomFurnishPurpose } from '@sceneweave/generators'
 import { placementMotion } from './placement-motion.js'
 import { groundOnly, groundProjection, placementChecks } from './placement-support.js'
 import { categories, categoryOf, MapToolRail, railTools, ToolChoices, type Category } from './MapToolRail.js'
 import {
-  CanvasContextMenu, DISTRICT_ECOLOGIES, DistrictActions, DistrictCutInsertBar, DistrictInlineBar, ToolContextBar, ViewportRail, WorkspaceFooter, WorkspaceTopBar,
+  CanvasContextMenu, CarveBarControls, DISTRICT_ECOLOGIES, DistrictActions, DistrictCutInsertBar, DistrictInlineBar, LinearPropControls, ToolContextBar, ViewportRail, WorkspaceFooter, WorkspaceTopBar,
   atmospherePeriod, nextOnionSkinMode, readWorkspaceLayout, saveWorkspaceLayout, shouldAutoOpenLeftPanel,
-  type DistrictDrawingSettings, type DistrictInlineBarProps, type OnionSkinMode, type SelectionOwner, type WorkspaceIntent, type WorkspaceLayout, type WorkspaceMenu,
+  type CarveOperation, type CarveShape, type DistrictDrawingSettings, type DistrictInlineBarProps, type OnionSkinMode, type SelectionOwner, type WorkspaceIntent, type WorkspaceLayout, type WorkspaceMenu,
 } from './workspace/index.js'
 import { describeHit2D, sampleEyedropperTarget, type EyedropperSample } from './eyedropper.js'
+import { getLinearPropPreset, LINEAR_PROP_PRESETS, planLinearPropPlacements, type LinearPropPresetId } from './linear-prop-presets.js'
 import './workspace/workspace.css'
 export { readWorkspaceLayout } from './workspace/workspace-layout.js'
 import {
@@ -345,10 +346,12 @@ const pathMaterials = { ...floorMaterials, ...roadMaterials, 'bridge-timber': '�
 const pathNames: Record<PathV2['kind'], string> = { road: '道路', bridge: '桥梁', stairs: '楼梯', ramp: '坡道' }
 const wallStyles: Record<WallStyleKind, string> = {
   'tavern-masonry': '酒馆砌石', 'timber-cabin': '木屋原木', 'ruins-stone': '遗迹石墙', 'plaster-timber': '灰泥木架',
+  'dungeon-stone': '地城深石', 'cavern-rock': '天然岩壁',
 }
 const terraces = { auto: '自动搭配', ...terraceNames } as const
 const townWalls: Record<WallStyleKind, string> = {
   'plaster-timber': '半木构抹灰', 'tavern-masonry': '石砌墙裙', 'ruins-stone': '风化石砌', 'timber-cabin': '原木叠墙',
+  'dungeon-stone': '地城深石', 'cavern-rock': '天然岩壁',
 }
 const PackSwitchDialog = lazy(() => import('./StudioModals.js').then(module => ({ default: module.StudioDialog })))
 const roofMaterials: Record<RoofMaterialKind, string> = {
@@ -372,7 +375,7 @@ const toolHints: Record<Tool2D, string> = {
   terrain: '拖出地面区域', water: '拖出水域', road: '逐点绘制 · 双击或 Enter 完成', bridge: '逐点绘制 · 双击或 Enter 完成',
   stairs: '逐点绘制楼梯 · 双击或 Enter 完成', ramp: '逐点绘制坡道 · 双击或 Enter 完成', 'terrain-sculpt': '拖动雕塑地形',
   'nature-brush': '拖动绘制地表 · 松开应用笔画 · Esc 取消当前笔画',
-  'prop-scatter': '拖动笔刷批量撒点 · 单步撤销', prop: '点击放置 · 可旋转印章', light: '点击放置光源', mask: '拖出玩家遮罩', note: '点击放置注记',
+  'prop-scatter': '拖动笔刷批量撒点 · 单步撤销', 'prop-line': '按住拖出路径沿线连续铺设物件 · 单步撤销', prop: '点击放置 · 可旋转印章', light: '点击放置光源', mask: '拖出玩家遮罩', note: '点击放置注记',
 }
 
 const scatterPresets = { forest: '林地树丛', meadow: '草地花灌', rocks: '乱石废墟', camp: '营地杂物', current: '当前物件' }
@@ -1151,6 +1154,15 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const [patternMode, setPatternMode] = useState<'make' | 'switch'>()
   const [bindGroundId, setBindGroundId] = useState<Id>()
   const [furnishPurpose, setFurnishPurpose] = useState<RoomFurnishPurpose>(ROOM_FURNISH_PURPOSES[0].value)
+  const [carveKind, setCarveKind] = useState<RoomCarveKind>('room')
+  const [carveOp, setCarveOp] = useState<CarveOperation>('add')
+  const [carveShape, setCarveShape] = useState<CarveShape>('rect')
+  const [carveBrushWidthMm, setCarveBrushWidthMm] = useState(2400)
+  const [carveMergeExplicit, setCarveMergeExplicit] = useState(false)
+  const [carveSeed, setCarveSeed] = useState(101)
+  const [linearPropPresetId, setLinearPropPresetId] = useState<LinearPropPresetId>(LINEAR_PROP_PRESETS[0].id)
+  const [linearPropSpacingMm, setLinearPropSpacingMm] = useState<number>(LINEAR_PROP_PRESETS[0].defaultSpacingMm)
+  const [linearPropJitter, setLinearPropJitter] = useState<boolean>(LINEAR_PROP_PRESETS[0].defaultJitterMm > 0)
   const [areaShape, setAreaShape] = useState<Exclude<DrawShapeMode, 'brush'>>('rect')
   const [terrainShape, setTerrainShape] = useState<Exclude<DrawShapeMode, 'circle'>>('rect')
   const [brushWidthMm, setBrushWidthMm] = useState(1500)
@@ -1181,9 +1193,11 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const painting = tool === 'terrain' || tool === 'water'
   const riverStroke = tool === 'water' && fluidMode === 'river'
   const shapeMode = drawingDistrict ? districtSettings.shape : isPathTool(tool) ? pathShape : riverStroke ? 'brush' : painting ? terrainShape
-    : tool !== 'room' && areaShape === 'circle' ? 'rect' : areaShape
+    : tool === 'room' ? carveShape : areaShape === 'circle' ? 'rect' : areaShape
   const areaTool = tool === 'room' || painting || tool === 'mask'
   const activeHint = riverStroke ? '从上游拖向下游 · 点按生成静水'
+    : tool === 'room' && shapeMode === 'brush' ? (carveOp === 'erase' ? '按住拖动画笔擦除或挖出岩柱 · X 切回加画' : '按住拖动画笔无缝雕琢连通空间 · 按住 Alt 临时擦除')
+    : tool === 'room' && carveOp === 'erase' ? '拖出区域从房间或洞穴中擦除 · X 切回加画'
     : tool === 'room' && shapeMode === 'circle' ? '从塔心向外拖出半径 · 松开建塔'
     : painting && shapeMode === 'brush' ? '按住拖动画笔 · 松开完成 · 一笔一次撤销'
     : (areaTool || isPathTool(tool)) && shapeMode === 'freehand' ? '按住拖动手绘 · 松开完成'
@@ -3015,9 +3029,83 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     notifyToast(`已导入「${saved.name}」到个人素材库`, { tone: 'info' })
   }
 
+  function selectCarveKind(next: RoomCarveKind) {
+    setCarveKind(next)
+    const defaults = defaultCarveDefaults(next)
+    setRoomMaterial(defaults.floorMaterial)
+    setWallStyle(defaults.wallStyle)
+    setCarveOp('add')
+    if (next === 'cavern' || next === 'dungeon') {
+      setCarveShape('brush')
+    } else if (carveShape === 'brush') {
+      setCarveShape('rect')
+    }
+    setCorner(null)
+  }
+
+  function selectLinearPropPreset(nextId: string) {
+    const preset = getLinearPropPreset(nextId as LinearPropPresetId)
+    setLinearPropPresetId(preset.id)
+    setLinearPropSpacingMm(preset.defaultSpacingMm)
+    setLinearPropJitter(preset.defaultJitterMm > 0 || preset.defaultAngleJitterDeg > 0)
+  }
+
   function createDraft(draft: EditorDraft2D, site = buildSpaceId, supportElevationMm?: number, cliffId?: Id) {
     if (!isGM || modal) return
     const floorId = activeFloor.id
+    if (!('tool' in draft)) {
+      if (draft.kind === 'room-carve') {
+        const seed = carveSeed
+        setCarveSeed(current => (current + 17) >>> 0)
+        const defaults = defaultCarveDefaults(carveKind)
+        const result = apply(() => store.carveRoomSpace({
+          floorId,
+          carveKind,
+          operation: draft.operation,
+          mode: draft.mode,
+          mergeExplicit: carveMergeExplicit,
+          polygonMm: draft.polygonMm,
+          floorMaterial: roomMaterial,
+          wallStyle,
+          wallThicknessMm: defaults.wallThicknessMm,
+          wallHeightMm: defaults.wallHeightMm,
+          visibility: defaultVisibility,
+          layerId: activeLayerId,
+          packId: doc.packId,
+          name: defaults.name,
+          seed,
+        }))
+        if (result?.primaryRoomId) {
+          markPlacement()
+          selectNew('room', result.primaryRoomId)
+        } else if (result?.affectedRoomIds.length) {
+          markPlacement()
+        }
+        return
+      }
+      if (draft.kind === 'prop-line') {
+        const items = planLinearPropPlacements(draft.pointsMm, linearPropPresetId, {
+          floorId,
+          spacingMm: linearPropSpacingMm,
+          jitter: linearPropJitter,
+          seed: carveSeed,
+          visibility: 'public',
+          layerId: activeLayerId,
+          packId: doc.packId,
+          elevationMm: siteDatum(site),
+        })
+        if (!items.length) return
+        setCarveSeed(current => (current + 31) >>> 0)
+        const ids = apply(() => store.addPropsBatch(items))
+        if (ids?.length) {
+          markPlacement()
+          setSelectedItems(ids.map(id => ({ kind: 'prop' as const, id })))
+          inspectHit({ kind: 'prop', id: ids[ids.length - 1] })
+        }
+        return
+      }
+      return
+    }
     if (drawingDistrict && draft.tool === 'terrain') {
       // Never infer a private cave from a public brush footprint.
       commitDistrict(draft.polygonMm, site)
@@ -3077,7 +3165,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         const id = apply(() => store.addOpening(draft.wallId, {
           kind: draft.tool,
           centerOffsetMm: draft.centerOffsetMm,
-          widthMm: usePreset ? preset.widthMm : draft.widthMm,
+          widthMm: usePreset ? Math.min(preset.widthMm, draft.widthMm) : draft.widthMm,
           ...(usePreset ? {
             heightMm: preset.heightMm,
             sillMm: preset.sillMm,
@@ -4004,10 +4092,46 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     } else {
       prop = buildCatalogProp(stamp)
     }
-    editor.current?.setTool(canvasTool, { externalStampRotation: true, pathWidthMm, brushWidthMm, riverStroke: isGM && riverStroke, prop: { ...prop, ...propSample, ...airborne }, propGroup: furniture?.parts, shapeMode, wallMode, snapMm,
-      snapMode, followGrid: step === 'cell', snapToEndpoints, snapToEdges, scatter, naturalBrush: editingNature ? naturalBrush : undefined,
-      environmentBrush: editingLocal ? localBrush : undefined })
-  }, [show2D, isGM, canvasTool, allowAirborne, stamp, armedAsset, personalStamp, propSample, furniture, tokenStamp, pose, pathWidthMm, brushWidthMm, riverStroke, shapeMode, wallMode, step, snapMm, snapMode, snapToEndpoints, snapToEdges, scatter, editingNature, naturalBrush, editingLocal, localBrush, extensionHost, catalogPackId, doc.packId])
+    const linearPreset = getLinearPropPreset(linearPropPresetId)
+    const linearPrimaryCategory = linearPreset.categories[0]
+    const linearStamp = {
+      category: linearPrimaryCategory,
+      sizeMm: linearPreset.sizeMm,
+      packId: doc.packId,
+      positionMm: { x: 0, y: 0 },
+      rotationDeg: linearPreset.angleOffsetDeg,
+    }
+    editor.current?.setTool(canvasTool, {
+      externalStampRotation: true,
+      pathWidthMm,
+      brushWidthMm: canvasTool === 'room' ? carveBrushWidthMm : brushWidthMm,
+      riverStroke: isGM && riverStroke,
+      prop: { ...prop, ...propSample, ...airborne },
+      propGroup: furniture?.parts,
+      shapeMode,
+      wallMode,
+      snapMm,
+      snapMode,
+      followGrid: step === 'cell',
+      snapToEndpoints,
+      snapToEdges,
+      scatter,
+      roomCarve: canvasTool === 'room' && isGM
+        ? { carveKind, operation: carveOp, brushWidthMm: carveBrushWidthMm, mergeExplicit: carveMergeExplicit }
+        : undefined,
+      propLine: canvasTool === 'prop-line' && isGM
+        ? {
+            spacingMm: linearPropSpacingMm,
+            stamp: linearStamp,
+            jitterMm: linearPropJitter ? linearPreset.defaultJitterMm : 0,
+            angleJitterDeg: linearPropJitter ? linearPreset.defaultAngleJitterDeg : 0,
+            seed: carveSeed,
+          }
+        : undefined,
+      naturalBrush: editingNature ? naturalBrush : undefined,
+      environmentBrush: editingLocal ? localBrush : undefined,
+    })
+  }, [show2D, isGM, canvasTool, allowAirborne, stamp, armedAsset, personalStamp, propSample, furniture, tokenStamp, pose, pathWidthMm, brushWidthMm, carveBrushWidthMm, carveKind, carveOp, carveMergeExplicit, carveSeed, linearPropPresetId, linearPropSpacingMm, linearPropJitter, riverStroke, shapeMode, wallMode, step, snapMm, snapMode, snapToEndpoints, snapToEdges, scatter, editingNature, naturalBrush, editingLocal, localBrush, extensionHost, catalogPackId, doc.packId])
 
   useLayoutEffect(() => {
     if (isGM && show2D && editor.current) {
@@ -4931,6 +5055,12 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       } else if (isGM && !event.shiftKey && digit >= 1 && digit <= 8) chooseCategory(categories[digit - 1].id)
       else if (isGM && show2D && !event.shiftKey && key === 'i' && !Object.values(nav.bindings).includes('i')) {
         toggleEyedropperMode()
+      } else if (isGM && show2D && !event.shiftKey && tool === 'room' && key === 'x' && !Object.values(nav.bindings).includes('x')) {
+        setCarveOp(current => {
+          const next = current === 'add' ? 'erase' : 'add'
+          if (next === 'erase' && carveShape === 'circle') setCarveShape('brush')
+          return next
+        })
       } else if (key === nav.bindings.fit) {
         editor.current?.fitToView()
         if (show3D) runtime?.engine.setCameraPreset('overview')
@@ -6917,6 +7047,14 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const spatialHandles = spatialProps && (spatialProps.tool.section === 'excavation' || spatialProps.tool.section === 'enclosure') &&
     (spatialProps.tool.drawing || spatialProps.tool.id) && spatialProps
   const showToolSettings = leftOpen && tab === 'inspect' && !viewsOpen
+  const lastFurnishRoomId = useRef<Id | undefined>(undefined)
+  useEffect(() => {
+    if (!selectedRoom || selectedRoom.id === lastFurnishRoomId.current) return
+    lastFurnishRoomId.current = selectedRoom.id
+    if (selectedRoom.carveKind === 'cavern' || selectedRoom.carveKind === 'dungeon') {
+      setFurnishPurpose(defaultFurnishPurposeForCarveKind(selectedRoom.carveKind))
+    }
+  }, [selectedRoom])
   const furnishing = isGM && selectedRoom && selectedRoom.purpose !== 'district-exterior' ? {
     purpose: furnishPurpose, onPurpose: setFurnishPurpose, onApply: () => furnishRoom(furnishPurpose),
     disabled: selectedLocked || groupLocked('props') || groupLocked('lights'),
@@ -7027,10 +7165,23 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       {tool === 'terrain-sculpt' && ownsTerrain && !showToolSettings &&
         <SculptQuickBar brush={sculpt} change={setSculpt} />}
       {show2D && <>
-        {painting ? !riverStroke && <Segmented label="绘制形状" choices={{ rect: '矩形', polygon: '多边形', freehand: '手绘', brush: '画笔' }}
+        {tool === 'room' ? <CarveBarControls
+          carveKind={carveKind}
+          operation={carveOp}
+          shape={carveShape}
+          brushWidthMm={carveBrushWidthMm}
+          mergeExplicit={carveMergeExplicit}
+          subterraneanBackdrop={!!activeFloor.subterraneanBackdrop}
+          onCarveKindChange={selectCarveKind}
+          onOperationChange={next => { setCarveOp(next); if (next === 'erase' && carveShape === 'circle') setCarveShape('brush') }}
+          onShapeChange={next => { setCarveShape(next); setCorner(null) }}
+          onBrushWidthChange={setCarveBrushWidthMm}
+          onMergeExplicitChange={setCarveMergeExplicit}
+          onSubterraneanChange={enabled => { apply(() => store.setFloorSubterraneanBackdrop(activeFloor.id, enabled)) }}
+        /> : painting ? !riverStroke && <Segmented label="绘制形状" choices={{ rect: '矩形', polygon: '多边形', freehand: '手绘', brush: '画笔' }}
           value={terrainShape} onChange={next => { setTerrainShape(next); setCorner(null) }} />
-          : areaTool && <Segmented label="绘制形状" choices={{ rect: '矩形', ...(tool === 'room' && { circle: '圆塔' }), polygon: '多边形', freehand: '手绘' }}
-            value={tool !== 'room' && areaShape === 'circle' ? 'rect' : areaShape}
+          : areaTool && <Segmented label="绘制形状" choices={{ rect: '矩形', polygon: '多边形', freehand: '手绘' }}
+            value={areaShape === 'circle' ? 'rect' : areaShape}
             onChange={value => { setAreaShape(value); setCorner(null) }} />}
         {painting && shapeMode === 'brush' && <label>{riverStroke ? '河宽' : '直径'} <input type="range" aria-label={riverStroke ? '河流画笔宽度' : '画笔直径'} min={250} max={6000} step={250}
           value={brushWidthMm} onChange={event => setBrushWidthMm(event.currentTarget.valueAsNumber)} />{brushWidthMm / 1000} 米</label>}
@@ -7038,8 +7189,18 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         {isPathTool(tool) && !pointDraft?.extendingPathId &&
           <Segmented label="路径形状" choices={{ polygon: '折线', freehand: '手绘' }} value={pathShape} onChange={setPathShape} />}
       </>}
-      {(tool === 'prop' || tool === 'prop-scatter') && <Segmented label="物件放置模式" choices={{ prop: '单点印章', 'prop-scatter': '撒点笔刷' }}
+      {(tool === 'prop' || tool === 'prop-scatter' || tool === 'prop-line') && <Segmented label="物件放置模式"
+        choices={{ prop: '单点印章', 'prop-scatter': '撒点笔刷', 'prop-line': '沿线刷' }}
         value={tool} onChange={chooseTool} />}
+      {tool === 'prop-line' && <LinearPropControls
+        presets={LINEAR_PROP_PRESETS}
+        presetId={linearPropPresetId}
+        spacingMm={linearPropSpacingMm}
+        jitter={linearPropJitter}
+        onPresetChange={selectLinearPropPreset}
+        onSpacingChange={setLinearPropSpacingMm}
+        onJitterChange={setLinearPropJitter}
+      />}
       {tool === 'prop' && !tokenStamp && <label className="sw-check"><input type="checkbox" checked={continuous}
         onChange={event => setContinuous(event.currentTarget.checked)} />连续放置</label>}
       {!showToolSettings && renderDrawingSettings()}

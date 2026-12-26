@@ -48,6 +48,7 @@ import type { NaturalSurfaceV2 } from './natural-surface.js'
 import { getPackPropLabel, isPackDefaultPropName } from './pack-labels.js'
 import { applyReorderEntityZ, type ZOrderDirection, type ZOrderTarget } from './reorder.js'
 import { planDuplicateRoom, type DuplicateRoomOptions } from './room-copy.js'
+import { carveRoomSpace as applyCarveRoomSpace, type RoomCarveInput, type RoomCarveResult } from './room-carve.js'
 import { applyRelationGroup, type RelationGroupRef } from './relations/baked-groups.js'
 import {
   applyBakeRoomFusion, applyPinDerivedRelation, applySetEntityAutoRelations, applySetRoomFusionMode,
@@ -86,6 +87,7 @@ import type {
 export type { AddRoomInput } from './topology.js'
 export type { BuildingStamp } from './building-stamp.js'
 export type { DuplicateRoomOptions } from './room-copy.js'
+export type { RoomCarveInput, RoomCarveResult } from './room-carve.js'
 export type { ZOrderDirection, ZOrderTarget } from './reorder.js'
 export type BatchEntityRef = { kind: 'prop' | 'light' | 'note'; id: Id }
 
@@ -1331,6 +1333,19 @@ export class WorldStore {
     })
   }
 
+  setFloorSubterraneanBackdrop(floorId: Id, enabled: boolean): boolean {
+    return this.change({ floorId, enabled }, doc => {
+      const index = doc.floors.findIndex(floor => floor.id === floorId)
+      if (index < 0) return this.fail('找不到指定的楼层')
+      const floor = doc.floors[index]
+      if (Boolean(floor.subterraneanBackdrop) === enabled) return null
+      const nextFloor: FloorV2 = { ...floor }
+      if (enabled) nextFloor.subterraneanBackdrop = true
+      else delete nextFloor.subterraneanBackdrop
+      return { ...doc, floors: doc.floors.with(index, nextFloor) }
+    })
+  }
+
   saveMapRegion(input: { id?: Id; name: string; floorId: Id; boundsMm: BoundsMm }): Id | null {
     return this.edit(input, doc => {
       const regions = doc.regions ?? []
@@ -1583,6 +1598,19 @@ export class WorldStore {
       const planned = planDuplicateRoom(doc, roomId, deltaMm, options, this.reservedIds)
       if (!planned) return this.fail('目标位置与现有房间重叠、已锁定或无法复制，请换一处空白位置重试。')
       return { doc: this.encloseRoomPoints(planned.doc, planned.roomId), result: planned.roomId }
+    })
+  }
+
+  carveRoomSpace(input: RoomCarveInput): RoomCarveResult | null {
+    return this.edit(input, doc => {
+      if (!canAssignLayer(doc, input.layerId)) return this.fail('目标图层不存在或已锁定')
+      const carved = applyCarveRoomSpace(doc, input, this.reservedIds)
+      if (!carved) return null
+      let nextDoc = carved.doc
+      for (const roomId of carved.result.affectedRoomIds) {
+        nextDoc = this.encloseRoomPoints(nextDoc, roomId)
+      }
+      return { doc: nextDoc, result: carved.result }
     })
   }
 

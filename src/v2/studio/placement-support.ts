@@ -38,6 +38,12 @@ export function placementChecks(doc: WorldDocumentV2, view: WorldViewV2, scene?:
   }
   function placement(draft: EditorDraft2D, elevationMm: number, spaceId: Id | undefined, airborne: boolean) {
     const base = { id: '', floorId: floor.id, elevationMm, spaceId, visibility: 'public' as const }
+    if (!('tool' in draft)) {
+      if (draft.kind === 'room-carve' && draft.operation === 'add') {
+        return structure({ ...base, polygonMm: draft.polygonMm, name: '', purpose: '', floorMaterial: 'wood-floor' })
+      }
+      return
+    }
     switch (draft.tool) {
       case 'prop':
       case 'light': {

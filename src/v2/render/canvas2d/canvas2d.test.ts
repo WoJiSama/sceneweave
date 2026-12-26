@@ -5,7 +5,7 @@ import type { OpeningV2, PathV2, PointMm, PropV2, TerrainHeightfieldV2, WallV2, 
 import { applyTerrainBrush, createEmptyHeightfield, encodeHeightfieldRle, localEnvironment, sampleHeightfieldMm } from '@sceneweave/terrain'
 import {
   computePinchViewport, computeSelectionHandles2D, createTextureCache2D, getPlayerEntrances2D, hitTestHandle2D, hitTestStackWorldView2D, extractContourSegmentsMm, findClosestWallSnap, hitTestRectWorldView2D, hitTestWorldView2D, renderWorldView2D,
-  renderWorldView2DToCanvas, SceneweaveCanvas2DEditor, screenToWorldMm, snapPointMm, worldMmToScreen,
+  renderWorldView2DToCanvas, samplePropLineStamps2D, SceneweaveCanvas2DEditor, screenToWorldMm, snapPointMm, worldMmToScreen,
 } from './index.js'
 import type { Canvas2DEditorOptions, CanvasOverlayDrawContextV2, Editor2DCallbacks, TerrainSculptConfig, TextureCache2D, Tool2D, Viewport2D } from './index.js'
 import { pointBounds, spatialQuery } from './spatial-index2d.js'
@@ -3031,7 +3031,7 @@ describe('Canvas2D floor expansion', () => {
   ])('matches the committed room when a hidden layer wall at $wallX mm shifts the boundary', ({ wallX, drawnX, width, label }) => {
     let store: WorldStore
     const onCreate: Editor2DCallbacks['onCreate'] = draft => {
-      if (draft.tool === 'room') expect(store.addRoom({ floorId, polygonMm: draft.polygonMm })).not.toBeNull()
+      if ('tool' in draft && draft.tool === 'room') expect(store.addRoom({ floorId, polygonMm: draft.polygonMm })).not.toBeNull()
     }
     const { editor, doc, labels, send } = testEditor({ onCreate, autoExpandBounds: true })
     doc.layers = [{ id: 'hidden', name: 'Hidden layer', visible: false, locked: false, order: 0 }]
@@ -3871,5 +3871,151 @@ describe('Canvas2D hit-stack, Alt+Click overlap cycling, and eyedropper', () => 
     expect(canvas.style.cursor).toBe('crosshair')
     editor.dispose()
     expect(canvas.style.cursor).toBe('')
+  })
+})
+
+describe('Canvas2D M3-B cavern holes, carve brush, and prop-line interactions', () => {
+  it('excludes room.holesMm pillar cutouts from room floor hit testing', () => {
+    const doc = world()
+    doc.rooms = [{
+      id: 'cavern-1',
+      floorId,
+      name: 'Cavern',
+      purpose: 'cavern',
+      carveKind: 'cavern',
+      polygonMm: rectangle(0, 0, 6000, 6000),
+      holesMm: [rectangle(2000, 2000, 4000, 4000)],
+      elevationMm: 0,
+      floorMaterial: 'dirt-floor',
+      visibility: 'public',
+    }]
+    doc.walls = []
+    doc.props = []
+    const view = filterWorldForAudience(doc, 'gm')
+
+    expect(hitTestWorldView2D(view, { x: 1000, y: 1000 }, 0)).toEqual({ kind: 'room', id: 'cavern-1' })
+    expect(hitTestWorldView2D(view, { x: 3000, y: 3000 }, 0)).toBeNull()
+    expect(hitTestStackWorldView2D(view, { x: 1000, y: 1000 }, 0)).toEqual([{ kind: 'room', id: 'cavern-1' }])
+    expect(hitTestStackWorldView2D(view, { x: 3000, y: 3000 }, 0)).toEqual([])
+  })
+
+  it('samples evenly spaced tangent-aligned ghost stamps along a prop-line polyline', () => {
+    const stamp = {
+      category: 'wooden-fence' as const,
+      sizeMm: { width: 800, depth: 180, height: 1000 },
+      positionMm: { x: 0, y: 0 },
+      rotationDeg: 0,
+    }
+    const stamps = samplePropLineStamps2D(
+      [{ x: 0, y: 0 }, { x: 2000, y: 0 }, { x: 2000, y: 2000 }],
+      { spacingMm: 1000, stamp },
+    )
+    expect(stamps.length).toBeGreaterThanOrEqual(4)
+    expect(stamps[0].positionMm).toEqual({ x: 0, y: 0 })
+    expect(stamps[0].rotationDeg).toBeCloseTo(0)
+    const vertical = stamps.find(s => s.positionMm.y > 500)
+    expect(vertical?.rotationDeg).toBeCloseTo(90)
+  })
+
+  it('emits room-carve drafts for brush, Alt-erase flip, rect erase, polygon add, and preserves plain room', () => {
+    const onCreate = vi.fn()
+    const { editor, send, key } = testEditor({ onCreate }, 1)
+
+    // 1. Plain room (no roomCarve) keeps backward-compatible { tool: 'room', polygonMm }
+    editor.setTool('room', { shapeMode: 'rect', snapMm: 0 })
+    send('pointerdown', { x: 100, y: 4500 })
+    send('pointermove', { x: 1600, y: 5500 })
+    send('pointerup', { x: 1600, y: 5500 })
+    expect(onCreate).toHaveBeenLastCalledWith(expect.objectContaining({ tool: 'room', polygonMm: expect.any(Array) }))
+
+    // 2. Room carve brush add
+    editor.setTool('room', {
+      shapeMode: 'brush',
+      roomCarve: { carveKind: 'cavern', operation: 'add', brushWidthMm: 1200 },
+    })
+    send('pointerdown', { x: 1000, y: 1000 })
+    send('pointermove', { x: 2400, y: 1000 })
+    send('pointerup', { x: 2400, y: 1000 })
+    expect(onCreate).toHaveBeenLastCalledWith({
+      kind: 'room-carve',
+      operation: 'add',
+      mode: 'brush',
+      polygonMm: expect.any(Array),
+    })
+
+    // 3. Holding Alt during brush drag temporarily flips add -> erase
+    send('pointerdown', { x: 1000, y: 1500 })
+    key('Alt')
+    send('pointermove', { x: 2200, y: 1500 }, false, 1, true)
+    send('pointerup', { x: 2200, y: 1500 }, false, 1, true)
+    expect(onCreate).toHaveBeenLastCalledWith({
+      kind: 'room-carve',
+      operation: 'erase',
+      mode: 'brush',
+      polygonMm: expect.any(Array),
+    })
+
+    // 4. Rect erase mode
+    editor.setTool('room', {
+      shapeMode: 'rect',
+      snapMm: 0,
+      roomCarve: { carveKind: 'dungeon', operation: 'erase', brushWidthMm: 1200 },
+    })
+    send('pointerdown', { x: 500, y: 500 })
+    send('pointermove', { x: 1500, y: 1500 })
+    send('pointerup', { x: 1500, y: 1500 })
+    expect(onCreate).toHaveBeenLastCalledWith({
+      kind: 'room-carve',
+      operation: 'erase',
+      mode: 'rect',
+      polygonMm: expect.any(Array),
+    })
+
+    // 5. Polygon explicit merge add mode
+    editor.setTool('room', {
+      shapeMode: 'polygon',
+      snapMm: 0,
+      roomCarve: { carveKind: 'cavern', operation: 'add', brushWidthMm: 1200, mergeExplicit: true },
+    })
+    for (const pt of [{ x: 0, y: 0 }, { x: 1800, y: 0 }, { x: 1800, y: 1400 }]) {
+      send('pointerdown', pt)
+      send('pointerup', pt)
+      send('click', pt)
+    }
+    expect(editor.finishDraft()).toBe(true)
+    expect(onCreate).toHaveBeenLastCalledWith({
+      kind: 'room-carve',
+      operation: 'add',
+      mode: 'polygon',
+      polygonMm: [{ x: 0, y: 0 }, { x: 1800, y: 0 }, { x: 1800, y: 1400 }],
+    })
+    editor.dispose()
+  })
+
+  it('emits prop-line drafts when dragging with the prop-line tool', () => {
+    const onCreate = vi.fn()
+    const { editor, send } = testEditor({ onCreate })
+    editor.setTool('prop-line', {
+      propLine: {
+        spacingMm: 800,
+        stamp: {
+          category: 'wooden-fence',
+          sizeMm: { width: 700, depth: 160, height: 1000 },
+          positionMm: { x: 0, y: 0 },
+          rotationDeg: 0,
+        },
+      },
+    })
+    send('pointerdown', { x: 500, y: 500 })
+    send('pointermove', { x: 1800, y: 500 })
+    send('pointermove', { x: 2600, y: 1200 })
+    send('pointerup', { x: 2600, y: 1200 })
+    expect(onCreate).toHaveBeenLastCalledWith({
+      kind: 'prop-line',
+      pointsMm: expect.arrayContaining([expect.objectContaining({ x: expect.any(Number), y: expect.any(Number) })]),
+    })
+    const last = onCreate.mock.calls.at(-1)?.[0]
+    expect(last.pointsMm.length).toBeGreaterThanOrEqual(2)
+    editor.dispose()
   })
 })

@@ -22,6 +22,19 @@ export { onRingBoundary } from './spatial/privacy.js'
 export * from './map-labels.js'
 export * from './commands.js'
 export { planDuplicateRoom, resolveDuplicateRoomOffsetMm, type DuplicateRoomOptions } from './room-copy.js'
+export {
+  carveRoomSpace,
+  defaultCarveDefaults,
+  pointInRoomFootprintMm,
+  type CarveDefaults,
+  type RoomCarveInput,
+  type RoomCarveResult,
+} from './room-carve.js'
+export {
+  sampleLinearStrokeFrames,
+  type LinearStrokeFrame,
+  type LinearStrokeFrameOptions,
+} from './linear-prop-stroke.js'
 export { applyReorderEntityZ, type ZOrderDirection, type ZOrderTarget } from './reorder.js'
 export * from './building-transforms.js'
 export * from './building-layout.js'

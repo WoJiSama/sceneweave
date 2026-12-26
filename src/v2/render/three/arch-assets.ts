@@ -102,7 +102,7 @@ export async function preloadFrontageDoors(views: readonly WorldViewV2[], resolv
       const pack = resolve(wall.packId)
       if (!isPackAssetInstalled(pack.id) || pack.getTownFrontageStyle?.()?.windowStyle !== 'medieval-mullion') continue
       for (const opening of wall.openings) {
-        if (opening.kind !== 'door' || opening.assetRef || opening.style === 'archway') continue
+        if (opening.kind !== 'door' || opening.assetRef || opening.style === 'archway' || opening.style === 'cavern-mouth') continue
         let variants = seeds.get(pack.id)
         if (!variants) seeds.set(pack.id, variants = new Set())
         variants.add((frontage.facadeSeed ?? 0) + Math.round(opening.centerOffsetMm / 1000 * 13))

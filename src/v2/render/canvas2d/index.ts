@@ -8,3 +8,4 @@ export type { FluidDiagnostic2D, FluidEditMode2D, FluidEditorOptions2D } from '.
 export type { DistrictEditOverlay } from './district-edit2d.js'
 export { drawOnionSkin2D, type OnionSkinConfig2D } from './onion-skin2d.js'
 export { sampleStagePart, STAGE_END_MS, type StagePart, type StageGhost, type Stage2D } from './stage-motion.js'
+export { drawCavernExteriorRim2D, drawCavernMouthOpening2D, drawCavernWallSegment2D, drawSubterraneanBackdrop2D } from './cavern-paint.js'

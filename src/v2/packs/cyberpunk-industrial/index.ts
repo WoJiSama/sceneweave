@@ -27,6 +27,13 @@ const facadeStyles: Record<WallStyleKind, FacadeStyle3D> = {
     corner: { kind: 'post', color: '#58594f', widthMm: 196, reliefMm: 52 },
     baseWeathering: { stainColor: '#6e4a3c', mossColor: '#4a5d54', patchesPerMeter: 0.6 },
   },
+  'dungeon-stone': {
+    corner: { kind: 'quoins', color: '#45484f', widthMm: 270, reliefMm: 48 },
+    baseWeathering: { stainColor: '#2a2d33', mossColor: '#3f4f38', patchesPerMeter: 0.72 },
+  },
+  'cavern-rock': {
+    baseWeathering: { stainColor: '#332e29', mossColor: '#415037', patchesPerMeter: 0.68 },
+  },
 }
 
 export function createCyberpunkIndustrialPack(): ThemePack3D<typeof THREE, THREE.Object3D, THREE.Texture> {

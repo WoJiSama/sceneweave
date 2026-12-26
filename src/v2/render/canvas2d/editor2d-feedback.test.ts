@@ -478,7 +478,7 @@ describe('viewport controls and support previews', () => {
     const reason = '此处无支撑平面。请移至地面、楼板或台面，或为道具与灯光勾选「允许悬空」。'
     const badge = '此处无支撑平面'
     const { editor, send, click, fillText, roundRect, onCreate, onDrawingError } = createHarness({
-      onCheckPlacement: draft => draft.tool === 'light' ? reason : undefined,
+      onCheckPlacement: draft => 'tool' in draft && draft.tool === 'light' ? reason : undefined,
     })
     editor.setTool('light', { snapMode: 'free' })
     const { widthPx, heightPx } = editor.getViewport()

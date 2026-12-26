@@ -44,7 +44,7 @@ const streetAddress = z.strictObject({ streetId: id, number: signText.max(12) })
 const ringMm = z.array(pointMm).min(3)
 const visibility = z.enum(['public', 'gm'])
 const extras = z.record(z.string(), z.json()).optional()
-const wallStyle = z.enum(['tavern-masonry', 'timber-cabin', 'ruins-stone', 'plaster-timber'])
+const wallStyle = z.enum(['tavern-masonry', 'timber-cabin', 'ruins-stone', 'plaster-timber', 'dungeon-stone', 'cavern-rock'])
 const material = z.enum([
   'wood-floor', 'stone-floor', 'basalt-floor', 'dirt-floor', 'ground-grass', 'ground-moss',
   'ground-loam', 'ground-gravel', 'ground-rock', 'water-stream', 'path-gravel', 'path-cobble', 'bridge-timber',
@@ -197,6 +197,7 @@ const floorSchema = z.object({
   floatingShell: floatingShellSchema.optional(),
   implicitWaterLevel: z.enum(['inset', 'bed']).optional(),
   nature: naturalSurfaceSchema.optional(), environmentPaint: environmentPaintSchema.optional(),
+  subterraneanBackdrop: z.boolean().optional(),
 })
 
 export const packIdSchema = z.string().regex(packIdPattern)
@@ -399,6 +400,8 @@ const pinnedRelationKeysSchema = z.array(z.string().min(1).max(160)).max(128)
 const roomSchema = z.object({
   mapLabel, address: streetAddress,
   ...layerable, packId: id.optional(), buildingId: id.optional(), name: z.string(), purpose: z.string(), polygonMm: ringMm,
+  holesMm: z.array(ringMm).max(32).optional(),
+  carveKind: z.enum(['room', 'dungeon', 'cavern']).optional(),
   footprintKind: z.enum(['polygon', 'circle']).optional(),
   tower: roundTowerSpecSchema.optional(),
   storeySection: storeySectionSchema.optional(),

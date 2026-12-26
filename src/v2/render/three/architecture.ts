@@ -803,6 +803,72 @@ function addOpening(
   wall.add(openingGroup)
 
   const style = opening.style
+  const tracker = arch?.tracker
+  if (style === 'cavern-mouth') {
+    const rockMaterial = tracker
+      ? tracker.trackMaterial(new THREE.MeshStandardMaterial({ color: '#4d4741', roughness: 0.95, metalness: 0.02 }))
+      : new THREE.MeshStandardMaterial({ color: '#4d4741', roughness: 0.95, metalness: 0.02 })
+    const rockDarkMaterial = tracker
+      ? tracker.trackMaterial(new THREE.MeshStandardMaterial({ color: '#3b3530', roughness: 0.96, metalness: 0.02 }))
+      : new THREE.MeshStandardMaterial({ color: '#3b3530', roughness: 0.96, metalness: 0.02 })
+    const courses = 4
+    const courseH = height / courses
+    const jambDepth = thickness + 0.14
+    const rockW = Math.max(0.11, Math.min(0.24, width * 0.17))
+    for (const side of [-1, 1] as const) {
+      const baseX = side < 0 ? left : right
+      for (let i = 0; i < courses; i++) {
+        const stagger = ((i % 2) * 0.045 + ((i * 3) % 4) * 0.012)
+        const w = rockW * (0.78 + ((i + (side > 0 ? 1 : 0)) % 3) * 0.18)
+        const h = courseH * (0.94 + (i % 2) * 0.09)
+        const d = jambDepth * (0.92 + ((i + 1) % 3) * 0.08)
+        const x = baseX - side * (w * 0.22 - stagger * 0.35)
+        const y = sill + (i + 0.5) * courseH
+        const block = addBox(openingGroup, 'cavern-mouth-jamb', [w, h, d], [x, y, (i % 2 ? 0.018 : -0.016) * side],
+          (i + (side > 0 ? 1 : 0)) % 2 === 0 ? rockMaterial : rockDarkMaterial)
+        block.rotation.z = side * (i % 2 ? 0.04 : -0.035)
+        block.userData.ignorePlacement = true
+        if (tracker) tracker.trackGeometry(block.geometry)
+      }
+    }
+    const archSegments = 7
+    const archSpan = Math.max(0.25, width * 0.54)
+    const archRise = Math.min(height * 0.26, archSpan * 0.42)
+    const springY = head - archRise * 0.65
+    for (let i = 0; i < archSegments; i++) {
+      const t = (i + 0.5) / archSegments
+      const angle = Math.PI * (1 - t)
+      const isKeystone = i === Math.floor(archSegments / 2)
+      const x = center + Math.cos(angle) * archSpan * 0.92
+      const y = springY + Math.sin(angle) * archRise
+      const blockW = (archSpan * Math.PI) / archSegments * (isKeystone ? 1.18 : 1.04)
+      const blockH = (isKeystone ? 0.22 : 0.17) + (i % 2) * 0.03
+      const blockD = jambDepth * (isKeystone ? 1.08 : 0.96)
+      const stone = addBox(openingGroup, 'cavern-mouth-lintel', [blockW, blockH, blockD], [x, y, isKeystone ? 0.015 : (i % 2 ? -0.014 : 0.012)],
+        i % 2 === 0 ? rockMaterial : rockDarkMaterial)
+      stone.rotation.z = angle - Math.PI / 2
+      stone.userData.ignorePlacement = true
+      if (tracker) tracker.trackGeometry(stone.geometry)
+    }
+    const hitboxMaterial = tracker
+      ? tracker.trackMaterial(new THREE.MeshBasicMaterial({ opacity: 0, transparent: true, depthWrite: false, side: THREE.DoubleSide }))
+      : new THREE.MeshBasicMaterial({ opacity: 0, transparent: true, depthWrite: false, side: THREE.DoubleSide })
+    const hitbox = addMesh(openingGroup, 'archway-hitbox', new THREE.PlaneGeometry(width, height), hitboxMaterial)
+    hitbox.position.set(center, sill + height / 2, 0)
+    hitbox.castShadow = false
+    hitbox.receiveShadow = false
+    hitbox.userData.ignorePlacement = true
+    hitbox.userData.archwayHitbox = true
+    if (wallId) hitbox.userData.pickTarget = { kind: 'opening' as const, id: opening.id, wallId }
+    if (marker && opening.secret) {
+      const bar = addBox(openingGroup, 'gm-secret-door-marker', [width * 0.76, 0.018, jambDepth + 0.016],
+        [center, head + 0.012, 0], marker)
+      bar.userData.secretDoorMarker = true
+      bar.castShadow = false
+      if (tracker) tracker.trackGeometry(bar.geometry)
+    }
+    return
+  }
   const medieval = town && opening.kind === 'window' && frontageStyle?.windowStyle === 'medieval-mullion'
   const modern = style === 'modern'
   const trim = Math.min(modern ? 0.042 : medieval ? 0.105 : 0.073, width * 0.14, height * 0.14)
@@ -816,7 +882,6 @@ function addOpening(
   const clearWidth = Math.max(0.05, width - 2 * trim)
   const clearHeight = Math.max(0.05, height - trim)
   const margin = Math.max(0, Math.min(0.09, left, (wallLength ?? right) - right))
-  const tracker = arch?.tracker
   const outFace = outward || 1
   const outRot = outward < 0 ? Math.PI : 0
   const assetRef = opening.assetRef ?? undefined
@@ -2035,7 +2100,8 @@ function planDetachedRoofs(
     : Math.max(...rooms.map(room => room.elevationMm / 1000)) + 2.65
   const room = rooms[0]
   const profile = resolveBuildingProfile(building, room)
-  const roof = room?.storeySection?.hasRoof === false ? { ...building.roof, style: 'none' as const } : building.roof
+  const allCarved = rooms.length > 0 && rooms.every(candidate => candidate.carveKind === 'cavern' || candidate.carveKind === 'dungeon')
+  const roof = room?.storeySection?.hasRoof === false || allCarved ? { ...building.roof, style: 'none' as const } : building.roof
   const patches = roofs.map((polygon, index): RoofPatch => ({
     polygon,
     profile: roofProfile(polygon, roof, base + (isRoofDeckStyle(roof.style) || roof.style === 'none' ? 0 : 0.18),
@@ -2133,7 +2199,8 @@ function* buildRoof(
 }
 
 function townRoofShape(plan: TownRoomPlan, building: BuildingV2, style?: TownFrontageStyle3D) {
-  const roof = plan.room.storeySection?.hasRoof === false ? { ...plan.frontage.roof, style: 'none' as const } : plan.frontage.roof
+  const carved = plan.room.carveKind === 'cavern' || plan.room.carveKind === 'dungeon'
+  const roof = plan.room.storeySection?.hasRoof === false || carved ? { ...plan.frontage.roof, style: 'none' as const } : plan.frontage.roof
   const pitched = roof.style !== 'none' && !isRoofDeckStyle(roof.style)
   const jetty = plan.frontage.storeys > 1 && style?.upperJettyMm ? style.upperJettyMm / 1000 : 0
   const extraOverhang = pitched && style?.extraRoofOverhangMm ? style.extraRoofOverhangMm / 1000 : 0
@@ -2161,7 +2228,8 @@ type TownRoofShape = ReturnType<typeof townRoofShape>
 function towerShape(view: Pick<WorldViewV2, 'walls'>, room: RoomV2, building: BuildingV2,
   profile: ReturnType<typeof resolveBuildingProfile>) {
   const tower = room.tower!
-  const roof = room.storeySection?.hasRoof === false ? { ...building.roof, style: 'none' as const } : room.frontage?.roof ?? building.roof
+  const carved = room.carveKind === 'cavern' || room.carveKind === 'dungeon'
+  const roof = room.storeySection?.hasRoof === false || carved ? { ...building.roof, style: 'none' as const } : room.frontage?.roof ?? building.roof
   const baseY = room.elevationMm / 1000
   const wallTopY = Math.max(baseY, ...view.walls.filter(wall => wall.roomIds.includes(room.id))
     .map(wall => (wall.elevationMm + wall.heightMm) / 1000))
@@ -2487,12 +2555,15 @@ function addFloor(
 ): void {
   const polygon = footprintRing(room.polygonMm)
   if (polygon.length < 3) return
+  const outerSign = Math.sign(ringArea(polygon))
+  const holes = (room.holesMm ?? []).map(footprintRing).filter(ring => ring.length >= 3)
+    .map(ring => outerSign !== 0 && Math.sign(ringArea(ring)) === outerSign ? ring.toReversed() : ring)
   const triple = pack.getSurfaceMaterial(THREE, room.floorMaterial)
   const material = resolveSurfaceAssetMaterial(triple, room.surfaceAssetRef, view, tracker, surfaceTextureMode,
     room.floorTextureAssetId, triple.repeatMeters ?? [2.4, 2.4], 0.55)
   // A floor also closes the storey below when the camera can look up.
   material.side = THREE.DoubleSide
-  const floor = addMesh(group, 'room-floor', surfaceGeometry([polygon], room.elevationMm / 1000 + 0.008, triple.repeatMeters), material)
+  const floor = addMesh(group, 'room-floor', surfaceGeometry([polygon, ...holes], room.elevationMm / 1000 + 0.008, triple.repeatMeters), material)
   floor.userData.roomId = room.id
   floor.userData.pickTarget = { kind: 'room' as const, id: room.id }
   floor.castShadow = false

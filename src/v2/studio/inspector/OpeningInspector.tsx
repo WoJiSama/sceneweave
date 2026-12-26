@@ -21,7 +21,7 @@ import { creationThemeChoices } from '../pack-registry.js'
 import { AssetPickerField } from './AssetPickerField.js'
 import { LengthField, UNIT_LABELS } from './LengthField.js'
 
-const DOOR_STYLE_SET = new Set<OpeningStyleKind>(['single', 'double', 'archway', 'gate', 'iron-bars', 'sliding', 'glass'])
+const DOOR_STYLE_SET = new Set<OpeningStyleKind>(['single', 'double', 'archway', 'cavern-mouth', 'gate', 'iron-bars', 'sliding', 'glass'])
 const WINDOW_STYLE_SET = new Set<OpeningStyleKind>(['mullion', 'arched', 'shuttered', 'barred', 'modern'])
 
 const DOOR_STYLE_INTENT_KEYS = new Set([
@@ -211,7 +211,7 @@ export function OpeningInspector({
 
   const selectedAssetId = useMemo(() => resolveOpeningSelectionId(opening, mergedEntries), [opening, mergedEntries])
   const effectiveStyle = opening.style ?? (isDoor ? 'single' : 'mullion')
-  const showSwing = isDoor && effectiveStyle !== 'archway' && effectiveStyle !== 'sliding'
+  const showSwing = isDoor && effectiveStyle !== 'archway' && effectiveStyle !== 'cavern-mouth' && effectiveStyle !== 'sliding'
   const effectiveSight = effectiveOpeningBlocksSight(opening)
   const effectiveMove = effectiveOpeningBlocksMovement(opening)
 
@@ -583,7 +583,7 @@ export function OpeningToolPresets({
     const hasKindBuiltin = catalogEntries.some(entry => entry.source === 'procedural' && entry.openingKind === preset.kind)
     return hasKindBuiltin ? catalogEntries : [...fallbackBuiltinOpeningEntries(preset.kind), ...catalogEntries]
   }, [catalogEntries, preset.kind])
-  const showSwing = isDoor && preset.style !== 'archway' && preset.style !== 'sliding'
+  const showSwing = isDoor && preset.style !== 'archway' && preset.style !== 'cavern-mouth' && preset.style !== 'sliding'
 
   return (
     <div className="sw-inspector-preset-panel" role="group" aria-label={isDoor ? '放置门预设' : '放置窗预设'}>
