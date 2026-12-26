@@ -129,7 +129,7 @@ test('places two library miniatures with independent poses, footprint rules, and
   await page.getByRole('button', { name: '撤销', exact: true }).click()
 
   await page.getByRole('group', { name: '视图模式' }).getByRole('button', { name: '分屏' }).click()
-  await expect(page.getByRole('region', { name: 'Three.js 3D 实时同步' }).locator('canvas')).toBeVisible()
+  await expect(page.getByRole('region', { name: '3D 实时沙盘' }).locator('canvas')).toBeVisible()
   await expect(canvas).toBeVisible()
   await page.getByRole('button', { name: '导出', exact: true }).click()
   const exported = page.getByRole('dialog', { name: '导出' })

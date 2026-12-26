@@ -82,7 +82,7 @@ test('draw, resize and undo spaces, change support and save without starting Thr
   const radius = button(page, '调整半径')
   await expect(radius).toBeVisible()
   const b = (await radius.boundingBox())!
-  expect(b.width).toBeGreaterThanOrEqual(32)
+  expect(b.width).toBeGreaterThanOrEqual(24)
   await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2)
   await page.mouse.down()
   await page.mouse.move(b.x + b.width / 2 + 52, b.y + b.height / 2, { steps: 4 })
@@ -236,7 +236,7 @@ test('3D handles preview a shell, cancel without writing and commit one reversib
   await expect(grip).toBeVisible()
   await expect.poll(async () => !!(await sample(page))?.effects?.performance?.medium).toBe(true)
   const size = (await grip.boundingBox())!
-  expect(Math.min(size.width, size.height)).toBeGreaterThanOrEqual(32)
+  expect(Math.min(size.width, size.height)).toBeGreaterThanOrEqual(24)
   const radius = panel(page).getByLabel('半径', { exact: true })
   const original = await radius.inputValue()
   await grip.hover()

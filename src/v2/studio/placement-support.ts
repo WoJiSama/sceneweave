@@ -30,10 +30,32 @@ export function placementChecks(doc: WorldDocumentV2, view: WorldViewV2, scene?:
   let cached = scene
   const source = () => cached ??= filterSceneForAudience(doc, 'gm')
   const { floor } = view
+  const autoExpands = floor.terrainDomain !== 'patches' && floor.terrainDomain !== 'none'
+  function sourceForPoints(points: readonly PointMm[]) {
+    if (!autoExpands || !points.length) return source()
+    const { x, y, width, height } = floor.boundsMm
+    let minX = x, minY = y, maxX = x + width, maxY = y + height
+    for (const p of points) {
+      if (p.x < minX) minX = p.x
+      if (p.y < minY) minY = p.y
+      if (p.x > maxX) maxX = p.x
+      if (p.y > maxY) maxY = p.y
+    }
+    if (minX === x && minY === y && maxX === x + width && maxY === y + height) return source()
+    const boundsMm = {
+      x: Math.floor(minX), y: Math.floor(minY),
+      width: Math.ceil(maxX) - Math.floor(minX), height: Math.ceil(maxY) - Math.floor(minY),
+    }
+    return filterSceneForAudience({
+      ...doc,
+      floors: doc.floors.map(candidate => candidate.id === floor.id ? { ...candidate, boundsMm } : candidate),
+    }, 'gm')
+  }
   const point = (item: PropV2 | LightV2, pickedGround = false) =>
     item.airborne || resolveSupportPlacement(source(), item, pickedGround) ? undefined : NO_SUPPORT_PLANE
   function structure(item: SupportEntity) {
-    return evaluateEntitySupport(source(), item).supported ? undefined :
+    const current = 'polygonMm' in item ? sourceForPoints(item.polygonMm) : source()
+    return evaluateEntitySupport(current, item).supported ? undefined :
       'centerlineMm' in item && item.kind === 'bridge' ? '桥梁两端都需要有效的支撑平面。' : '此处无支撑平面，请移至地面或楼板。'
   }
   function placement(draft: EditorDraft2D, elevationMm: number, spaceId: Id | undefined, airborne: boolean) {

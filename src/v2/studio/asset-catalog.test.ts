@@ -139,7 +139,7 @@ describe('buildUnifiedCatalog', () => {
     expect(procProps.filter(entry => entry.moduleKind)).toHaveLength(10)
     expect(catalog.entries.filter(entry => entry.furnitureSetIndex !== undefined)).toHaveLength(furnitureSets.length)
     expect(catalog.entries.filter(entry => entry.buildingId)).toHaveLength(FEATURED_HOUSE_IDS.length)
-    expect(procOpenings).toHaveLength(12)
+    expect(procOpenings).toHaveLength(13)
     expect(procSurfaces).toHaveLength(13)
     expect(personal).toHaveLength(2)
   })

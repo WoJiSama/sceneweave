@@ -139,7 +139,7 @@ test('a lit waterfront reuses stationary geometry, restores quality after orbit 
   const bounds = (await canvas.boundingBox())!
   const x = bounds.x + bounds.width * .65, y = bounds.y + bounds.height * .7
   await page.mouse.move(x, y)
-  await page.mouse.down({ button: 'right' })
+  await page.mouse.down({ button: 'middle' })
   try {
     const observed = page.waitForFunction(() => {
       const state = window.__sceneweave3dMetrics?.()?.effects
@@ -148,7 +148,7 @@ test('a lit waterfront reuses stationary geometry, restores quality after orbit 
     await page.mouse.move(x - 130, y - 50, { steps: 13 })
     await observed
     await shot(page, 'orbit')
-  } finally { await page.mouse.up({ button: 'right' }) }
+  } finally { await page.mouse.up({ button: 'middle' }) }
   await expect.poll(async () => (await metrics(page))?.effects?.fast).toBe(false)
   // The manually moved view must settle and build a new stationary background.
   await expect.poll(async () => (await metrics(page))?.effects?.staticCaptureCount ?? 0, { timeout: renderTimeout })

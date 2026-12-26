@@ -30,6 +30,7 @@ export type DistrictInlineBarProps = {
   canConfirm: boolean
   onConfirm: () => void
   onCancel: () => void
+  onInsert?: () => void
 } | {
   mode: 'edit'
   value: DistrictSettings
@@ -219,6 +220,11 @@ export function DistrictInlineBar(props: DistrictInlineBarProps) {
               </select>
             </label>
           </>}
+          {props.mode === 'draw' && props.onInsert && (
+            <div className="sw-ws-district-more-actions">
+              <button type="button" className="sw-ws-button" onClick={() => { closeMore(false); props.onInsert?.() }}>{WORKSPACE_DISTRICT_INSERT_LABEL}</button>
+            </div>
+          )}
           {props.mode === 'edit' && (kind === 'meadow' || kind === 'forest' || kind === 'village') && (
             <div className="sw-ws-district-more-actions">
               <button type="button" className="sw-ws-button" onClick={() => { closeMore(false); props.onMakePattern() }}>制作街道样板</button>

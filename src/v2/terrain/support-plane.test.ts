@@ -294,4 +294,18 @@ describe('editor support planes', () => {
     expect(doc.props[1]).toMatchObject({ id: 'cups', elevationMm: skyMm + 1020, supportElevationMm: skyMm + 1020 })
     expect(collectSupportDiagnostics(scene(doc))).toEqual([])
   })
+
+  it('supports detached stairs and ramps anchored at one end while still rejecting floating inclines', () => {
+    const store = setUp(islands())
+    const groundedStairs: PathV2 = {
+      id: 'island-stairs', floorId, kind: 'stairs', elevationMm: skyMm, fromElevationMm: skyMm, toElevationMm: skyMm + 1200,
+      centerlineMm: [point(2000, 3000), point(4000, 3000)], widthMm: 1200, visibility: 'public', material: 'stone-floor',
+    }
+    const floatingRamp: PathV2 = {
+      id: 'sky-ramp', floorId, kind: 'ramp', elevationMm: skyMm, fromElevationMm: skyMm, toElevationMm: skyMm + 1200,
+      centerlineMm: [point(6500, 3000), point(9500, 3000)], widthMm: 1200, visibility: 'public', material: 'wood-floor',
+    }
+    expect(store.addPath(floatingRamp)).toBeNull()
+    expect(store.addPath(groundedStairs)).toBe('island-stairs')
+  })
 })

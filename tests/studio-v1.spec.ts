@@ -422,6 +422,12 @@ test('draws stairs and a ramp and toggles stacked 3D floors on a single toolbar 
 
   await page.getByRole('button', { name: '新增楼层' }).click()
   await expect(page.getByRole('button', { name: '2F', exact: true })).toHaveAttribute('aria-pressed', 'true')
+  await chooseMapTool(page, '地形')
+  const box = (await canvas.boundingBox())!
+  await page.mouse.move(box.x + 400, box.y + 340)
+  await page.mouse.down()
+  await page.mouse.move(box.x + 720, box.y + 460, { steps: 5 })
+  await page.mouse.up()
   await chooseMapTool(page, '坡道')
   const newRamp = page.getByRole('region', { name: '新建坡道' })
   await newRamp.getByLabel('起点高度 (m)').fill('3')

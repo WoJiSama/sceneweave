@@ -381,6 +381,7 @@ function buildSupportIndex(input: AudienceSceneV2, placed?: ReadonlyMap<Id, Prop
       ? footprintSamples(item.polygonMm) : segmentSamples(item.startMm, item.endMm)).map(p => ({ ...p, elevationMm }))
     const maxDropMm = 'centerlineMm' in item && item.kind !== 'road' ? maxBridgePierMm : foundationMm
     const followsTerrain = !('centerlineMm' in item) || item.kind === 'road'
+    const incline = 'centerlineMm' in item && (item.kind === 'stairs' || item.kind === 'ramp')
     const groundFloorId = view?.floor.surfaceHostFloorId ?? item.floorId
     const framing = 'polygonMm' in item ? rooms.filter(entry => entry.room.id !== item.id && entry.room.elevationMm < elevationMm &&
       entry.top >= elevationMm - 100 && entry.top <= elevationMm + foundationMm) : []
@@ -433,10 +434,11 @@ function buildSupportIndex(input: AudienceSceneV2, placed?: ReadonlyMap<Id, Prop
         if (frame) contact = { kind: 'floor', entityId: frame.room.id, floorId: frame.room.floorId, pointMm: p, normal: up }
       }
       if (contact) plane = contact
+      else if (incline) missing++
       else if (!('polygonMm' in item)) return { supported: false }
       else missing++
     }
-    const supported = !!plane && missing <= Math.floor(samples.length * 0.12)
+    const supported = incline ? !!plane : !!plane && missing <= Math.floor(samples.length * 0.12)
     return { supported, plane: supported ? plane : undefined }
   }
 

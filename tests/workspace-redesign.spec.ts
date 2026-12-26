@@ -205,6 +205,8 @@ test.describe('M1-2 布局切换保留编辑会话', () => {
     const floor = button(group(page, '楼层'), '2F')
     await expect(floor).toHaveAttribute('aria-pressed', 'true')
     await button(page, '适应画布').click()
+    await button(tools(page), '地形水域').click()
+    await dragMap(page, [14, 14], [34, 22])
     const initial = await readBlueprint(page)
     expect(initial.paths).toEqual([])
 
@@ -242,7 +244,8 @@ test.describe('M1-2 布局切换保留编辑会话', () => {
     })
     await button(page, '撤销').click()
     expect(await readBlueprint(page)).toEqual(initial)
-    // The floor creation must still be the previous history entry.
+    // The upper-floor slab and floor creation must still be the previous history entries.
+    await button(page, '撤销').click()
     await button(page, '撤销').click()
     expect((await readBlueprint(page)).floors).toHaveLength(1)
   })
@@ -315,7 +318,6 @@ test.describe('M2 活分区、陈设与物件微变体', () => {
     await expect(button(page, '撤销')).toBeDisabled()
 
     await button(tools(page), '分区填充').click()
-    await button(quick(page), '画分区').click()
     const drawing = group(quick(page), '画分区')
     await button(drawing, '森林').click()
     const backdrop = button(drawing, '背景景观')

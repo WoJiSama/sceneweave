@@ -2870,7 +2870,7 @@ function drawLight(ctx: Context, center: PointMm, glow: PropGlowV2, strength: nu
 }
 
 function drawAtmosphere(ctx: Context, view: WorldViewV2, visible: BoundsMm, transparent: boolean, lightSettings: ReturnType<typeof resolveVisuals>['light'],
-  motion?: EnvironmentMotion2D, replacements?: PositionedReplacements, styleId?: CartographyStyleId, illustrated = false): void {
+  motion?: EnvironmentMotion2D, replacements?: PositionedReplacements, styleId?: CartographyStyleId, illustrated = false, preserveUnderlay = false): void {
   const { artStyle2D } = view.environment
   const lights = queryWithReplacements(queryLights, view.lights, visible, artStyle2D === 'lineArt' ? 100 : 0, 0, replacements?.lights)
   if (artStyle2D === 'lineArt') {
@@ -2894,7 +2894,7 @@ function drawAtmosphere(ctx: Context, view: WorldViewV2, visible: BoundsMm, tran
     ? { dawn: recipe.dawn, noon: recipe.noon, dusk: recipe.dusk, night: recipe.night }
     : { dusk: [91, 67, 99, 0.16], dawn: [195, 131, 89, 0.13], night: [23, 40, 82, 0.34], noon: [228, 196, 163, 0] }
   const tint = tints[from].map((v, i) => v + (tints[to][i] - v) * t)
-  if (tint[3]) {
+  if (tint[3] && !preserveUnderlay) {
     ctx.fillStyle = 'rgba(' + tint.join(', ') + ')'
     ctx.fillRect(visible.x, visible.y, visible.width, visible.height)
   }
@@ -4184,8 +4184,7 @@ function* drawWorldSteps(ctx: Context, source: WorldViewV2, viewport: Viewport2D
       const local = style !== 'lineArt' && !traceOverlay && !transparent
         ? planEnvironment(source, localEnvironment(paintView, view.audience === 'gm' ? motion?.draft : undefined)) : undefined
       const useNature = view.floor.nature && view.floor.nature.enabled !== false
-      const suppressNatureFlood = (illustrated || styleId === 'pen-parchment') && cartography.paper.unifiedGround && !options.showNaturalProtection
-      const paintNaturalGround = !!useNature && !suppressNatureFlood
+      const paintNaturalGround = !!useNature
       let tufts: GrassTuft[] | undefined
       if (paintNaturalGround) {
         ctx.save()
@@ -4204,15 +4203,6 @@ function* drawWorldSteps(ctx: Context, source: WorldViewV2, viewport: Viewport2D
         }
         ctx.restore()
         if (!transparent) ctx.strokeRect(x, y, width, height)
-      } else if (useNature && suppressNatureFlood && !transparent) {
-        const { x, y, width, height } = originalBounds
-        const wet = settings.surface.wet
-        if (wet) {
-          ctx.save()
-          ctx.fillStyle = `rgba(10,33,41,${wet * 0.0020})`
-          ctx.fillRect(x, y, width, height)
-          ctx.restore()
-        }
       }
       const environmentVisible = !tactical && style !== 'lineArt' && !traceOverlay && !options.showNaturalProtection && !transparent
       const paving = townPavingMm(view)
@@ -4223,11 +4213,15 @@ function* drawWorldSteps(ctx: Context, source: WorldViewV2, viewport: Viewport2D
         }
         if (illustrated && area.furrowAngleDeg !== undefined) drawFieldRows2D(ctx, area, styleId, pixel)
       }
-      // The starter ground is opaque. Keep the reference above it but below painted features.
+      // The starter ground is opaque. Keep the reference above it (and paper grain) but below painted features.
       let firstFeature = 0
-      if (underlay && underlayImage && !traceOverlay) {
+      const activeUnderlay = !!(underlay && underlayImage && !traceOverlay)
+      if (activeUnderlay) {
         while (firstFeature < terrain.length && terrain[firstFeature].kind === 'ground' && terrain[firstFeature].priority <= 0) {
           paintArea(terrain[firstFeature++])
+        }
+        if (illustrated && !transparent) {
+          drawCartographyPaperOverlay(ctx, bounds, styleId, pixel, { aged: style === 'tea' })
         }
         const { x, y, width, height } = underlay.boundsMm
         ctx.save()
@@ -4246,7 +4240,7 @@ function* drawWorldSteps(ctx: Context, source: WorldViewV2, viewport: Viewport2D
         if (motion) trees = motion.prepare(ctx, paintView, visible, pixel, terrain.filter(area => area.kind === 'water'), grass, interactive, props, settings, local)
         else grass?.(ctx, { x: 0, y: 0 }, 0)
       }
-      if (illustrated && !transparent && !traceOverlay) {
+      if (illustrated && !transparent && !traceOverlay && !activeUnderlay) {
         drawCartographyPaperOverlay(ctx, bounds, styleId, pixel, { aged: style === 'tea' })
       }
       yield
@@ -4552,7 +4546,7 @@ function* drawWorldSteps(ctx: Context, source: WorldViewV2, viewport: Viewport2D
         }
       }
       yield
-      if (!tactical) drawAtmosphere(ctx, view, visible, transparent, settings.light, motion, replacements, styleId, illustrated)
+      if (!tactical) drawAtmosphere(ctx, view, visible, transparent, settings.light, motion, replacements, styleId, illustrated, activeUnderlay)
       if (illustrated && !transparent && !traceOverlay) {
         if (motion) {
           motion.smoke(ctx, paintView, visible, pixel, interactive, settings, { showBuildingRoofs: options.showBuildingRoofs })

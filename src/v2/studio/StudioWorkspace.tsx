@@ -6217,22 +6217,16 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       {boundGround ? <p className="sw-muted">点击「确认」给所选地面赋予分区规则，原边界和材质保持不变。</p> : drawingDistrict ? <>
         {renderSiteChoice()}
         <SelectField label="地面材质" choices={terrainMaterials} value={terrainMaterial} onChange={setTerrainMaterial} />
-        <p className="sw-muted">闭合轮廓即可创建分区，地面与生成内容可一起撤销。</p>
-        <div className="sw-actions">
-          <button type="button" className="sw-button" onClick={() => districtAction({ kind: 'fill' })}>区域填充</button>
-          <button type="button" className="sw-button" onClick={() => districtAction({ kind: 'fill', targetKind: 'road' })}>沿路填充</button>
-          <button type="button" className="sw-button" onClick={startInsert}>弹性插块</button>
-        </div>
-      </> : <>
-        <p className="sw-muted">从快捷条画分区，或用弹性插块拉开空间。选中已有分区后可切分、合并、划转、用画笔擦除或恢复填充，也可进行结构嫁接。</p>
-        <div className="sw-actions">
-          <button type="button" className="sw-button" onClick={() => openDistrictDialog()}>地区</button>
-          <button type="button" className="sw-button" onClick={() => districtAction({ kind: 'fill' })}>批量填充</button>
-          <button type="button" className="sw-button" onClick={startInsert}>弹性插块</button>
-          {scenerySource && <button type="button" className="sw-button" disabled={selectedLocked}
-            onClick={() => setModal('scenery')}>{scenerySource.kind === 'road' ? '沿路建房' : '区域植林'}</button>}
-        </div>
-      </>}
+        <p className="sw-muted">闭合轮廓即可创建分区，地面与生成内容可一起撤销。也可从下方进行批量填充、弹性插块，或选中已有分区后切分、合并、划转与结构嫁接。</p>
+      </> : <p className="sw-muted">从快捷条画分区，或用弹性插块拉开空间。选中已有分区后可切分、合并、划转、用画笔擦除或恢复填充，也可进行结构嫁接。</p>}
+      <div className="sw-actions">
+        <button type="button" className="sw-button" onClick={() => openDistrictDialog()}>地区</button>
+        <button type="button" className="sw-button" onClick={() => districtAction({ kind: 'fill' })}>批量填充</button>
+        {drawingDistrict && !boundGround && <button type="button" className="sw-button" onClick={() => districtAction({ kind: 'fill', targetKind: 'road' })}>沿路填充</button>}
+        <button type="button" className="sw-button" data-district-action={drawingDistrict ? 'insert' : undefined} onClick={startInsert}>弹性插块</button>
+        {scenerySource && <button type="button" className="sw-button" disabled={selectedLocked}
+          onClick={() => setModal('scenery')}>{scenerySource.kind === 'road' ? '沿路建房' : '区域植林'}</button>}
+      </div>
     </PanelSection>
     if (tool === 'select') return <>
       <PanelSection title="选择与移动">
@@ -7286,6 +7280,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
             }
           }}
           onReroll={() => setDistrictSettings(current => ({ ...current, seed: (current.seed + 1) >>> 0 }))}
+          onInsert={startInsert}
           canConfirm={!!boundGround && !selectedLocked} onConfirm={() => { if (boundGround) commitDistrict(boundGround.polygonMm) }}
           onCancel={() => { editor.current?.cancelDraft(); chooseTool('select', 'districts'); canvas.current?.focus({ preventScroll: true }) }} />
       </>
@@ -7991,7 +7986,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         : <StudioExportModal open doc={doc} extensionHost={extensionHost} activeFloorId={activeFloor.id} defaultAudience={audience} {...exportScope}
         initialCutaway={roofChoice === 'cutaway'} initialWorld={composition === 'world'}
         capture3DReady={show3D && !!activeThreePack && !threeError}
-        defaultImageEngine={show3D || isOrthoPlanQuality(planQuality) ? 'ortho' : 'vector'}
+        defaultImageEngine={viewMode === '3d' || isOrthoPlanQuality(planQuality) ? 'ortho' : 'vector'}
         onExportFloor={isGM && atlas?.onExportScope ? () => {
           setModal(null)
           atlas.onExportScope!({ kind: 'floor', mapId: doc.id, floorId: activeFloor.id })

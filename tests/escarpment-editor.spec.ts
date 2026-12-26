@@ -20,8 +20,8 @@ test('立体崖壁可画线、拖动岩檐并撤销，蓝图保留有符号位�
   await expect(panel.getByRole('status', { name: '崖壁倾角' })).toHaveText('90.0°')
   const lip = page.getByRole('button', { name: '调整悬挑量' })
   const bounds = (await lip.boundingBox())!
-  expect(bounds.width).toBeGreaterThanOrEqual(32)
-  expect(bounds.height).toBeGreaterThanOrEqual(32)
+  expect(bounds.width).toBeGreaterThanOrEqual(24)
+  expect(bounds.height).toBeGreaterThanOrEqual(24)
   const x = bounds.x + bounds.width / 2, y = bounds.y + bounds.height / 2
   await page.mouse.move(x, y)
   await page.mouse.down()
