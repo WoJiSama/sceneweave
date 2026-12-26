@@ -4,7 +4,7 @@ import { createBlankWorld, filterWorldForAudience, hexCellCornersMm, isSimplePol
 import type { OpeningV2, PathV2, PointMm, PropV2, TerrainHeightfieldV2, WallV2, WorldDocumentV2 } from '@sceneweave/core'
 import { applyTerrainBrush, createEmptyHeightfield, encodeHeightfieldRle, localEnvironment, sampleHeightfieldMm } from '@sceneweave/terrain'
 import {
-  computePinchViewport, computeSelectionHandles2D, createTextureCache2D, getPlayerEntrances2D, hitTestHandle2D, extractContourSegmentsMm, findClosestWallSnap, hitTestRectWorldView2D, hitTestWorldView2D, renderWorldView2D,
+  computePinchViewport, computeSelectionHandles2D, createTextureCache2D, getPlayerEntrances2D, hitTestHandle2D, hitTestStackWorldView2D, extractContourSegmentsMm, findClosestWallSnap, hitTestRectWorldView2D, hitTestWorldView2D, renderWorldView2D,
   renderWorldView2DToCanvas, SceneweaveCanvas2DEditor, screenToWorldMm, snapPointMm, worldMmToScreen,
 } from './index.js'
 import type { Canvas2DEditorOptions, CanvasOverlayDrawContextV2, Editor2DCallbacks, TerrainSculptConfig, TextureCache2D, Tool2D, Viewport2D } from './index.js'
@@ -826,7 +826,7 @@ function testEditor(options: Canvas2DEditorOptions, devicePixelRatio?: number, s
   const rect = { left: 32, top: 48, ...size }
   const capture = new Set<number>()
   const canvas = Object.assign(new EventTarget(), {
-    width: rect.width, height: rect.height, style: { touchAction: '', width: '', height: '' }, ownerDocument,
+    width: rect.width, height: rect.height, style: { touchAction: '', cursor: '', width: '', height: '' }, ownerDocument,
     getContext: () => ctx, getBoundingClientRect: () => rect,
     focus: vi.fn(() => { ownerDocument.activeElement = canvas }), hasAttribute: () => true,
     setPointerCapture: (id: number) => capture.add(id), releasePointerCapture: (id: number) => capture.delete(id),
@@ -1998,7 +1998,7 @@ describe('Canvas2D selection gestures', () => {
     const event = send('contextmenu', worldMm)
     expect(event.defaultPrevented).toBe(true)
     expect(onContextMenu).toHaveBeenCalledWith({ clientX: event.clientX, clientY: event.clientY,
-      worldMm, hit: { kind: 'privacyMask', id: 'mask:0' } })
+      worldMm, hit: { kind: 'privacyMask', id: 'mask:0' }, hits: [{ kind: 'privacyMask', id: 'mask:0' }] })
     editor.dispose()
     expect(send('contextmenu', worldMm).defaultPrevented).toBe(false)
     expect(onContextMenu).toHaveBeenCalledTimes(1)
@@ -3744,5 +3744,132 @@ describe('patches floor relief clipping, raster surfaceTheme, and airborne badge
     expect(desktopPx * 14 / 1000).toBeCloseTo(11, 1)
     expect(mobilePx * 3.2 / 1000).toBeLessThan(7)
     expect(mobilePx * 3.2 / 1000).toBeGreaterThanOrEqual(5.5)
+  })
+})
+
+describe('Canvas2D hit-stack, Alt+Click overlap cycling, and eyedropper', () => {
+  it('orders hitTestStackWorldView2D top-to-bottom matching hitTestWorldView2D[0] across all entity kinds', () => {
+    const doc = world()
+    const pt = { x: 4000, y: 900 }
+    doc.props.push(
+      prop('top-prop', pt, { layer: 'canopy', elevationMm: 100 }),
+      prop('mid-prop', pt, { layer: 'object', elevationMm: 0 }),
+    )
+    doc.notes = [{ id: 'note-1', floorId, positionMm: pt, kind: 'note', visibility: 'public', text: 'N' }]
+    doc.lights = [{ id: 'light-1', floorId, positionMm: pt, elevationMm: 0, color: '#fff', radiusMm: 2000, intensity: 1, visibility: 'public' }]
+    doc.paths = [{
+      id: 'stairs-1', floorId, kind: 'stairs', material: 'stone-floor',
+      centerlineMm: [{ x: 3500, y: 900 }, { x: 4500, y: 900 }], widthMm: 1000, elevationMm: 0, visibility: 'public',
+    }]
+    doc.terrainAreas = [
+      { id: 'water-1', floorId, kind: 'water', material: 'water-stream', polygonMm: rectangle(3000, 0, 5000, 2000), elevationMm: -200, priority: 1, visibility: 'public' },
+      { id: 'ground-1', floorId, kind: 'ground', material: 'ground-grass', polygonMm: rectangle(0, 0, 6000, 4000), elevationMm: 0, priority: 0, visibility: 'public' },
+    ]
+    doc.privacyMasks = [{ id: 'gm-mask', floorId, polygonMm: rectangle(3000, 0, 5000, 2000), preservePublicRooms: false }]
+
+    const gm = filterWorldForAudience(doc, 'gm')
+    const stack = hitTestStackWorldView2D(gm, pt, 0)
+    expect(stack[0]).toEqual(hitTestWorldView2D(gm, pt, 0))
+    expect(stack).toEqual([
+      { kind: 'opening', id: 'door', wallId: 'partition' },
+      { kind: 'prop', id: 'top-prop' },
+      { kind: 'prop', id: 'mid-prop' },
+      { kind: 'note', id: 'note-1' },
+      { kind: 'light', id: 'light-1' },
+      { kind: 'wall', id: 'partition' },
+      { kind: 'path', id: 'stairs-1' },
+      { kind: 'terrainArea', id: 'water-1' },
+      { kind: 'terrainArea', id: 'ground-1' },
+      { kind: 'privacyMask', id: 'gm-mask:0' },
+    ])
+
+    // Empty spot returns [] matching null from hitTestWorldView2D
+    expect(hitTestStackWorldView2D(gm, { x: -5000, y: -5000 }, 0)).toEqual([])
+    expect(hitTestWorldView2D(gm, { x: -5000, y: -5000 }, 0)).toBeNull()
+
+    // Player privacy mask blocks entities underneath
+    const player = filterWorldForAudience(doc, 'player')
+    expect(hitTestStackWorldView2D(player, pt, 0)).toEqual([hitTestWorldView2D(player, pt, 0)])
+    expect(hitTestStackWorldView2D(player, pt, 0)).toEqual([{ kind: 'privacyMask', id: 'mask:0' }])
+  })
+
+  it('cycles overlapping hits on Alt+LeftClick without starting a drag and includes hits in contextmenu', () => {
+    const onOverlapCycle = vi.fn()
+    const onBatchMove = vi.fn()
+    const onContextMenu = vi.fn()
+    const { editor, doc, send, tap } = testEditor({ onOverlapCycle, onBatchMove, onContextMenu })
+    const pt = { x: 1000, y: 1000 }
+    doc.props.push(prop('lower-table', pt, { layer: 'ground', elevationMm: 0 }))
+    editor.setView(filterWorldForAudience(doc, 'gm'))
+
+    const expected = hitTestStackWorldView2D(filterWorldForAudience(doc, 'gm'), pt, Math.min(420, 6500 / editor.getViewport().zoomPxPerM))
+    expect(expected.length).toBeGreaterThanOrEqual(2)
+
+    tap(pt, false, true)
+    expect(onOverlapCycle).toHaveBeenLastCalledWith({ hit: expected[0], index: 0, total: expected.length })
+
+    tap(pt, false, true)
+    expect(onOverlapCycle).toHaveBeenLastCalledWith({ hit: expected[1], index: 1, total: expected.length })
+    expect(onBatchMove).not.toHaveBeenCalled()
+
+    send('contextmenu', pt)
+    expect(onContextMenu).toHaveBeenCalledWith(expect.objectContaining({
+      hit: expected[0],
+      hits: expected,
+    }))
+    editor.dispose()
+  })
+
+  it('tracks last pointer world coordinate and handles eyedropper hover, pick, right-click and Escape cleanly', () => {
+    const onEyedropperHover = vi.fn()
+    const onEyedropperPick = vi.fn()
+    const onSelect = vi.fn()
+    const onContextMenu = vi.fn()
+    const { editor, canvas, doc, send, key } = testEditor(
+      { onEyedropperHover, onEyedropperPick, onSelect, onContextMenu },
+      1,
+    )
+    const pt = doc.props[0].positionMm
+
+    expect(editor.getLastPointerWorldMm()).toBeNull()
+    send('pointermove', pt)
+    expect(editor.getLastPointerWorldMm()).toEqual(pt)
+
+    editor.setEyedropperActive(true)
+    expect(canvas.style.cursor).toBe('crosshair')
+
+    send('pointermove', pt)
+    expect(onEyedropperHover).toHaveBeenLastCalledWith(expect.objectContaining({ worldMm: pt, hit: { kind: 'prop', id: 'table' } }))
+
+    send('pointerdown', pt)
+    expect(onEyedropperPick).toHaveBeenCalledWith({ worldMm: pt, hit: { kind: 'prop', id: 'table' } })
+    expect(onSelect).not.toHaveBeenCalled()
+
+    canvas.dispatchEvent(new Event('pointerleave'))
+    expect(onEyedropperHover).toHaveBeenLastCalledWith(null)
+
+    // Right click cancels eyedropper without opening context menu
+    send('contextmenu', pt)
+    expect(onContextMenu).not.toHaveBeenCalled()
+    expect(canvas.style.cursor).toBe('')
+
+    // Escape cancels eyedropper cleanly
+    editor.setEyedropperActive(true)
+    expect(canvas.style.cursor).toBe('crosshair')
+    key('Escape')
+    expect(canvas.style.cursor).toBe('')
+    editor.dispose()
+  })
+
+  it('stores and applies setOnionSkin to rendering and restores cursor on dispose', () => {
+    const { editor, canvas, doc, strokes } = testEditor({}, 1)
+    const refView = filterWorldForAudience(doc, 'gm')
+    editor.setOnionSkin({ view: refView, label: 'B1', direction: 'below' })
+    expect(strokes.some(s => s.color === 'rgba(42, 118, 134, 0.34)')).toBe(true)
+
+    editor.setEyedropperActive(true)
+    expect(canvas.style.cursor).toBe('crosshair')
+    editor.dispose()
+    expect(canvas.style.cursor).toBe('')
   })
 })

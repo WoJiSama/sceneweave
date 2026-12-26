@@ -19,6 +19,7 @@ import {
 import type { CanvasOverlayDrawerV2, PreviewOverlay2D, Render2DOptions, SelectionHandle2D, SurfaceTheme2D, Viewport2D } from './renderer2d.js'
 import { distance, integerPoint, projectToSegment, propSnap2D, samePoint, snapPointMm, snapToBoardMm, snapToleranceMm, structureSnap2D } from './snap2d.js'
 import type { PropSnap2D, SnapGuide2D, SnapMode2D, StructureSnap2D } from './snap2d.js'
+import type { OnionSkinConfig2D } from './onion-skin2d.js'
 import { pointBounds } from './spatial-index2d.js'
 import { previewBuildingPlan2D } from './building-appearance.js'
 import { advanceFluidCanvasGesture, beginFluidCanvasGesture, drawFluidEditorOverlay2D, drawFluidStrokeGuide2D, fluidCanvasDraft,
@@ -144,6 +145,127 @@ function pathContains(path: PathV2, point: PointMm, tolerance: number): boolean 
 }
 
 const pathLayer: Record<PathV2['kind'], number> = { road: 0, bridge: 1, stairs: 2, ramp: 2 }
+
+function sameHit(a: HitResult2D, b: HitResult2D): boolean {
+  if (a.kind !== b.kind || a.id !== b.id) return false
+  if (a.kind === 'opening' && b.kind === 'opening') return a.wallId === b.wallId
+  return true
+}
+
+function hitKey(hit: HitResult2D): string {
+  return hit.kind === 'opening' ? `${hit.kind}:${hit.wallId}:${hit.id}` : `${hit.kind}:${hit.id}`
+}
+
+/**
+ * Returns every hit at `ptMm` ordered top-to-bottom:
+ * openings -> props -> notes -> lights -> walls -> paths -> rooms -> water -> ground terrain -> privacyMasks.
+ * Deduplicated by `(kind, id, wallId)`. Its `[0]` element matches `hitTestWorldView2D`.
+ */
+export function hitTestStackWorldView2D(source: WorldViewV2, ptMm: PointMm, toleranceMm = 120): HitResult2D[] {
+  const view = visibleLayerView2D(source)
+  const tolerance = Number.isFinite(toleranceMm) ? Math.max(0, toleranceMm) : 120
+  const bounds = pointBounds(ptMm)
+  const matchingMasks = view.privacyMasks.filter(candidate => pointInPrivacyMask2D(candidate, ptMm))
+  if (matchingMasks.length && view.audience === 'player') {
+    return [{ kind: 'privacyMask', id: matchingMasks.at(-1)!.id }]
+  }
+  const hidden = (point: PointMm) => maskedForPlayer(view, point)
+
+  const openingHits: { hit: HitResult2D; score: number; order: number }[] = []
+  const wallHits: { hit: HitResult2D; score: number; order: number }[] = []
+  let wallOrder = 0
+  let openingOrder = 0
+  for (const wall of queryWalls(view.walls, bounds, tolerance * Math.SQRT2)) {
+    const order = wallOrder++
+    const projection = projectToSegment(ptMm, wall.startMm, wall.endMm)
+    if (!projection || Math.abs(projection.across) > wall.thicknessMm / 2 + tolerance) continue
+    for (const opening of wall.openings) {
+      const oOrder = openingOrder++
+      const fromCenter = Math.abs(projection.along - opening.centerOffsetMm)
+      if (fromCenter > opening.widthMm / 2 + tolerance) continue
+      const score = Math.hypot(projection.across, Math.max(0, fromCenter - opening.widthMm / 2))
+      openingHits.push({ hit: { kind: 'opening', id: opening.id, wallId: wall.id }, score, order: oOrder })
+    }
+    if (projection.along >= -tolerance && projection.along <= projection.length + tolerance) {
+      wallHits.push({ hit: { kind: 'wall', id: wall.id }, score: distance(ptMm, projection.point), order })
+    }
+  }
+  openingHits.sort((a, b) => a.score - b.score || a.order - b.order)
+  wallHits.sort((a, b) => a.score - b.score || a.order - b.order)
+
+  const propHits: { prop: PropV2; order: number }[] = []
+  const grid = getTacticalGrid(view)
+  let propOrder = 0
+  for (const prop of queryProps(view.props, bounds, tolerance * Math.SQRT2, grid.sizeMm)) {
+    const order = propOrder++
+    if (!propContains(prop, ptMm, tolerance, grid) || hidden(prop.positionMm)) continue
+    propHits.push({ prop, order })
+  }
+  propHits.sort((a, b) =>
+    propLayerOrder2D[b.prop.layer] - propLayerOrder2D[a.prop.layer]
+    || b.prop.elevationMm - a.prop.elevationMm
+    || b.order - a.order)
+
+  const noteHits = queryNotes(view.notes, bounds, tolerance + 105)
+    .filter(note => distance(ptMm, note.positionMm) <= tolerance + 105 && !hidden(note.positionMm))
+    .reverse()
+  const lightHits = queryLights(view.lights, bounds, tolerance + 100)
+    .filter(light => distance(ptMm, light.positionMm) <= tolerance + 100 && !hidden(light.positionMm))
+    .reverse()
+
+  const pathHits: { path: PathV2; order: number }[] = []
+  let pathOrder = 0
+  for (const path of queryPaths(view.paths, bounds, tolerance)) {
+    const order = pathOrder++
+    if (pathContains(path, ptMm, tolerance)) pathHits.push({ path, order })
+  }
+  pathHits.sort((a, b) =>
+    pathLayer[b.path.kind] - pathLayer[a.path.kind]
+    || b.path.elevationMm - a.path.elevationMm
+    || b.order - a.order)
+
+  const roomHits: { room: WorldViewV2['rooms'][number]; order: number }[] = []
+  let roomOrder = 0
+  for (const candidate of queryRooms(view.rooms, bounds)) {
+    const order = roomOrder++
+    if (pointInPolygonMm(ptMm, candidate.polygonMm)) roomHits.push({ room: candidate, order })
+  }
+  roomHits.sort((a, b) => b.room.elevationMm - a.room.elevationMm || b.order - a.order)
+
+  const terrainHits = queryTerrain(view.terrainAreas, bounds).filter(candidate => pointInPolygonMm(ptMm, candidate.polygonMm))
+  const waterMatches = new Set(terrainHits.filter(area => area.kind === 'water'))
+  const orderedWater = waterMatches.size
+    ? canvasFluidField(view).areas.filter(area => waterMatches.has(area))
+    : []
+  const groundHits: { area: TerrainAreaV2; order: number }[] = []
+  let terrainOrder = 0
+  for (const candidate of terrainHits) {
+    const order = terrainOrder++
+    if (candidate.kind === 'ground') groundHits.push({ area: candidate, order })
+  }
+  groundHits.sort((a, b) => b.area.priority - a.area.priority || b.order - a.order)
+
+  const result: HitResult2D[] = []
+  const seen = new Set<string>()
+  const push = (hit: HitResult2D) => {
+    const key = hitKey(hit)
+    if (seen.has(key)) return
+    seen.add(key)
+    result.push(hit)
+  }
+
+  for (const entry of openingHits) push(entry.hit)
+  for (const entry of propHits) push({ kind: 'prop', id: entry.prop.id })
+  for (const note of noteHits) push({ kind: 'note', id: note.id })
+  for (const light of lightHits) push({ kind: 'light', id: light.id })
+  for (const entry of wallHits) push(entry.hit)
+  for (const entry of pathHits) push({ kind: 'path', id: entry.path.id })
+  for (const entry of roomHits) push({ kind: 'room', id: entry.room.id })
+  for (const water of orderedWater) push({ kind: 'terrainArea', id: water.id })
+  for (const entry of groundHits) push({ kind: 'terrainArea', id: entry.area.id })
+  for (let i = matchingMasks.length - 1; i >= 0; i--) push({ kind: 'privacyMask', id: matchingMasks[i].id })
+  return result
+}
 
 export function hitTestWorldView2D(source: WorldViewV2, ptMm: PointMm, toleranceMm = 120): HitResult2D | null {
   const view = visibleLayerView2D(source)
@@ -423,7 +545,11 @@ export interface Editor2DCallbacks {
   onSelectEscarpment?(id: Id): void
   onSelectionChange?(items: HitResult2D[]): void
   onBatchMove?(items: HitResult2D[], deltaMm: PointMm): void
-  onContextMenu?(info: { clientX: number; clientY: number; worldMm: PointMm; hit: HitResult2D | null }): void
+  onContextMenu?(info: { clientX: number; clientY: number; worldMm: PointMm; hit: HitResult2D | null; hits: HitResult2D[] }): void
+  onOverlapCycle?(info: { hit: HitResult2D; index: number; total: number }): void
+  onEyedropperHover?(info: { worldMm: PointMm; clientX: number; clientY: number; hit: HitResult2D | null } | null): void
+  onEyedropperPick?(info: { worldMm: PointMm; hit: HitResult2D | null }): void
+  onEyedropperCancel?(): void
   onCreate?(draft: EditorDraft2D): void
   onCheckPlacement?(draft: EditorDraft2D): string | undefined
   onCheckMove?(items: readonly HitResult2D[], deltaMm: PointMm): string | undefined
@@ -760,13 +886,18 @@ export class SceneweaveCanvas2DEditor {
   private readonly textures = createTextureCache2D(this.assetReady)
   private readonly controller = new AbortController()
   private readonly originalTouchAction: string
+  private readonly originalCursor: string
   private readonly originalWidth: string
   private readonly originalHeight: string
   private readonly addedTabIndex: boolean
+  private managedCursor?: string
   private managedWidth?: string
   private managedHeight?: string
   private pendingBitmap?: { width: number; height: number }
   private view?: WorldViewV2
+  private onionSkin: OnionSkinConfig2D | null = null
+  private eyedropperActive = false
+  private lastPointerWorldMm: PointMm | null = null
   private districtEdit?: DistrictEditOverlay
   private movables: ReturnType<typeof movableLookup> = new Map()
   private viewport: Viewport2D = { centerMm: { x: 0, y: 0 }, zoomPxPerM: defaultPanZoom, widthPx: 1, heightPx: 1 }
@@ -822,8 +953,10 @@ export class SceneweaveCanvas2DEditor {
     }
     const { surfaceTheme, ...renderOptions } = callbacks.renderOptions ?? {}
     this.options = renderOptions
+    this.onionSkin = renderOptions.onionSkin ?? null
     this.surfaceTheme = callbacks.surfaceTheme ?? surfaceTheme ?? 'dark'
     this.originalTouchAction = canvas.style.touchAction
+    this.originalCursor = canvas.style.cursor ?? ''
     this.originalWidth = canvas.style.width
     this.originalHeight = canvas.style.height
     this.addedTabIndex = !canvas.hasAttribute('tabindex')
@@ -1048,6 +1181,7 @@ export class SceneweaveCanvas2DEditor {
 
   setOptions({ surfaceTheme, ...opts }: Render2DOptions): void {
     if (surfaceTheme !== undefined) this.surfaceTheme = surfaceTheme
+    if ('onionSkin' in opts) this.onionSkin = opts.onionSkin ?? null
     if (opts.selectedId !== undefined && opts.selectedId !== this.options.selectedId
       && opts.selectedItem === undefined && opts.selectedItems === undefined) {
       this.options = { ...this.options, selectedItem: undefined, selectedItems: undefined }
@@ -1061,6 +1195,30 @@ export class SceneweaveCanvas2DEditor {
         if (this.gesture?.kind === 'geometry') this.endGesture()
       }
     }
+    this.invalidate()
+  }
+
+  setOnionSkin(config: OnionSkinConfig2D | null): void {
+    if (this.disposed) return
+    this.onionSkin = config
+    this.invalidate()
+  }
+
+  getLastPointerWorldMm(): PointMm | null {
+    return this.lastPointerWorldMm ? { ...this.lastPointerWorldMm } : null
+  }
+
+  setEyedropperActive(active: boolean): void {
+    if (this.disposed || this.eyedropperActive === active) return
+    this.eyedropperActive = active
+    if (active) {
+      this.canvas.style.cursor = this.managedCursor = 'crosshair'
+    } else {
+      if (this.canvas.style.cursor === this.managedCursor) this.canvas.style.cursor = this.originalCursor
+      this.managedCursor = undefined
+      this.callbacks.onEyedropperHover?.(null)
+    }
+    this.refreshHover()
     this.invalidate()
   }
 
@@ -1215,6 +1373,7 @@ export class SceneweaveCanvas2DEditor {
     this.cancelDraft()
     this.clearTouches()
     if (this.canvas.style.touchAction === 'none') this.canvas.style.touchAction = this.originalTouchAction
+    if (this.managedCursor && this.canvas.style.cursor === this.managedCursor) this.canvas.style.cursor = this.originalCursor
     if (this.managedWidth && this.canvas.style.width === this.managedWidth) this.canvas.style.width = this.originalWidth
     if (this.managedHeight && this.canvas.style.height === this.managedHeight) this.canvas.style.height = this.originalHeight
     if (this.addedTabIndex && this.canvas.tabIndex === 0) this.canvas.removeAttribute('tabindex')
@@ -1367,6 +1526,7 @@ export class SceneweaveCanvas2DEditor {
     const options = {
       ...this.options,
       surfaceTheme: this.surfaceTheme,
+      onionSkin: this.onionSkin,
       overlayDrawers,
       traceOverlay: this.traceOverlay,
       terrainAnalysis: sculpting ? this.terrainAnalysis : this.options.terrainAnalysis,
@@ -1443,6 +1603,11 @@ export class SceneweaveCanvas2DEditor {
       Math.min(420, 6500 / this.viewport.zoomPxPerM)) : null
   }
 
+  private pickStack(point: ScreenPoint): HitResult2D[] {
+    return this.view ? hitTestStackWorldView2D(this.view, screenToWorldMm(point, this.viewport),
+      Math.min(420, 6500 / this.viewport.zoomPxPerM)) : []
+  }
+
   private refreshHover(): void {
     this.hoveredId = !this.districtEdit && this.tool === 'select' && !this.fluidEditor?.mode && this.sightlineEditPropId === null && !this.gesture && this.cursor
       ? this.pick(this.cursor)?.id ?? null : null
@@ -1498,7 +1663,8 @@ export class SceneweaveCanvas2DEditor {
         const endpoints = this.toolConfig.snapToEndpoints ?? (!legacyFreeStep || config.structure.kind === 'wall')
         if (endpoints || this.snapToEdges) {
           const direction = angleAnchor ? { from: angleAnchor, toward: anglePoint } : undefined
-          const target = structureSnap2D(view, raw, gridPoint, config.structure, tolerance, endpoints, this.snapToEdges, direction)
+          const refSkin = this.onionSkin && (view.audience === 'gm' || this.onionSkin.view.audience === 'player') ? this.onionSkin : null
+          const target = structureSnap2D(view, raw, gridPoint, config.structure, tolerance, endpoints, this.snapToEdges, direction, refSkin)
           if (target) return { ...target, fromMm: raw }
         }
       }
@@ -2553,6 +2719,20 @@ export class SceneweaveCanvas2DEditor {
     if (event.ctrlKey || event.metaKey) {
       return { kind: 'marquee', pointerId, startPx: point, startMm: screenToWorldMm(point, this.viewport), hit, additive: shiftKey }
     }
+    if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+      const hits = this.pickStack(point)
+      if (hits.length > 0) {
+        const current = this.selectedItems.length === 1 ? this.selectedItems[0] : null
+        const currentIndex = current ? hits.findIndex(item => sameHit(item, current)) : -1
+        const nextIndex = currentIndex >= 0 ? (currentIndex + 1) % hits.length : 0
+        const next = hits[nextIndex]
+        this.selectItems([next])
+        this.callbacks.onOverlapCycle?.({ hit: next, index: nextIndex, total: hits.length })
+      } else {
+        this.selectItems([])
+      }
+      return null
+    }
     if (selection && (handles.length || strokeArea)) {
       const { kind, id } = selection
       const startMm = screenToWorldMm(point, this.viewport)
@@ -2754,6 +2934,20 @@ export class SceneweaveCanvas2DEditor {
     this.alt = event.altKey
     const pointerId = event.pointerId
     this.suppressContext = false
+    if (this.eyedropperActive) {
+      if (event.button === 2) {
+        this.suppressContext = true
+        this.setEyedropperActive(false)
+        this.callbacks.onEyedropperCancel?.()
+        return
+      }
+      if (event.button === 0 && !this.space) {
+        const worldMm = screenToWorldMm(point, this.viewport)
+        this.lastPointerWorldMm = worldMm
+        this.callbacks.onEyedropperPick?.({ worldMm, hit: this.pick(point) })
+        return
+      }
+    }
     if (!pan && this.districtEdit && this.view.audience === 'gm') {
       const pointMm = screenToWorldMm(point, this.viewport)
       this.gesture = { kind: 'district', pointerId, pointMm }
@@ -2818,8 +3012,18 @@ export class SceneweaveCanvas2DEditor {
     if (gesture && gesture.pointerId !== event.pointerId) return
     const point = this.screenPoint(event)
     this.cursor = point
+    this.lastPointerWorldMm = screenToWorldMm(point, this.viewport)
     this.shift = event.shiftKey
     this.alt = event.altKey
+    if (this.eyedropperActive && !gesture) {
+      this.callbacks.onEyedropperHover?.({
+        worldMm: { ...this.lastPointerWorldMm },
+        clientX: event.clientX,
+        clientY: event.clientY,
+        hit: this.pick(point),
+      })
+      return
+    }
     if (this.districtEdit && this.view?.audience === 'gm' && (!gesture || gesture.kind === 'district')) {
       const pointMm = screenToWorldMm(point, this.viewport)
       if (gesture) gesture.pointMm = pointMm
@@ -2941,6 +3145,7 @@ export class SceneweaveCanvas2DEditor {
 
   private onPointerLeave = (): void => {
     if (this.tool === 'terrain-sculpt') this.callbacks.onTerrainReading?.()
+    if (this.eyedropperActive) this.callbacks.onEyedropperHover?.(null)
     if (this.gesture) return
     this.cursor = null
     this.refreshHover()
@@ -3009,8 +3214,12 @@ export class SceneweaveCanvas2DEditor {
     } else if (event.code === 'Space') {
       event.preventDefault()
     } else if (event.key === 'Escape') {
-      // Consume only an active drawing or drag. A second Escape can leave the tool.
-      if (this.cancelDraft()) event.preventDefault()
+      // Exit eyedropper first, otherwise consume an active drawing or drag.
+      if (this.eyedropperActive) {
+        event.preventDefault()
+        this.setEyedropperActive(false)
+        this.callbacks.onEyedropperCancel?.()
+      } else if (this.cancelDraft()) event.preventDefault()
     } else if (event.key === 'Backspace' && this.drawsClicks && this.draftPoints.length) {
       event.preventDefault()
       event.stopImmediatePropagation()
@@ -3067,6 +3276,11 @@ export class SceneweaveCanvas2DEditor {
 
   private onContextMenu = (event: MouseEvent): void => {
     event.preventDefault()
+    if (this.eyedropperActive) {
+      this.setEyedropperActive(false)
+      this.callbacks.onEyedropperCancel?.()
+      return
+    }
     if (this.gesture?.kind === 'pan' || this.suppressContext) {
       this.suppressContext = false
       return
@@ -3087,7 +3301,8 @@ export class SceneweaveCanvas2DEditor {
       this.invalidate()
       return
     }
+    const hits = this.pickStack(point)
     this.callbacks.onContextMenu?.({ clientX: event.clientX, clientY: event.clientY,
-      worldMm: screenToWorldMm(point, this.viewport), hit: this.pick(point) })
+      worldMm: screenToWorldMm(point, this.viewport), hit: hits[0] ?? null, hits })
   }
 }

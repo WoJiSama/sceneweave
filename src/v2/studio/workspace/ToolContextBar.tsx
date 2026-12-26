@@ -1,4 +1,4 @@
-import { ChevronDown, Link2, Magnet, Settings2 } from 'lucide-react'
+import { ChevronDown, Link2, Magnet, Pipette, Settings2 } from 'lucide-react'
 import type { ReactNode } from 'react'
 import type { Audience, Id, WorldRelationsConfigV2 } from '@sceneweave/core'
 import type { WorkspaceCategory } from './tool-registry.js'
@@ -43,6 +43,9 @@ export interface ToolContextBarProps {
   onPromoteSelection: (owner: SelectionOwner) => void
   emptyHint?: string
   onOpenSettings: () => void
+  eyedropperActive?: boolean
+  eyedropperLabel?: string | null
+  onToggleEyedropper?: () => void
 }
 
 const relationOptions = [
@@ -84,40 +87,54 @@ function DrawingConstraints({ params, menus, drafting }: {
 }
 
 export function ToolContextBar(props: ToolContextBarProps) {
-  const { layout, audience, activeDraft, previewingGeneration, drawingParams, selectionQuick } = props
+  const { layout, audience, activeDraft, previewingGeneration, drawingParams, selectionQuick, onToggleEyedropper } = props
+  const eyedropperActive = audience === 'gm' && !!onToggleEyedropper && !!props.eyedropperActive
   const mode = resolveContextBarMode({
     audience, activeDraft: !!activeDraft, previewingGeneration: !!previewingGeneration,
     drawingParams: !!drawingParams, selectionQuick: !!selectionQuick,
   })
   return <aside className="sw-ws-context" aria-label="画布快捷属性" data-layout={layout}
-    data-context-mode={mode} data-category={mode === 'player' ? undefined : props.category}>
-    <div className="sw-ws-track" key={mode}>
-      {mode === 'player' && <span>玩家视图 · 只读</span>}
-      {mode === 'activeDraft' && activeDraft && <>
-        {activeDraft.controls}
-        <strong role="status">已定 {activeDraft.pointCount} 点</strong>
-        <button type="button" className="sw-ws-button" disabled={activeDraft.pointCount === 0}
-          onClick={activeDraft.onUndoPoint}>退一点</button>
-        <button type="button" className="sw-ws-button sw-ws-primary" disabled={!activeDraft.canFinish}
-          onClick={activeDraft.onFinish}>完成绘制</button>
-        <button type="button" className="sw-ws-button" onClick={activeDraft.onCancel}>取消绘制</button>
+    data-context-mode={mode} data-category={mode === 'player' ? undefined : props.category}
+    data-eyedropper={eyedropperActive ? 'true' : undefined}>
+    <div className="sw-ws-track" key={eyedropperActive ? 'eyedropper' : mode}>
+      {eyedropperActive ? <div className="sw-ws-eyedropper-banner" role="status">
+        <Pipette size={15} aria-hidden="true" />
+        <span>吸管取样中（点画布对象吸取样式，Esc 取消）</span>
+        {props.eyedropperLabel && <span className="sw-ws-eyedropper-target">{props.eyedropperLabel}</span>}
+        <button type="button" className="sw-ws-button" onClick={onToggleEyedropper}>退出吸管</button>
+      </div> : <>
+        {mode === 'player' && <span>玩家视图 · 只读</span>}
+        {mode === 'activeDraft' && activeDraft && <>
+          {activeDraft.controls}
+          <strong role="status">已定 {activeDraft.pointCount} 点</strong>
+          <button type="button" className="sw-ws-button" disabled={activeDraft.pointCount === 0}
+            onClick={activeDraft.onUndoPoint}>退一点</button>
+          <button type="button" className="sw-ws-button sw-ws-primary" disabled={!activeDraft.canFinish}
+            onClick={activeDraft.onFinish}>完成绘制</button>
+          <button type="button" className="sw-ws-button" onClick={activeDraft.onCancel}>取消绘制</button>
+        </>}
+        {mode === 'previewingGeneration' && previewingGeneration}
+        {mode === 'drawingParams' && drawingParams?.controls}
+        {mode === 'selectionQuick' && selectionQuick && <>
+          <strong className="sw-ws-selection" title={selectionQuick.label}>{selectionQuick.label}</strong>
+          {selectionQuick.owners?.map(owner => {
+            const label = (owner.kind === 'district' ? '所属分区：' : '所属建筑：') + owner.name
+            return <button key={owner.kind + owner.id} type="button" className="sw-ws-button sw-ws-owner"
+              title={label} onClick={() => props.onPromoteSelection(owner)}><span>{label}</span></button>
+          })}
+          {selectionQuick.actions}
+        </>}
+        {mode === 'emptyHint' && <span>{props.emptyHint ?? '点击选择对象 · 拖动画布平移'}</span>}
       </>}
-      {mode === 'previewingGeneration' && previewingGeneration}
-      {mode === 'drawingParams' && drawingParams?.controls}
-      {mode === 'selectionQuick' && selectionQuick && <>
-        <strong className="sw-ws-selection" title={selectionQuick.label}>{selectionQuick.label}</strong>
-        {selectionQuick.owners?.map(owner => {
-          const label = (owner.kind === 'district' ? '所属分区：' : '所属建筑：') + owner.name
-          return <button key={owner.kind + owner.id} type="button" className="sw-ws-button sw-ws-owner"
-            title={label} onClick={() => props.onPromoteSelection(owner)}><span>{label}</span></button>
-        })}
-        {selectionQuick.actions}
-      </>}
-      {mode === 'emptyHint' && <span>{props.emptyHint ?? '点击选择对象 · 拖动画布平移'}</span>}
     </div>
-    {(mode === 'drawingParams' || mode === 'activeDraft') && drawingParams &&
+    {!eyedropperActive && (mode === 'drawingParams' || mode === 'activeDraft') && drawingParams &&
       <DrawingConstraints params={drawingParams} menus={props.menus} drafting={mode === 'activeDraft'} />}
-    {mode !== 'player' && mode !== 'previewingGeneration' && layout === 'canvas' &&
+    {!eyedropperActive && audience === 'gm' && onToggleEyedropper && mode !== 'activeDraft' && mode !== 'previewingGeneration' &&
+      <button type="button" className="sw-ws-button sw-ws-eyedropper" aria-label="吸管取样"
+        title="吸管取样 (I) · 点击画布对象吸取材质或样式" aria-pressed={false} onClick={onToggleEyedropper}>
+        <Pipette size={15} aria-hidden="true" />
+      </button>}
+    {!eyedropperActive && mode !== 'player' && mode !== 'previewingGeneration' && layout === 'canvas' &&
       <button type="button" className="sw-ws-button sw-ws-settings" aria-label="全部设置" title="全部设置" onClick={props.onOpenSettings}>
         <Settings2 size={15} aria-hidden="true" /><span>全部设置</span>
       </button>}

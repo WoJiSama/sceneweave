@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import {
-  Grid2X2, House, Maximize2, Minus, Mountain, Pause, Play, Plus, RotateCcw, Ruler, SlidersHorizontal, X,
+  Grid2X2, House, Layers, Maximize2, Minus, Mountain, Pause, Play, Plus, RotateCcw, Ruler, SlidersHorizontal, X,
 } from 'lucide-react'
 import type { Audience, CameraViewpointV2, FloorCompositionV2, Id, RoofMode } from '@sceneweave/core'
 import type { StudioViewMode } from '../studio-types.js'
@@ -10,6 +10,18 @@ export type ActiveViewport = Exclude<StudioViewMode, 'split'>
 
 export function resolveActiveViewport(viewMode: StudioViewMode, activeViewport: ActiveViewport): ActiveViewport {
   return viewMode === 'split' ? activeViewport : viewMode
+}
+
+export type OnionSkinMode = 'off' | 'below' | 'above'
+
+export function nextOnionSkinMode(
+  current: OnionSkinMode,
+  canBelow: boolean,
+  canAbove: boolean,
+): OnionSkinMode {
+  if (current === 'off') return canBelow ? 'below' : canAbove ? 'above' : 'off'
+  if (current === 'below') return canAbove ? 'above' : 'off'
+  return 'off'
 }
 
 export interface ViewportRailProps {
@@ -35,6 +47,11 @@ export interface ViewportRailProps {
   onAnimateMapChange?: (enabled: boolean) => void
   showContours?: boolean
   onContoursChange?: (show: boolean) => void
+  onionSkinMode?: OnionSkinMode
+  onionSkinLabel?: string
+  canOnionSkinBelow?: boolean
+  canOnionSkinAbove?: boolean
+  onOnionSkinChange?: (mode: OnionSkinMode) => void
   onReset3D: () => void
   floorCount: number
   composition: FloorCompositionV2
@@ -53,6 +70,9 @@ const compositions = [['single', '单层'], ['xray', '叠层透视'], ['world', 
 
 export function ViewportRail(props: ViewportRailProps) {
   const { viewMode, roofMode, onRoofModeChange, showGrid, showClearance, animateMap } = props
+  const onionSkinMode: OnionSkinMode = props.onionSkinMode ?? 'off'
+  const canOnionSkinBelow = !!props.canOnionSkinBelow
+  const canOnionSkinAbove = !!props.canOnionSkinAbove
   const viewport = resolveActiveViewport(props.viewMode, props.activeViewport)
   const viewpoints = props.audience === 'player' ? props.viewpoints.filter(v => v.visibility === 'public') : props.viewpoints
   const [expanded, setExpanded] = useState(false)
@@ -130,6 +150,16 @@ export function ViewportRail(props: ViewportRailProps) {
           aria-pressed={!!props.showContours} onClick={() => props.onContoursChange?.(!props.showContours)}>
           <Mountain size={15} aria-hidden="true" />等高线
         </button>}
+        {props.audience === 'gm' && props.floorCount > 1 && props.onOnionSkinChange && (
+          <button type="button" className="sw-ws-button sw-ws-onion-skin" aria-label="跨层洋葱皮"
+            title="对照相邻楼层轮廓并吸附对齐"
+            aria-pressed={onionSkinMode !== 'off'}
+            disabled={onionSkinMode === 'off' && !canOnionSkinBelow && !canOnionSkinAbove}
+            onClick={() => props.onOnionSkinChange?.(nextOnionSkinMode(onionSkinMode, canOnionSkinBelow, canOnionSkinAbove))}>
+            <Layers size={15} aria-hidden="true" />
+            {onionSkinMode !== 'off' && props.onionSkinLabel ? `洋葱皮 · ${props.onionSkinLabel}` : '洋葱皮'}
+          </button>
+        )}
       </div> : <div className="sw-ws-rail-controls" role="group" aria-label="3D 视口">
           <button type="button" className="sw-ws-button" aria-label="镜头适应" onClick={() => props.onFit('3d')}>
             <Maximize2 size={15} aria-hidden="true" />适应

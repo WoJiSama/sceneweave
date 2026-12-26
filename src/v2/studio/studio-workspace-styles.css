@@ -69,7 +69,7 @@
 
 .sw-workspace[data-clean="true"][data-layout][data-view] > :is(
   .sw-left-panel, .sw-drawer, .sw-map-tool-rail, .sw-radial,
-  .sw-terrain-live, .sw-ws-top, .sw-ws-footer, .sw-ws-context, .sw-ws-rail, .sw-ws-popover, .sw-place-list, .sw-context-menu, .sw-workspace-alert, .sw-feedback-layer
+  .sw-terrain-live, .sw-ws-top, .sw-ws-footer, .sw-ws-context, .sw-ws-rail, .sw-ws-popover, .sw-place-list, .sw-context-menu, .sw-cmenu, .sw-eyedropper-cursor-pill, .sw-workspace-alert, .sw-feedback-layer
 ),
 .sw-workspace[data-clean="true"] .sw-viewport :is(
   .sw-pane-label, .sw-canvas-readout, .sw-direct-handles, .sw-canvas-message,

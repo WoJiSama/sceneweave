@@ -1,6 +1,7 @@
-import { hexCellCenterMm, propRotationAxes } from '@sceneweave/core'
+import { hexCellCenterMm, measurePathDeckMm, propRotationAxes } from '@sceneweave/core'
 import type { Id, PointMm, PropV2, TacticalGridV2, TokenFootprintV2, WorldViewV2 } from '@sceneweave/core'
-import { queryRooms, queryWalls } from './renderer2d.js'
+import type { OnionSkinConfig2D } from './onion-skin2d.js'
+import { queryPaths, queryRooms, queryWalls, visibleLayerView2D } from './renderer2d.js'
 import { pointBounds, spatialQuery } from './spatial-index2d.js'
 
 export type SnapMode2D = 'smart' | 'grid' | 'free'
@@ -12,6 +13,7 @@ export interface SnapGuide2D {
   fromMm?: PointMm
   segments?: readonly GuideSegment[]
   invalid?: boolean
+  referenceLabel?: string
 }
 
 export function integerPoint(pt: PointMm): PointMm {
@@ -81,12 +83,13 @@ export interface StructureSnap2D {
 export interface DirectionLock2D { from: PointMm; toward: PointMm }
 
 export function structureSnap2D(view: WorldViewV2, raw: PointMm, gridPoint: PointMm, config: StructureSnap2D,
-  toleranceMm: number, endpoints: boolean, edges: boolean, lock?: DirectionLock2D): SnapGuide2D | undefined {
+  toleranceMm: number, endpoints: boolean, edges: boolean, lock?: DirectionLock2D,
+  reference?: OnionSkinConfig2D | null): SnapGuide2D | undefined {
   const dx = lock ? Math.sign(lock.toward.x - lock.from.x) : 0
   const dy = lock ? Math.sign(lock.toward.y - lock.from.y) : 0
   let best: { score: number; guide: SnapGuide2D } | undefined
   const cursorBounds = pointBounds(raw)
-  function consider(kind: 'endpoint' | 'midpoint' | 'edge', pos: PointMm, segments?: readonly GuideSegment[]): boolean {
+  function consider(kind: 'endpoint' | 'midpoint' | 'edge', pos: PointMm, segments?: readonly GuideSegment[], referenceLabel?: string): boolean {
     const pointMm = integerPoint(pos)
     const separation = distance(raw, pointMm)
     if (separation > toleranceMm) return false
@@ -95,22 +98,27 @@ export function structureSnap2D(view: WorldViewV2, raw: PointMm, gridPoint: Poin
       if (samePoint(pointMm, lock.from) || dx * y !== dy * x || dx * x + dy * y < 0) return false
     }
     // Keep point targets easy to acquire when similarly close to an edge.
+    // Slightly favor current-floor geometry over cross-floor reference targets when tied.
     const bias = kind === 'endpoint' ? 0.35 : kind === 'midpoint' ? 0.18 : 0
-    const score = separation - bias * toleranceMm
-    if (!best || score < best.score) best = { score, guide: { kind, pointMm, segments } }
+    const refPenalty = referenceLabel ? 0.04 * toleranceMm : 0
+    const score = separation - bias * toleranceMm + refPenalty
+    if (!best || score < best.score) {
+      const guide: SnapGuide2D = referenceLabel ? { kind, pointMm, segments, referenceLabel } : { kind, pointMm, segments }
+      best = { score, guide }
+    }
     return true
   }
 
-  function segment(a: PointMm, b: PointMm) {
+  function segment(a: PointMm, b: PointMm, referenceLabel?: string) {
     if (endpoints) {
-      consider('endpoint', a)
-      consider('endpoint', b)
+      consider('endpoint', a, undefined, referenceLabel)
+      consider('endpoint', b, undefined, referenceLabel)
     }
     if (!edges) return
     const projection = projectToSegment(raw, a, b)
     if (!projection || distance(raw, projection.point) > toleranceMm) return
     const target = [[a, b]] as const
-    consider('midpoint', { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }, target)
+    consider('midpoint', { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }, target, referenceLabel)
 
     // With Shift held, the relevant edge point is the intersection with the locked direction.
     const ex = b.x - a.x, ey = b.y - a.y
@@ -121,7 +129,7 @@ export function structureSnap2D(view: WorldViewV2, raw: PointMm, gridPoint: Poin
       const alongEdge = (x * dy - y * dx) / cross
       if (alongRay > 0 && alongEdge > 0 && alongEdge < 1) {
         const steps = Math.round(alongRay)
-        consider('edge', { x: lock.from.x + steps * dx, y: lock.from.y + steps * dy }, target)
+        consider('edge', { x: lock.from.x + steps * dx, y: lock.from.y + steps * dy }, target, referenceLabel)
       }
       return
     }
@@ -131,11 +139,11 @@ export function structureSnap2D(view: WorldViewV2, raw: PointMm, gridPoint: Poin
     if (config.rectangularRoom && (a.x === b.x || a.y === b.y)) {
       const onGrid = a.x === b.x ? { x: a.x, y: gridPoint.y } : { x: gridPoint.x, y: a.y }
       const aligned = projectToSegment(onGrid, a, b)
-      if (aligned && aligned.along > 0 && aligned.along < aligned.length && consider('edge', onGrid, target)) {
+      if (aligned && aligned.along > 0 && aligned.along < aligned.length && consider('edge', onGrid, target, referenceLabel)) {
         return
       }
     }
-    consider('edge', projection.point, target)
+    consider('edge', projection.point, target, referenceLabel)
   }
 
   for (const wall of queryWalls(view.walls, cursorBounds, toleranceMm)) {
@@ -146,6 +154,35 @@ export function structureSnap2D(view: WorldViewV2, raw: PointMm, gridPoint: Poin
   if (config.kind === 'room') for (const room of queryRooms(view.rooms, cursorBounds, toleranceMm)) {
     if (room.id === config.ignoreRoomId) continue
     for (const [i, point] of room.polygonMm.entries()) segment(point, room.polygonMm[(i + 1) % room.polygonMm.length])
+  }
+  if (reference) {
+    const refView = visibleLayerView2D(reference.view)
+    const refLabel = reference.label
+    for (const wall of queryWalls(refView.walls, cursorBounds, toleranceMm)) {
+      segment(wall.startMm, wall.endMm, refLabel)
+    }
+    for (const room of queryRooms(refView.rooms, cursorBounds, toleranceMm)) {
+      for (const [i, point] of room.polygonMm.entries()) {
+        segment(point, room.polygonMm[(i + 1) % room.polygonMm.length], refLabel)
+      }
+    }
+    for (const path of queryPaths(refView.paths, cursorBounds, toleranceMm)) {
+      if (path.kind !== 'stairs' && path.kind !== 'ramp') continue
+      const deck = measurePathDeckMm(path)
+      if (deck && deck.corners.length >= 2) {
+        for (let i = 1; i < deck.corners.length; i++) {
+          const s = deck.corners[i - 1], e = deck.corners[i]
+          segment(s.left, e.left, refLabel)
+          segment(e.left, e.right, refLabel)
+          segment(e.right, s.right, refLabel)
+          segment(s.right, s.left, refLabel)
+        }
+      } else {
+        for (let i = 1; i < path.centerlineMm.length; i++) {
+          segment(path.centerlineMm[i - 1], path.centerlineMm[i], refLabel)
+        }
+      }
+    }
   }
   return best?.guide
 }

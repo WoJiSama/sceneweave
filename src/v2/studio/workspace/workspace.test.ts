@@ -202,7 +202,7 @@ describe('DistrictInlineBar', () => {
   it('defaults a new forest to scenery and scopes street options to housing', () => {
     const forest = render(draw)
     expect(forest).toMatch(/草地.*森林.*住宅区.*aria-pressed="true">背景景观.*实体阻挡/)
-    expect(forest).toMatch(/植被密度.*种子.*重抽种子.*矩形.*多边形.*手绘.*确认.*取消/)
+    expect(forest).toMatch(/植被密度.*重抽种子.*矩形.*多边形.*手绘.*更多.*种子.*确认.*取消/)
     expect(forest).not.toMatch(/自动铺街|解除自动填充/)
     expect(render({ ...draw, value: { ...draw.value, forestRole: 'solid' } })).toContain('aria-pressed="true">实体阻挡')
     const village = render({ ...draw, value: { ...draw.value, kind: 'village' }, roads: [{ id: 'r', name: '河街' }] })
@@ -224,7 +224,7 @@ describe('DistrictInlineBar', () => {
   it('keeps rule detachment and street patterns separate from drawing an outline', () => {
     const html = render({ mode: 'edit', value: draw.value, onReroll: noop, onChange: noop,
       onDetach: noop, onMakePattern: noop, onSwitchPattern: noop })
-    expect(html).toMatch(/植被密度.*种子.*解除自动填充（保留实体）.*制作街道样板.*切换街道样板/)
+    expect(html).toMatch(/植被密度.*重抽种子.*解除自动填充（保留实体）.*更多.*种子.*制作街道样板.*切换街道样板/)
     expect(html).not.toMatch(/背景景观|绘制形状|取消|确认|暂停/)
   })
 })

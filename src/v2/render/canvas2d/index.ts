@@ -6,4 +6,5 @@ export { getIllustratedPropSprite, hasIllustratedPropSprite, registerCustomCarto
 export type { IllustratedPropSpriteRequest } from './cartography-sprites.js'
 export type { FluidDiagnostic2D, FluidEditMode2D, FluidEditorOptions2D } from './fluid-edit2d.js'
 export type { DistrictEditOverlay } from './district-edit2d.js'
+export { drawOnionSkin2D, type OnionSkinConfig2D } from './onion-skin2d.js'
 export { sampleStagePart, STAGE_END_MS, type StagePart, type StageGhost, type Stage2D } from './stage-motion.js'

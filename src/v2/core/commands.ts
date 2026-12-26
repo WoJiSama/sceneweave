@@ -46,6 +46,8 @@ import { buildFluidFootprintMm, transformFluidSettingsMm } from './fluid.js'
 import { getMapTokenAssetIds } from './map-token.js'
 import type { NaturalSurfaceV2 } from './natural-surface.js'
 import { getPackPropLabel, isPackDefaultPropName } from './pack-labels.js'
+import { applyReorderEntityZ, type ZOrderDirection, type ZOrderTarget } from './reorder.js'
+import { planDuplicateRoom, type DuplicateRoomOptions } from './room-copy.js'
 import { applyRelationGroup, type RelationGroupRef } from './relations/baked-groups.js'
 import {
   applyBakeRoomFusion, applyPinDerivedRelation, applySetEntityAutoRelations, applySetRoomFusionMode,
@@ -83,6 +85,8 @@ import type {
 
 export type { AddRoomInput } from './topology.js'
 export type { BuildingStamp } from './building-stamp.js'
+export type { DuplicateRoomOptions } from './room-copy.js'
+export type { ZOrderDirection, ZOrderTarget } from './reorder.js'
 export type BatchEntityRef = { kind: 'prop' | 'light' | 'note'; id: Id }
 
 export interface CreateDistrictInput {
@@ -1572,6 +1576,18 @@ export class WorldStore {
       const next = reshapeRoomWithSharedWalls(doc, roomId, polygonMm, this.reservedIds, offset)
       return next && next !== doc ? this.encloseRoomPoints(next, roomId) : next
     })
+  }
+
+  duplicateRoom(roomId: Id, deltaMm?: PointMm, options?: DuplicateRoomOptions): Id | null {
+    return this.edit({ roomId, deltaMm, options }, doc => {
+      const planned = planDuplicateRoom(doc, roomId, deltaMm, options, this.reservedIds)
+      if (!planned) return this.fail('目标位置与现有房间重叠、已锁定或无法复制，请换一处空白位置重试。')
+      return { doc: this.encloseRoomPoints(planned.doc, planned.roomId), result: planned.roomId }
+    })
+  }
+
+  reorderEntityZ(floorId: Id, target: ZOrderTarget, direction: ZOrderDirection): boolean {
+    return this.change({ floorId, target, direction }, doc => applyReorderEntityZ(doc, floorId, target, direction))
   }
 
   deleteRoom(roomId: Id): boolean {

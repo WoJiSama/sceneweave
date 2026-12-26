@@ -18,6 +18,7 @@ import { daylightPainter } from './daylight.js'
 import { spriteBatch } from './sprite-batch.js'
 import { grassPainter, type GrassTuft } from './grass-paint.js'
 import { drawChimneySmoke2D, type EnvironmentMotion2D } from './environment-motion.js'
+import { drawOnionSkin2D, type OnionSkinConfig2D } from './onion-skin2d.js'
 import { canvasFluidField, paintFluid } from './fluid-paint.js'
 import { drawWaterRelations2D, traceWaterFragment } from './water-relations-paint.js'
 import { drawNaturalGround2D, paintRainFilm } from './natural-paint.js'
@@ -206,6 +207,8 @@ export interface Render2DOptions {
   hideFluidDecorations?: boolean
   /** Temporarily redraw the reference above floors in the host's 2D editor. */
   traceOverlay?: boolean
+  /** Translucent cross-floor blueprint guide (editor-only, never passed to static exports). */
+  onionSkin?: OnionSkinConfig2D | null
   tacticalContrast?: boolean
   /** Opt in to roof views of editable buildings. Scenery units already show their roofs. */
   showBuildingRoofs?: boolean
@@ -3658,7 +3661,7 @@ function drawExpansion(ctx: Context, original: BoundsMm, expanded: BoundsMm, pix
   ctx.restore()
 }
 
-function drawCursorTag(ctx: Context, viewport: Viewport2D, x: number, y: number, text: string, invalid: boolean): void {
+function drawCursorTag(ctx: Context, viewport: Viewport2D, x: number, y: number, text: string, invalid: boolean, reference = false): void {
   const margin = 2, padding = 7
   const available = viewport.widthPx - 2 * (margin + padding)
   if (available <= 0 || viewport.heightPx < 22) return
@@ -3679,7 +3682,9 @@ function drawCursorTag(ctx: Context, viewport: Viewport2D, x: number, y: number,
     const side = x + 12 + width <= viewport.widthPx - margin ? 1 : -1
     const labelX = Math.max(edge, Math.min(viewport.widthPx - edge, x + side * (12 + width / 2)))
     const labelY = Math.max(9 + margin, Math.min(viewport.heightPx - 9 - margin, y))
-    paintTag(ctx, { x: labelX, y: labelY }, text, 1, invalid ? '#49272b' : '#183c39', invalid ? '#ffb0a9' : '#adf1e4', width)
+    const bg = invalid ? '#49272b' : reference ? '#123646' : '#183c39'
+    const fg = invalid ? '#ffb0a9' : reference ? '#7de9ff' : '#adf1e4'
+    paintTag(ctx, { x: labelX, y: labelY }, text, 1, bg, fg, width)
   }
   ctx.restore()
 }
@@ -3691,7 +3696,12 @@ const guideLabels: Record<NonNullable<SnapGuide2D['kind']>, string> = {
 
 function drawSnapGuide(ctx: Context, guide: SnapGuide2D, viewport: Viewport2D, onPaper: boolean): void {
   const { x, y } = worldMmToScreen(guide.pointMm, viewport)
-  const ink = onPaper ? (guide.invalid ? '#a43f38' : PAPER_GUIDE) : (guide.invalid ? '#ff8b82' : '#adf1e4')
+  const crossFloor = Boolean(guide.referenceLabel)
+  const ink = guide.invalid
+    ? (onPaper ? '#a43f38' : '#ff8b82')
+    : crossFloor
+      ? (onPaper ? '#1b6d86' : '#5fe3ff')
+      : (onPaper ? PAPER_GUIDE : '#adf1e4')
   const halo = onPaper ? originalSurfaces.light.halo : undefined
   const origin = guide.fromMm && worldMmToScreen(guide.fromMm, viewport)
   const showOffset = origin && Math.hypot(x - origin.x, y - origin.y) >= 4
@@ -4003,6 +4013,9 @@ function* drawWorldSteps(ctx: Context, source: WorldViewV2, viewport: Viewport2D
     }
     if (overlay) {
       paintGrid()
+      if (options.onionSkin && (view.audience === 'gm' || options.onionSkin.view.audience === 'player')) {
+        drawOnionSkin2D(ctx, options.onionSkin, viewport)
+      }
       for (const prop of props) {
         const selected = selectedIds.has(prop.id)
         if (!selected && prop.id !== options.hoveredId) continue
@@ -4243,6 +4256,9 @@ function* drawWorldSteps(ctx: Context, source: WorldViewV2, viewport: Viewport2D
         ctx.restore()
       }
       paintGrid()
+      if (options.onionSkin && (view.audience === 'gm' || options.onionSkin.view.audience === 'player')) {
+        drawOnionSkin2D(ctx, options.onionSkin, viewport)
+      }
 
       const paint = (prop: PropV2, dx?: number, dy?: number) => {
         if (underRoof(prop.positionMm)) return
@@ -4483,18 +4499,21 @@ function* drawWorldSteps(ctx: Context, source: WorldViewV2, viewport: Viewport2D
         const anchor = expansion?.pointMm ?? preview?.hud?.pointMm ?? guide?.pointMm
         if (anchor) {
           const { x, y } = worldMmToScreen(anchor, viewport)
-          const labels = [
-            preview?.hud?.hint,
-            expansion && `扩图至 ${bounds.width / 1000} × ${bounds.height / 1000} m`,
-            preview?.hud?.text,
-            guide?.kind && guide.kind !== 'grid' && guideLabels[guide.kind],
-          ].filter((label): label is string => !!label)
-          const gaps = Math.max(0, labels.length - 1)
+          const baseGuideLabel = guide?.kind && guide.kind !== 'grid' ? guideLabels[guide.kind] : undefined
+          const guideTagText = guide?.referenceLabel
+            ? (baseGuideLabel ? `${guide.referenceLabel} ${baseGuideLabel}` : guide.referenceLabel)
+            : baseGuideLabel
+          const entries: { text: string; reference?: boolean }[] = []
+          if (preview?.hud?.hint) entries.push({ text: preview.hud.hint })
+          if (expansion) entries.push({ text: `扩图至 ${bounds.width / 1000} × ${bounds.height / 1000} m` })
+          if (preview?.hud?.text) entries.push({ text: preview.hud.text })
+          if (guideTagText) entries.push({ text: guideTagText, reference: !!guide?.referenceLabel })
+          const gaps = Math.max(0, entries.length - 1)
           const spacing = gaps ? Math.min(20, Math.max(0, heightPx - 20) / gaps) : 0
           const stackHeight = 20 + spacing * gaps
           const labelY = Math.max(10, Math.min(heightPx - stackHeight + 10, y > stackHeight + 10 ? y - stackHeight : y + 20))
           const invalid = !!(preview?.forbiddenMm || preview?.guide?.invalid || preview?.sketch?.invalid)
-          labels.forEach((label, i) => drawCursorTag(ctx, viewport, x, labelY + spacing * i, label, invalid))
+          entries.forEach((entry, i) => drawCursorTag(ctx, viewport, x, labelY + spacing * i, entry.text, invalid, entry.reference))
         }
       } finally {
         ctx.restore()

@@ -65,12 +65,13 @@ export function StudioShortcutsModal({ onClose, bindings, onBindings, preset, on
       <dt>Esc</dt><dd>取消草稿或当前操作，无草稿时返回选择工具</dd>
       <dt>道路、桥梁</dt><dd>拖出直线，或逐点转弯。选中已有道路或桥梁后可从末端续画。</dd>
       <dt>草稿</dt><dd>切换工具后可继续逐点绘制。完成后才会保存、导出，离开地图会丢弃草稿。</dd>
-      <dt>Alt</dt><dd>按住绕过普通吸附，门窗仍须附墙</dd>
+      <dt>Alt</dt><dd>绘制时按住绕过普通吸附（门窗仍须附墙）；选择工具下 Alt + 点击逐层穿透挑选重叠对象</dd>
+      <dt>I</dt><dd>2D 吸管取样，点击画布对象吸取材质、样式或分区并切到对应绘制工具</dd>
       <dt>Shift</dt><dd>绘制线段时锁定 45° 倍角（含 90° 正交），拖动物件旋转手柄时按 15° 对齐</dd>
       <dt>Shift + 点击</dt><dd>增减选中项，Ctrl 拖动框选</dd>
       <dt>Delete</dt><dd>删除选中的顶点或实体</dd>
       <dt>Ctrl + Z / Y</dt><dd>撤销 / 重做</dd>
-      <dt>Ctrl + C / V / D</dt><dd>复制 / 粘贴 / 创建副本</dd>
+      <dt>Ctrl + C / V / D</dt><dd>复制 / 在光标处粘贴 / 创建副本（支持房间、物件、光源与注记）</dd>
     </dl>
     <h3 className="sw-shortcuts-heading">视图与素材</h3>
     <dl className="sw-shortcuts">

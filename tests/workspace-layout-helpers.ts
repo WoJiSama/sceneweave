@@ -21,7 +21,7 @@ const activeCanvases = `.sw-viewport-pane:not([aria-hidden="true"]) :is(${canvas
 const overlaySelectors = [
   topbarSelector, '.sw-ws-footer', '.sw-ws-context', '.sw-ws-rail', '.sw-ws-popover',
   '.sw-map-tool-rail', '.sw-radial', '.sw-left-panel', '.sw-drawer',
-  '.sw-context-menu', '.sw-restore-hud',
+  '.sw-context-menu', '.sw-cmenu', '.sw-eyedropper-cursor-pill', '.sw-restore-hud',
 ].join(', ')
 
 async function occludingBoxes(surface: Locator): Promise<RectBox[]> {

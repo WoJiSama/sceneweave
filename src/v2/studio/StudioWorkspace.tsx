@@ -17,7 +17,7 @@ import type {
 } from '@sceneweave/core'
 import {
   PlanLayerCache2D, roundTowerDraft, SceneweaveCanvas2DEditor, snapPointMm, snapToBoardMm, togglePlanSelection, visibleLayerView2D, type Canvas2DEditorOptions, type DrawShapeMode, type Editor2DCallbacks, type EditorDraft2D, type HitResult2D,
-  type FluidEditMode2D, type NaturalBrushConfig2D, type PointDraftState2D, type PropScatterConfig2D, type SnapMode2D, type SnapStepMm, type Tool2D, type WallDrawMode,
+  type FluidEditMode2D, type NaturalBrushConfig2D, type OnionSkinConfig2D, type PointDraftState2D, type PropScatterConfig2D, type SnapMode2D, type SnapStepMm, type Tool2D, type WallDrawMode,
 } from '@sceneweave/render-canvas2d'
 import { analyzeRegionHydrology, beginTerrainStroke, createNaturalRelief, createSupportEditPolicy, floodLowlands, getFluidSurfaceElevationMm, gradeRoad, gradeTerrain,
   NO_SUPPORT_PLANE, type SupportDiagnostic,
@@ -50,10 +50,11 @@ import { placementMotion } from './placement-motion.js'
 import { groundOnly, groundProjection, placementChecks } from './placement-support.js'
 import { categories, categoryOf, MapToolRail, railTools, ToolChoices, type Category } from './MapToolRail.js'
 import {
-  DISTRICT_ECOLOGIES, DistrictActions, DistrictCutInsertBar, DistrictInlineBar, ToolContextBar, ViewportRail, WorkspaceFooter, WorkspaceTopBar,
-  atmospherePeriod, readWorkspaceLayout, saveWorkspaceLayout, shouldAutoOpenLeftPanel,
-  type DistrictDrawingSettings, type DistrictInlineBarProps, type SelectionOwner, type WorkspaceIntent, type WorkspaceLayout, type WorkspaceMenu,
+  CanvasContextMenu, DISTRICT_ECOLOGIES, DistrictActions, DistrictCutInsertBar, DistrictInlineBar, ToolContextBar, ViewportRail, WorkspaceFooter, WorkspaceTopBar,
+  atmospherePeriod, nextOnionSkinMode, readWorkspaceLayout, saveWorkspaceLayout, shouldAutoOpenLeftPanel,
+  type DistrictDrawingSettings, type DistrictInlineBarProps, type OnionSkinMode, type SelectionOwner, type WorkspaceIntent, type WorkspaceLayout, type WorkspaceMenu,
 } from './workspace/index.js'
+import { describeHit2D, sampleEyedropperTarget, type EyedropperSample } from './eyedropper.js'
 import './workspace/workspace.css'
 export { readWorkspaceLayout } from './workspace/workspace-layout.js'
 import {
@@ -284,8 +285,23 @@ function PersonalAssetEditBody({ item, onSave, onDelete, onCancel }: {
 }
 
 type ContextTarget = Parameters<NonNullable<Editor2DCallbacks['onContextMenu']>>[0]
+type WorkspaceClipboard = { kind: 'batch'; items: BatchEntityRef[] } | { kind: 'room'; roomId: Id }
 function isMovable(hit: HitResult2D): hit is BatchEntityRef {
   return hit.kind === 'prop' || hit.kind === 'light' || hit.kind === 'note'
+}
+function floorCodeLabel(index: number): string {
+  return index < 0 ? 'B' + -index : index + 1 + 'F'
+}
+function polygonCenterMm(points: readonly PointMm[]): PointMm | null {
+  if (!points.length) return null
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity
+  for (const p of points) {
+    if (p.x < minX) minX = p.x
+    if (p.x > maxX) maxX = p.x
+    if (p.y < minY) minY = p.y
+    if (p.y > maxY) maxY = p.y
+  }
+  return { x: Math.round((minX + maxX) / 2), y: Math.round((minY + maxY) / 2) }
 }
 
 export type StudioSaveStatus = { kind: 'saved' | 'temporary' | 'saving' | 'preview' } | { kind: 'error'; message: string }
@@ -1175,9 +1191,11 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     : areaTool && shapeMode === 'polygon' ? '逐点绘制 · 点击起点或 Enter 闭合'
     : tool === 'wall' && wallMode === 'chain' ? '逐点绘制连续墙 · Enter 完成' : toolHints[tool]
   const [selectedItems, setSelectedItems] = useState<HitResult2D[]>([])
-  const [clipboard, setClipboard] = useState<BatchEntityRef[]>([])
+  const [clipboard, setClipboard] = useState<WorkspaceClipboard | null>(null)
   const [contextMenu, setContextMenu] = useState<ContextTarget | null>(null)
-  const menuRef = useRef<HTMLDivElement>(null)
+  const [onionSkinMode, setOnionSkinMode] = useState<OnionSkinMode>('off')
+  const [eyedropperActive, setEyedropperActive] = useState(false)
+  const [eyedropperHover, setEyedropperHover] = useState<{ clientX: number; clientY: number; label: string } | null>(null)
   const [newLayerName, setNewLayerName] = useState('')
   const [showSightlines, setShowSightlines] = useState(false)
   const [sightlineEditPropId, setSightlineEditPropId] = useState<Id | null>(null)
@@ -1477,7 +1495,24 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const buildingGroup = groupRooms.length > 0 && visibleSelection.length > 1
   // A command on furniture alone must never alter part of a building selection.
   const movable = buildingGroup ? [] : visibleSelection.filter(isMovable)
-  const copied = clipboard.filter(item => selectedInView(view, item))
+  const copiedBatch = clipboard?.kind === 'batch' ? clipboard.items.filter(item => selectedInView(view, item)) : []
+  const copiedRoom = clipboard?.kind === 'room' ? view.rooms.find(room => room.id === clipboard.roomId) : undefined
+  const canPasteClipboard = copiedBatch.length > 0 || !!copiedRoom
+  const sortedFloors = useMemo(() => [...floors].sort((a, b) => a.index - b.index), [floors])
+  const activeFloorOrder = sortedFloors.findIndex(floor => floor.id === activeFloor.id)
+  const belowFloor = activeFloorOrder > 0 ? sortedFloors[activeFloorOrder - 1] : undefined
+  const aboveFloor = activeFloorOrder >= 0 && activeFloorOrder < sortedFloors.length - 1 ? sortedFloors[activeFloorOrder + 1] : undefined
+  const effectiveOnionSkinMode: OnionSkinMode = onionSkinMode === 'below' && belowFloor ? 'below'
+    : onionSkinMode === 'above' && aboveFloor ? 'above' : 'off'
+  const onionSkinFloor = effectiveOnionSkinMode === 'below' ? belowFloor : effectiveOnionSkinMode === 'above' ? aboveFloor : undefined
+  const onionSkinConfig = useMemo<OnionSkinConfig2D | null>(() => {
+    if (!isGM || !show2D || !onionSkinFloor || effectiveOnionSkinMode === 'off') return null
+    return {
+      view: filterWorldForAudience(doc, audience, onionSkinFloor.id),
+      label: floorCodeLabel(onionSkinFloor.index),
+      direction: effectiveOnionSkinMode,
+    }
+  }, [isGM, show2D, onionSkinFloor, effectiveOnionSkinMode, doc, audience])
   const hit = visibleSelection.length === 1 ? visibleSelection[0] : null
   const selectedRoom = hit?.kind === 'room' ? view.rooms.find(room => room.id === hit.id) : undefined
   const selectedWall = hit?.kind === 'wall' || hit?.kind === 'opening'
@@ -1877,6 +1912,8 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     }
     setSightlineEditPropId(null)
     setFluidEdit(undefined)
+    setEyedropperActive(false)
+    setEyedropperHover(null)
     setTool(next)
     setWorkspaceIntent(intent ?? (next === 'select' ? { kind: 'select' } : { kind: 'draw', tool: next }))
     setCategory(group)
@@ -2299,7 +2336,9 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     setFluidDraft(undefined)
     setFluidPreview(DEFAULT_FLUID_PREVIEW)
     setContextMenu(null)
-    setClipboard([])
+    setClipboard(null)
+    setEyedropperActive(false)
+    setEyedropperHover(null)
     setEditError(null)
   }
 
@@ -3754,8 +3793,36 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       },
       onContextMenu(info) {
         if (!isGM || modal) return
+        setEyedropperActive(false)
+        setEyedropperHover(null)
         if (!info.hit || !visibleSelection.some(item => item.kind === info.hit?.kind && item.id === info.hit.id)) selectHit(info.hit)
         setContextMenu(info)
+      },
+      onOverlapCycle(info) {
+        if (!isGM || modal) return
+        selectHit(info.hit)
+        const desc = describeHit2D(view, info.hit, doc.districts)
+        notifyToast(`${info.index + 1}/${info.total} · ${desc.title}（${desc.kindLabel}）`, { tone: 'info' })
+      },
+      onEyedropperHover(info) {
+        if (!info || !isGM || modal) {
+          setEyedropperHover(null)
+          return
+        }
+        const sample = sampleEyedropperTarget(view, info.hit, doc.districts)
+        if (sample) {
+          setEyedropperHover({ clientX: info.clientX, clientY: info.clientY, label: sample.label })
+        } else {
+          setEyedropperHover({ clientX: info.clientX, clientY: info.clientY, label: '空白处（无样式可吸取）' })
+        }
+      },
+      onEyedropperPick(info) {
+        if (!isGM || modal) return
+        applyEyedropperHit(info.hit)
+      },
+      onEyedropperCancel() {
+        setEyedropperActive(false)
+        setEyedropperHover(null)
       },
     } satisfies Editor2DCallbacks)
     onSpatialPick.current = (kind, id) => {
@@ -3869,6 +3936,14 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   useLayoutEffect(() => {
     editor.current?.setDistrictEdit(districtEdit.preview?.overlay)
   }, [show2D, audience, extensionHost, districtEdit.preview])
+
+  useLayoutEffect(() => {
+    editor.current?.setOnionSkin(onionSkinConfig)
+  }, [show2D, audience, extensionHost, onionSkinConfig])
+
+  useLayoutEffect(() => {
+    editor.current?.setEyedropperActive(isGM && show2D && eyedropperActive && !modal)
+  }, [isGM, show2D, eyedropperActive, modal, audience, extensionHost])
 
   useLayoutEffect(() => {
     if (!show2D || !editor.current) return
@@ -4409,6 +4484,213 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     }
   }
 
+  function duplicateRoomById(roomId: Id, deltaMm?: PointMm) {
+    const room = view.rooms.find(candidate => candidate.id === roomId)
+    if (!room) return
+    if (groupLocked('rooms') || isLayerLocked(doc, room.layerId)) {
+      notifyToast('所选房间所在图层或类别已锁定，请先解锁后再操作。', { tone: 'warning' })
+      return
+    }
+    const createdId = apply(() => store.duplicateRoom(roomId, deltaMm))
+    if (createdId) {
+      const nextHit: HitResult2D = { kind: 'room', id: createdId }
+      setSelectedItems([nextHit])
+      inspectHit(nextHit)
+      chooseTool('select')
+    }
+  }
+
+  function copyCurrentSelection() {
+    if (movable.length) {
+      setClipboard({ kind: 'batch', items: movable })
+      notifyToast(`已复制 ${movable.length} 项对象`, { tone: 'info' })
+    } else if (selectedRoom) {
+      setClipboard({ kind: 'room', roomId: selectedRoom.id })
+      notifyToast(`已复制房间「${selectedRoom.name}」`, { tone: 'info' })
+    }
+  }
+
+  function pasteClipboardAt(targetMm?: PointMm | null) {
+    if (copiedBatch.length) {
+      let deltaMm: PointMm | undefined
+      if (targetMm) {
+        const points = copiedBatch.map(ref => movableEntity(ref)?.positionMm).filter((pt): pt is PointMm => !!pt)
+        const center = polygonCenterMm(points)
+        if (center) deltaMm = { x: Math.round(targetMm.x - center.x), y: Math.round(targetMm.y - center.y) }
+      }
+      duplicate(copiedBatch, deltaMm)
+    } else if (copiedRoom) {
+      let deltaMm: PointMm | undefined
+      if (targetMm) {
+        const center = polygonCenterMm(copiedRoom.polygonMm)
+        if (center) deltaMm = { x: Math.round(targetMm.x - center.x), y: Math.round(targetMm.y - center.y) }
+      }
+      duplicateRoomById(copiedRoom.id, deltaMm)
+    }
+  }
+
+  function mirrorSelection(axis: 'x' | 'y') {
+    if (selectedLocked) {
+      notifyToast('所选对象所在图层或类别已锁定，请先解锁后再操作。', { tone: 'warning' })
+      return
+    }
+    const ids = (kind: HitResult2D['kind']) => visibleSelection.filter(item => item.kind === kind).map(item => item.id)
+    const roomIds = ids('room'), propIds = ids('prop'), lightIds = ids('light'), noteIds = ids('note')
+    if (!roomIds.length && !propIds.length && !lightIds.length && !noteIds.length) return
+    apply(() => store.transformPlanSelection(view.floor.id, { roomIds, propIds, lightIds, noteIds }, { kind: 'flip', axis }))
+  }
+
+  function reorderSelectionZ(direction: 'front' | 'back') {
+    if (!hit || (hit.kind !== 'prop' && hit.kind !== 'terrainArea')) return
+    if (selectedLocked) {
+      notifyToast('所选对象所在图层或类别已锁定，请先解锁后再操作。', { tone: 'warning' })
+      return
+    }
+    const target = { kind: hit.kind, id: hit.id } as const
+    const changed = apply(() => store.reorderEntityZ(activeFloor.id, target, direction))
+    if (!changed) notifyToast(direction === 'front' ? '已在当前图层最顶层。' : '已在当前图层最底层。', { tone: 'info' })
+  }
+
+  function applyEyedropperSample(sample: EyedropperSample) {
+    setEyedropperActive(false)
+    setEyedropperHover(null)
+    switch (sample.kind) {
+      case 'prop': {
+        const catalogItem = getPropCatalogItem(sample.category)
+        setTokenStamp(null)
+        setFurniture(null)
+        setArmedAsset(null)
+        setStamp(catalogItem ?? {
+          ...PROP_CATALOG[0],
+          category: sample.category,
+          label: sample.propName,
+          defaultSizeMm: sample.sizeMm,
+          layer: sample.layer,
+        })
+        setStampAngle(((Math.round(sample.rotationDeg) % 360) + 360) % 360)
+        setPropRandomConfig(current => ({ ...current, randomizeRotation: false }))
+        chooseRailTool('prop')
+        break
+      }
+      case 'room': {
+        if (Object.hasOwn(floorMaterials, sample.floorMaterial)) setRoomMaterial(sample.floorMaterial)
+        if (sample.wallStyle) setWallStyle(sample.wallStyle)
+        setDefaultVisibility(sample.visibility)
+        chooseRailTool('room')
+        break
+      }
+      case 'wall': {
+        setWallStyle(sample.style)
+        chooseRailTool('wall')
+        break
+      }
+      case 'opening': {
+        if (sample.openingKind === 'door') {
+          setDoorPreset(prev => ({
+            ...prev,
+            style: sample.style ?? prev.style,
+            widthMm: sample.widthMm,
+            heightMm: sample.heightMm,
+            sillMm: sample.sillMm,
+            secret: !!sample.secret,
+          }))
+          chooseRailTool('door')
+        } else {
+          setWindowPreset(prev => ({
+            ...prev,
+            style: sample.style ?? prev.style,
+            widthMm: sample.widthMm,
+            heightMm: sample.heightMm,
+            sillMm: sample.sillMm,
+            secret: !!sample.secret,
+          }))
+          chooseRailTool('window')
+        }
+        break
+      }
+      case 'path': {
+        const widthKey = (['1200', '1600', '2400'] as const).reduce((best, key) =>
+          Math.abs(Number(key) - sample.widthMm) < Math.abs(Number(best) - sample.widthMm) ? key : best, '1600' as keyof typeof pathWidths)
+        if (sample.pathKind === 'road') {
+          if (Object.hasOwn(roadMaterials, sample.material)) setRoadMaterial(sample.material as keyof typeof roadMaterials)
+          setRoadWidth(widthKey)
+        } else if (sample.pathKind === 'bridge') {
+          if (Object.hasOwn(pathMaterials, sample.material)) setBridgeMaterial(sample.material as keyof typeof pathMaterials)
+          setBridgeWidth(widthKey)
+        } else {
+          setPathSettings(prev => ({
+            ...prev,
+            widthMm: sample.widthMm,
+            material: Object.hasOwn(pathMaterials, sample.material) ? sample.material : prev.material,
+          }))
+        }
+        chooseRailTool(sample.pathKind)
+        break
+      }
+      case 'district': {
+        const next: DistrictDrawingSettings = {
+          ...districtSettings,
+          kind: sample.districtKind,
+          density: sample.density,
+          seed: sample.seed,
+          ...(sample.waterForm !== undefined ? { waterForm: sample.waterForm } : {}),
+          ...(sample.plateauHeightMm !== undefined ? { plateauHeightMm: sample.plateauHeightMm } : {}),
+        }
+        setDistrictSettings(next)
+        beginDistrict(next)
+        break
+      }
+      case 'terrain': {
+        if (sample.terrainKind === 'water') {
+          if (sample.fluidLiquid) setFluidLiquid(sample.fluidLiquid)
+          if (sample.fluidMode) setFluidMode(sample.fluidMode)
+          chooseRailTool('water')
+        } else {
+          if (Object.hasOwn(terrainMaterials, sample.material)) setTerrainMaterial(sample.material as keyof typeof terrainMaterials)
+          chooseRailTool('terrain')
+        }
+        break
+      }
+      case 'light': {
+        setLightPreset({
+          color: sample.color,
+          radiusMm: sample.radiusMm,
+          intensity: sample.intensity,
+          elevationMm: sample.elevationMm,
+          flicker: sample.flicker,
+          visibility: sample.visibility,
+        })
+        chooseRailTool('light')
+        break
+      }
+      case 'note': {
+        chooseRailTool('note')
+        break
+      }
+    }
+    notifyToast(`已吸取样式：${sample.label}`, { tone: 'info' })
+  }
+
+  function applyEyedropperHit(targetHit: HitResult2D | null) {
+    const sample = sampleEyedropperTarget(view, targetHit, doc.districts)
+    if (!sample) {
+      setEyedropperActive(false)
+      setEyedropperHover(null)
+      notifyToast('此处没有可吸取的绘制样式。', { tone: 'info' })
+      return
+    }
+    applyEyedropperSample(sample)
+  }
+
+  function toggleEyedropperMode() {
+    if (!isGM || !show2D) return
+    setContextMenu(null)
+    setEyedropperActive(active => {
+      if (active) setEyedropperHover(null)
+      return !active
+    })
+  }
+
   function rotateStamp(reverse: boolean) {
     if (singleProp && propRandomConfig.randomizeRotation) {
       setPropRandomConfig(current => ({ ...current, randomizeRotation: false }))
@@ -4496,26 +4778,6 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     else if (selectedPath) apply(() => store.updatePath(source.id, { visibility }))
     else apply(() => store.updateTerrainArea(source.id, { visibility }))
   }
-
-  useLayoutEffect(() => {
-    const menu = menuRef.current
-    if (!contextMenu || !menu) return
-    const position = () => {
-      menu.style.left = `${Math.max(0, Math.min(contextMenu.clientX, window.innerWidth - menu.offsetWidth - 4))}px`
-      menu.style.top = `${Math.max(0, Math.min(contextMenu.clientY, window.innerHeight - menu.offsetHeight - 4))}px`
-    }
-    const closeOutside = (event: PointerEvent) => {
-      if (event.target instanceof Node && !menu.contains(event.target)) setContextMenu(null)
-    }
-    position()
-    menu.focus({ preventScroll: true })
-    window.addEventListener('resize', position)
-    window.addEventListener('pointerdown', closeOutside, true)
-    return () => {
-      window.removeEventListener('resize', position)
-      window.removeEventListener('pointerdown', closeOutside, true)
-    }
-  }, [contextMenu])
 
   function focusDrawing() {
     canvas.current?.focus({ preventScroll: true })
@@ -4630,6 +4892,11 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       return
     }
     if (key === 'escape') {
+      if (eyedropperActive) {
+        setEyedropperActive(false)
+        setEyedropperHover(null)
+        return
+      }
       if (orthoPreview) return setTopDown(false)
       if (contextMenu || popoverOpen) {
         setContextMenu(null)
@@ -4662,7 +4929,9 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       if (digit >= 1 && digit <= 8 && event.shiftKey && digit <= 3) {
         switchView(digit === 1 ? '2d' : digit === 2 ? 'split' : '3d')
       } else if (isGM && !event.shiftKey && digit >= 1 && digit <= 8) chooseCategory(categories[digit - 1].id)
-      else if (key === nav.bindings.fit) {
+      else if (isGM && show2D && !event.shiftKey && key === 'i' && !Object.values(nav.bindings).includes('i')) {
+        toggleEyedropperMode()
+      } else if (key === nav.bindings.fit) {
         editor.current?.fitToView()
         if (show3D) runtime?.engine.setCameraPreset('overview')
       } else if (key === nav.bindings.focus) focusSelection()
@@ -4687,14 +4956,15 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       event.preventDefault()
       if (!event.repeat) {
         if (movable.length) duplicate(movable)
+        else if (selectedRoom) duplicateRoomById(selectedRoom.id)
         else if (visibleSelection.length) notifyToast('当前所选对象类型不支持快捷复制。', { tone: 'info' })
       }
-    } else if (modifier && key === 'c' && movable.length) {
+    } else if (modifier && key === 'c' && (movable.length || selectedRoom)) {
       event.preventDefault()
-      setClipboard(movable)
-    } else if (modifier && key === 'v' && copied.length) {
+      copyCurrentSelection()
+    } else if (modifier && key === 'v' && canPasteClipboard) {
       event.preventDefault()
-      if (!event.repeat) duplicate(copied)
+      if (!event.repeat) pasteClipboardAt(show2D ? editor.current?.getLastPointerWorldMm() : null)
     } else if (!pointDraft && !modifier && (key === 'delete' || key === 'backspace') && visibleSelection.length) {
       event.preventDefault()
       deleteSelection()
@@ -4812,7 +5082,10 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     chooseTool('select')
     setTab('inspect')
     setHidden([])
-    setClipboard([])
+    setClipboard(null)
+    setEyedropperActive(false)
+    setEyedropperHover(null)
+    setOnionSkinMode('off')
     setThumbnail(null)
     setComposition(initial.composition)
     requestViewpoint(initial.pose && { id: initial.pose.id, arrive: false })
@@ -7078,30 +7351,63 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         : isGM && tool === 'select' && visibleSelection.length ? { label: quickLabel, actions: renderSelectionActions(), owners: selectionOwners() }
         : undefined}
       onPromoteSelection={promoteSelection} onOpenSettings={() => toggleToolSettings(true)}
+      eyedropperActive={isGM && show2D && eyedropperActive}
+      eyedropperLabel={eyedropperHover?.label ?? null}
+      onToggleEyedropper={isGM && show2D ? toggleEyedropperMode : undefined}
       emptyHint={category === 'houses' ? '从建筑拼装面板选择房型、街道样板或布景模板' : '点击选择对象 · 拖动画布平移'} />
 
-    {contextMenu && isGM && !modal && <div className="sw-context-menu" ref={menuRef} role="menu" tabIndex={-1} aria-label="画布操作"
-      onKeyDown={event => {
-        if (event.key === 'Tab') { setContextMenu(null); return }
-        if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
-        event.preventDefault()
-        const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('button:enabled'))
-        const index = buttons.indexOf(document.activeElement as HTMLButtonElement)
-        buttons[(index + (event.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length]?.focus()
-      }} onClick={event => { if ((event.target as Element).closest('button')) setContextMenu(null) }}>
-      {movable.some(item => item.kind === 'prop') && <button type="button" role="menuitem" disabled={selectedLocked} onClick={() => rotateSelection()}>旋转 90°</button>}
-      {!!movable.length && <>
-        <button type="button" role="menuitem" onClick={() => setClipboard(movable)}>复制 <kbd>Ctrl+C</kbd></button>
-        <button type="button" role="menuitem" disabled={selectedLocked} onClick={() => duplicate(movable)}>创建副本 <kbd>Ctrl+D</kbd></button>
-      </>}
-      {movable.length === 1 && <button type="button" role="menuitem" disabled={selectedLocked} onClick={() => toggleVisibility(movable[0])}>
-        {movableEntity(movable[0])?.visibility === 'gm' ? '设为公开' : '仅主持人可见'}</button>}
-      <button type="button" role="menuitem" disabled={!copied.length} onClick={() => {
-        const origin = copied.length && movableEntity(copied[0])?.positionMm
-        if (origin) duplicate(copied, { x: Math.round(contextMenu.worldMm.x - origin.x), y: Math.round(contextMenu.worldMm.y - origin.y) })
-      }}>粘贴到此位置</button>
-      {(hit || movable.length > 0) && <button type="button" role="menuitem" className="sw-danger-text" disabled={selectedLocked} onClick={deleteSelection}>删除 <kbd>Delete</kbd></button>}
+    {isGM && show2D && eyedropperActive && eyedropperHover && !modal && <div className="sw-eyedropper-cursor-pill"
+      role="status" aria-live="polite"
+      style={{ left: Math.min(eyedropperHover.clientX + 14, window.innerWidth - 220), top: Math.max(8, eyedropperHover.clientY - 34) }}>
+      <span>吸取：{eyedropperHover.label}</span>
     </div>}
+
+    {contextMenu && isGM && !modal && <CanvasContextMenu
+      x={contextMenu.clientX}
+      y={contextMenu.clientY}
+      view={view}
+      districts={doc.districts}
+      hit={contextMenu.hit}
+      hits={contextMenu.hits}
+      selectedItems={visibleSelection}
+      locked={selectedLocked}
+      canCopy={movable.length > 0 || !!selectedRoom}
+      canDuplicate={movable.length > 0 || !!selectedRoom}
+      canPaste={canPasteClipboard}
+      canRotate={buildingGroup || movable.some(item => item.kind === 'prop')}
+      canMirror={!!selectedRoom || buildingGroup || movable.length > 0}
+      canEyedropper={!!sampleEyedropperTarget(view, hit ?? contextMenu.hit, doc.districts)}
+      canReorderZ={hit?.kind === 'prop' || hit?.kind === 'terrainArea'}
+      visibilityTarget={movable.length === 1
+        ? { visibility: movableEntity(movable[0])?.visibility ?? 'public' }
+        : selectedRoom ? { visibility: selectedRoom.visibility }
+          : selectedPath ? { visibility: selectedPath.visibility }
+            : selectedArea ? { visibility: selectedArea.visibility }
+              : null}
+      canDelete={!!hit || movable.length > 0}
+      showGrid={showGrid}
+      canOnionSkin={floors.length > 1 && (!!belowFloor || !!aboveFloor)}
+      onionSkinLabel={onionSkinFloor
+        ? `洋葱皮：${effectiveOnionSkinMode === 'below' ? '下层' : '上层'} ${floorCodeLabel(onionSkinFloor.index)}`
+        : '开启跨层洋葱皮'}
+      onSelectHit={nextHit => selectHit(nextHit)}
+      onCopy={copyCurrentSelection}
+      onDuplicate={() => {
+        if (movable.length) duplicate(movable)
+        else if (selectedRoom) duplicateRoomById(selectedRoom.id)
+      }}
+      onPasteHere={() => pasteClipboardAt(contextMenu.worldMm)}
+      onRotate={() => rotateSelection()}
+      onMirror={mirrorSelection}
+      onEyedropper={() => applyEyedropperHit(hit ?? contextMenu.hit)}
+      onBringToFront={() => reorderSelectionZ('front')}
+      onSendToBack={() => reorderSelectionZ('back')}
+      onToggleVisibility={toggleQuickVisibility}
+      onDelete={deleteSelection}
+      onFitView={() => editor.current?.fitToView()}
+      onToggleGrid={() => setShowGrid(value => !value)}
+      onCycleOnionSkin={() => setOnionSkinMode(current => nextOnionSkinMode(current, !!belowFloor, !!aboveFloor))}
+      onClose={() => setContextMenu(null)} />}
 
     <ViewportRail viewMode={preparing && show2D ? '2d' : viewMode} activeViewport={nav.activeViewport}
       planQuality={planQuality} onPlanQualityChange={changePlanQuality}
@@ -7114,6 +7420,11 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         && (isGM || effects.hasGrass || effects.hasWater || effects.hasTrees || effects.hasClouds) ? setAnimateMap : undefined}
       showContours={relief === 'contours'} onContoursChange={isGM && view.floor.heightfield
         ? enabled => setRelief(enabled ? 'contours' : 'off') : undefined}
+      onionSkinMode={effectiveOnionSkinMode}
+      onionSkinLabel={onionSkinFloor ? floorCodeLabel(onionSkinFloor.index) : undefined}
+      canOnionSkinBelow={!!belowFloor}
+      canOnionSkinAbove={!!aboveFloor}
+      onOnionSkinChange={isGM && floors.length > 1 ? setOnionSkinMode : undefined}
       floorCount={floors.length} composition={composition} onCompositionChange={switchComposition}
       viewpoints={scene?.cameraViewpoints ?? []} onVisitViewpoint={id => {
         const next = scene?.cameraViewpoints.find(pose => pose.id === id)
