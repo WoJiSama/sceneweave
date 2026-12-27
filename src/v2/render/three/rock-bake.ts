@@ -1,10 +1,12 @@
 import { sameJsonValue, type AudienceSceneV2, type WorldViewV2 } from '@sceneweave/core'
 import {
-  compileRockMassPlanSteps, geologyForView, hasRockMassHosts, prepareSpatialScene,
-  type bakeSkyVisibility, type EdgeEcologyPlanV3, type GeologyV2, type RockContactFieldV3, type RockMassPlanV3,
+  authoredSupportInputs, compileRockMassPlanSteps, createGroundTransfer, geologyForView, hasRockMassHosts, hasSpatialGround,
+  offerGeologyTiles, prepareSpatialScene, type bakeSkyVisibility, type EdgeEcologyPlanV3, type GeologyV2, type GroundRuns,
+  type RockContactFieldV3, type RockMassPlanV3,
   type RockSurfaceSetV3, type SkyVisibilityInput,
 } from '@sceneweave/terrain'
 import type { BuildSteps } from './build-steps.js'
+import { bytesPerFacet, tileTransferBudget, type PackedTile } from './geology-transfer.js'
 import type { ThreeQuality } from './prop-adapter.js'
 import type { ResourceTracker } from './resource-tracker.js'
 import { participatesInRockContacts, rockContactBudget } from './rock-contact-atlas.js'
@@ -13,12 +15,23 @@ import { matchesRockProjection } from './rock-ecology.js'
 type Sky = ReturnType<typeof bakeSkyVisibility>
 type Limits = { floorId: string; maxBytes: number }[]
 export type RockBakeRequest =
-  | { kind: 'prepare'; scene: AudienceSceneV2; quality: ThreeQuality; limits: Limits; useMainPlan: boolean }
+  | {
+      kind: 'prepare'
+      scene: AudienceSceneV2
+      quality: ThreeQuality
+      limits: Limits
+      useMainPlan: boolean
+      local?: boolean
+      authored?: ReturnType<typeof authoredSupportInputs>
+      runs?: GroundRuns
+    }
   | { kind: 'plans'; plans: RockMassPlanV3[] }
-  | { kind: 'sky'; id: number; input: SkyVisibilityInput }
+  | { kind: 'contacts' }
+  | { kind: 'sky'; id: number; input: SkyVisibilityInput; quality: ThreeQuality }
   | { kind: 'ecology'; id: number; surfaces: RockSurfaceSetV3 }
 export type RockBakeResponse =
   | { kind: 'plans'; plans: RockMassPlanV3[] | null; exact: boolean }
+  | { kind: 'tile'; packet: PackedTile }
   | { kind: 'contacts'; floorId: string; field: RockContactFieldV3 | null }
   | { kind: 'sky'; id: number; result: Sky }
   | { kind: 'ecology'; id: number; plan: EdgeEcologyPlanV3 }
@@ -60,24 +73,29 @@ export function preparedRockFloor(view: WorldViewV2, scene?: AudienceSceneV2) {
   if (floor) return prepared.get(scene)?.get(floor)
 }
 
-function launch(scene: AudienceSceneV2, quality: ThreeQuality, limits: Limits, useMainPlan: boolean) {
+function launch(scene: AudienceSceneV2, quality: ThreeQuality, limits: Limits, useMainPlan: boolean, local = false) {
   const floors = new WeakMap<WorldViewV2, PreparedFloor>()
   for (const view of scene.floors) floors.set(view, { quality, geology: new WeakRef(geologyForView(view)) })
   const worker = new Worker(new URL('./rock-bake.worker.ts', import.meta.url), { type: 'module' })
   const replies = new Map<number, RockBakeResponse>()
-  let plans: RockMassPlanV3[] | null | undefined = useMainPlan ? null : undefined
+  const tiles = new Map<string, { key: string; takePacket: () => PackedTile }>()
+  const detach: (() => void)[] = []
+  let verified = false, remaining = tileTransferBudget
+  let plans: RockMassPlanV3[] | null | undefined = !limits.length ? [] : useMainPlan ? null : undefined
   let done = 0, serial = 0, stopped = false
   function stop() {
     if (stopped) return
     stopped = true
     worker.terminate()
     replies.clear()
+    for (const release of detach) release()
+    tiles.clear()
     // The atlas now owns its upload. Never retain a second copy under a
     // scene that may remain in undo history, or publish a cancelled batch.
     if (prepared.get(scene) === floors) prepared.delete(scene)
   }
-  function post(task: RockBakeRequest) {
-    if (!stopped) try { worker.postMessage(task) } catch { stop() }
+  function post(task: RockBakeRequest, transfer: Transferable[] = []) {
+    if (!stopped) try { worker.postMessage(task, transfer) } catch { stop() }
   }
   worker.onmessage = ({ data }: MessageEvent<RockBakeResponse>) => {
     if (stopped) return
@@ -86,14 +104,25 @@ function launch(scene: AudienceSceneV2, quality: ThreeQuality, limits: Limits, u
       // The reply can arrive after a cold open has already posted its
       // canonical plans. A failed reprojection invalidates all later jobs.
       if (!data.exact) return stop()
-      if (useMainPlan) return
+      if (useMainPlan) { verified = true; return }
       if (!Array.isArray(data.plans)) return stop()
       plans = data.plans
       for (const view of scene.floors) {
+        if (local && !limits.some(limit => limit.floorId === view.floor.id)) continue
         const plan = plans.find(p => p?.floorId === view.floor.id)
         if (hasRockMassHosts(view) !== !!plan || plan && plan.audience !== view.audience) return stop()
         floors.get(view)!.plan = plan
       }
+    } else if (data.kind === 'tile') {
+      const { packet } = data
+      if (!verified || !(packet?.ids instanceof Uint32Array) || !packet.ids.length ||
+        packet.ids.length * bytesPerFacet > remaining || typeof packet.key !== 'string' || typeof packet.slot !== 'string') return
+      remaining -= packet.ids.length * bytesPerFacet
+      if (!detach.length) for (const geo of new Set(scene.floors.map(geologyForView))) detach.push(offerGeologyTiles(geo, tiles))
+      tiles.set(packet.slot, { key: packet.key, takePacket() {
+        tiles.delete(packet.slot)
+        return packet
+      } })
     } else if (data.kind === 'contacts') {
       const { floorId, field } = data
       const view = scene.floors.find(v => v.floor.id === floorId)
@@ -106,10 +135,14 @@ function launch(scene: AudienceSceneV2, quality: ThreeQuality, limits: Limits, u
   }
   worker.onerror = event => { event.preventDefault(); stop() }
   worker.onmessageerror = stop
-  // Strip binary content, extension payloads, lights and notes. Geometry, support,
-  // masks and sibling information are from this one audience projection.
-  const inputs = scene.floors.map(view => ({ ...view, assets: {}, notes: [], lights: [], extensions: undefined }))
-  post({ kind: 'prepare', quality, limits, useMainPlan, scene: { ...scene, floors: inputs } })
+  if (limits.length) {
+    // A sky-only bake consumes the exact mounted triangles, never the scene.
+    // Only contacts need support, masks and sibling information.
+    const { pack, runs, buffers } = createGroundTransfer()
+    const inputs = scene.floors.map(pack)
+    post({ kind: 'prepare', quality, limits, useMainPlan, local, scene: { ...scene, floors: inputs },
+      authored: authoredSupportInputs(scene), runs }, buffers)
+  }
 
   function* wait(ready: () => boolean): BuildSteps<boolean> {
     const deadline = performance.now() + 5000
@@ -138,21 +171,26 @@ function launch(scene: AudienceSceneV2, quality: ThreeQuality, limits: Limits, u
       plans = solved
       post({ kind: 'plans', plans })
     }
-    if (contacts && !(yield* wait(() => done === limits.length))) return
-    if (!stopped) prepared.set(scene, floors)
+    if (contacts && done !== limits.length) {
+      if (useMainPlan) post({ kind: 'contacts' })
+      if (!(yield* wait(() => done === limits.length))) return
+    }
+    if (!stopped && !local) prepared.set(scene, floors)
   }
-  function* sky(input: SkyVisibilityInput): BuildSteps<Sky | undefined> {
+  function* sky(input: SkyVisibilityInput, transfer: Transferable[]): BuildSteps<Sky | undefined> {
     const id = ++serial
-    // Structured cloning here deliberately leaves the scratch arrays intact
-    // so an interrupted capture or unsupported worker can use the same input.
-    post({ kind: 'sky', id, input })
+    const count = input.positionsMm.length / 3
+    // The owner can recreate these scratch arrays from its mounted geometry
+    // on failure. Never clone several MiB of triangles on the common path.
+    post({ kind: 'sky', id, input, quality }, transfer)
     if (!(yield* wait(() => replies.has(id)))) return
     const message = replies.get(id)
     replies.delete(id)
     if (message?.kind === 'sky' && message.result?.visibility instanceof Uint8Array &&
-      message.result.visibility.length === input.positionsMm.length / 3) return message.result
+      message.result.visibility.length === count) return message.result
   }
   function* ecology(surfaces: RockSurfaceSetV3): BuildSteps<EdgeEcologyPlanV3 | undefined> {
+    if (!limits.length) return
     const id = ++serial
     post({ kind: 'ecology', id, surfaces })
     if (!(yield* wait(() => replies.has(id)))) return
@@ -161,7 +199,7 @@ function launch(scene: AudienceSceneV2, quality: ThreeQuality, limits: Limits, u
     if (message?.kind === 'ecology' && message.plan && message.plan.sourceId === surfaces.sourceId &&
       message.plan.floorId === surfaces.floorId && message.plan.audience === surfaces.audience) return message.plan
   }
-  return { quality, prepare, stop, sky, ecology }
+  return { quality, prepare, stop, sky, ecology, contacts: (view: WorldViewV2) => floors.get(view)?.contacts }
 }
 
 type RockBake = ReturnType<typeof launch>
@@ -174,7 +212,12 @@ export function startRockBakes(scene: AudienceSceneV2, quality: ThreeQuality, si
   if (typeof Worker === 'undefined' || signal?.aborted || building.has(scene) ||
     scene.floors.some(v => v.audience !== scene.audience || v.sourceId !== scene.sourceId)) return
   const views = scene.floors.filter(participatesInRockContacts)
-  if (!views.length) return
+  // A densely sampled landscape can have a large sky bake even without
+  // cliffs. Small or flat floors do not repay the cost of a worker.
+  if (!views.length && !(useMainPlan && scene.floors.some(view => {
+    const field = view.floor.heightfield
+    return field && field.cols * field.rows >= 8192 && view.floor.terrainDomain !== 'none' && hasSpatialGround(view)
+  }))) return
   // A host may wrap a supported scene in a new projection, changing the
   // solver's treatment of foundation offsets or spill targets. Keep such
   // overrides on the canonical path unless preparation is a true no-op.
@@ -191,6 +234,28 @@ export function startRockBakes(scene: AudienceSceneV2, quality: ThreeQuality, si
   }
   signal?.addEventListener('abort', release, { once: true })
   return release
+}
+
+// Runtime upgrades bake one installed floor and never publish into the
+// shared edit/warmup cache. A tier change can terminate just this job.
+export function startLocalRockBake(view: WorldViewV2, scene: AudienceSceneV2 | undefined, quality: ThreeQuality,
+  ecology: boolean) {
+  if (typeof Worker === 'undefined') return
+  const original = scene ? source(view, scene) : view
+  const projection: AudienceSceneV2 = scene ?? {
+    audience: view.audience, sourceId: view.sourceId, environment: view.environment, floors: [view],
+    escarpments: view.escarpments, excavations: view.excavations ?? [], enclosures: view.enclosures ?? [],
+    cameraViewpoints: [], privacyVolumes: view.privacyVolumes ?? [],
+  }
+  const limits = original && (ecology || participatesInRockContacts(view))
+    ? [{ floorId: view.floor.id, maxBytes: rockContactBudget(view, scene) }]
+    : []
+  try {
+    const job = launch(projection, quality, limits, false, true)
+    return { ...job, contactField: () => original && job.contacts(original) }
+  } catch {
+    // The same filtered projection can be evaluated locally on worker failure.
+  }
 }
 
 export function* prepareRockBakes(scene: AudienceSceneV2, quality: ThreeQuality, waitForContacts = true): BuildSteps<void> {

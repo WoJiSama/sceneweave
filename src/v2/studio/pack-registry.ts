@@ -49,33 +49,36 @@ export async function loadThemePacks(packIds: readonly string[], existing?: Read
 }> {
   const packs = new Map<string, ThreeThemePack>()
   const missing: string[] = []
-  for (const packId of new Set(packIds)) {
-    if (!isKnownStudioPackId(packId)) {
-      missing.push(packId)
-      continue
-    }
-    const cached = existing?.get(packId)
-    if (cached) {
-      packs.set(packId, cached)
-      continue
-    }
-    try {
-      packs.set(packId, await loadThreeThemePack(packId))
-    } catch {
-      missing.push(packId)
-    }
+  // Independent module requests can overlap. Commit in author order even
+  // when imports settle out of order or one theme is unavailable.
+  const ids = [...new Set(packIds)]
+  const loaded = await Promise.all(ids.map(id => isKnownStudioPackId(id)
+    ? existing?.get(id) ?? loadThreeThemePack(id).catch(() => undefined) : undefined))
+  for (const [index, id] of ids.entries()) {
+    const pack = loaded[index]
+    if (pack) packs.set(id, pack)
+    else missing.push(id)
   }
   return { packs, missing }
 }
 
-export async function loadThreeThemePack(packId: string): Promise<ThreeThemePack> {
+async function loadThreeThemeFactory(packId: string) {
   switch (packId) {
-    case 'fantasy-medieval': return (await import('@sceneweave/pack-fantasy-medieval')).createFantasyMedievalPack()
-    case 'fairytale-riverside': return (await import('@sceneweave/pack-fairytale-riverside')).createFairytaleRiversidePack()
-    case 'cyberpunk-industrial': return (await import('@sceneweave/pack-cyberpunk-industrial')).createCyberpunkIndustrialPack()
-    case 'cthulhu-investigation': return (await import('@sceneweave/pack-cthulhu-investigation')).createCthulhuInvestigationPack()
-    case 'modern-urban': return (await import('@sceneweave/pack-modern-urban')).createModernUrbanPack()
-    case 'ocean-archipelago': return (await import('@sceneweave/pack-ocean-archipelago')).createOceanArchipelagoPack()
+    case 'fantasy-medieval': return (await import('@sceneweave/pack-fantasy-medieval')).createFantasyMedievalPack
+    case 'fairytale-riverside': return (await import('@sceneweave/pack-fairytale-riverside')).createFairytaleRiversidePack
+    case 'cyberpunk-industrial': return (await import('@sceneweave/pack-cyberpunk-industrial')).createCyberpunkIndustrialPack
+    case 'cthulhu-investigation': return (await import('@sceneweave/pack-cthulhu-investigation')).createCthulhuInvestigationPack
+    case 'modern-urban': return (await import('@sceneweave/pack-modern-urban')).createModernUrbanPack
+    case 'ocean-archipelago': return (await import('@sceneweave/pack-ocean-archipelago')).createOceanArchipelagoPack
     default: throw new RangeError(`主题包不可用：${packId}`)
   }
+}
+
+export async function prefetchThreeThemePack(packId: string): Promise<void> {
+  await loadThreeThemeFactory(packId)
+}
+
+export async function loadThreeThemePack(packId: string): Promise<ThreeThemePack> {
+  const create = await loadThreeThemeFactory(packId)
+  return create()
 }

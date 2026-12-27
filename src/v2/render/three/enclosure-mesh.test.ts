@@ -3,6 +3,8 @@ import * as THREE from 'three'
 import { createBlankWorld, filterSceneForAudience, type EnclosureV2, type EnvironmentV2 } from '@sceneweave/core'
 import { encodeHeightfieldRle, prepareSpatialScene } from '@sceneweave/terrain'
 import { buildEnclosureGroup, buildStaticOcean } from './enclosure-mesh.js'
+import { finishBuild } from './build-steps.js'
+import { WorldMedium, applyWorldMediumPresentation } from './world-medium.js'
 import { makeHull } from './enclosure-geometry.js'
 import { ResourceTracker } from './resource-tracker.js'
 
@@ -236,6 +238,57 @@ describe('standalone static glass without shader dependencies', () => {
         const ocean = buildStaticOcean(scene.environment, doc.floors[0].boundsMm, scene.enclosures, tracker, scene.floors)
         expect(surfaceArea(ocean.children)).toBeCloseTo(audience === 'gm' ? 80 - 24 : 80)
       }
+    } finally { tracker.disposeAll() }
+  })
+})
+
+describe('simple world medium', () => {
+  const bounds = { x: -10000, y: -10000, width: 20000, height: 20000 }
+
+  it('reuses a static sea and sealed glass through mode changes with one stable frame', () => {
+    const tracker = new ResourceTracker()
+    const open = { ...hall, id: 'open', sealMedium: false }
+    const items = [hall, open]
+    const ordinary = buildEnclosureGroup(items, tracker)
+    const medium = new WorldMedium(tracker)
+    const scene = new THREE.Group().add(ordinary, medium.group)
+    const frame = ordinary.children.find(node => node.name === 'enclosure-frame')
+    try {
+      finishBuild(medium.build(atmosphere, bounds, items, [], 'simple'))
+      const ocean = medium.group.getObjectByName('ocean')!
+      const seal = medium.group.getObjectByName('enclosure-glass')!
+      expect(surfaceArea(ocean.children)).toBeCloseTo(376)
+      expect(seal.userData.pickTarget.id).toBe(hall.id)
+      expect(medium.group.getObjectByName('enclosure-frame')).toBeUndefined()
+      const count = tracker.getStats()
+      for (const mode of ['off', 'full', 'simple'] as const) {
+        applyWorldMediumPresentation(scene, mode)
+        finishBuild(medium.setMode(mode))
+        expect(medium.group.visible).toBe(mode === 'simple')
+        expect(glass(ordinary)[0].visible).toBe(mode !== 'off')
+        expect(frame?.visible).toBe(true)
+        expect(tracker.getStats()).toEqual(count)
+      }
+      expect(medium.group.getObjectByName('ocean')).toBe(ocean)
+      expect(medium.group.getObjectByName('enclosure-glass')).toBe(seal)
+    } finally { tracker.disposeAll() }
+  })
+
+  it('releases cancelled presentation resources and does not publish stale shells', () => {
+    const tracker = new ResourceTracker()
+    const medium = new WorldMedium(tracker)
+    try {
+      finishBuild(medium.build(atmosphere, bounds, [], [], 'off'))
+      const pending = medium.build(atmosphere, bounds, [hall, tunnel], [], 'simple')
+      for (let step = 0; step < 6; step++) expect(pending.next().done).toBe(false)
+      expect(tracker.getStats().geometries).toBeGreaterThan(0)
+      finishBuild(medium.build(atmosphere, bounds, [], [], 'off'))
+      finishBuild(pending)
+      expect(medium.group.children).toHaveLength(0)
+      expect(tracker.getStats().geometries).toBe(0)
+      finishBuild(medium.setMode('simple'))
+      expect(medium.group.getObjectByName('enclosure-glass')).toBeUndefined()
+      expect(surfaceArea(medium.group.getObjectByName('ocean')!.children)).toBeCloseTo(400)
     } finally { tracker.disposeAll() }
   })
 })

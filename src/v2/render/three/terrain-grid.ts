@@ -1,4 +1,5 @@
 import { BufferAttribute, BufferGeometry, MathUtils } from 'three'
+import { finishBuild } from './build-steps.js'
 import type { PlanPoint, PlanRing } from './architecture.js'
 import { updateSurfaceNormals } from './surface-normals.js'
 
@@ -49,7 +50,11 @@ export function gridInterval(stations: number[], coordinate: number): number {
 }
 
 /** Locate the rendered triangle under a grass root, including clipped shore and foundation geometry. */
-export function sampledGroundContact(x: number[], z: number[], geometries: readonly BufferGeometry[]) {
+export function sampledGroundContact(...args: Parameters<typeof sampledGroundContactSteps>) {
+  return finishBuild(sampledGroundContactSteps(...args))
+}
+
+export function* sampledGroundContactSteps(x: number[], z: number[], geometries: readonly BufferGeometry[]) {
   const buffers = geometries.map(geometry => ({ positions: geometry.getAttribute('position'), index: geometry.index! }))
   const triangles = buffers.reduce((sum, { index }) => sum + index.count / 3, 0)
   const head = new Int32Array(x.length * z.length).fill(-1)
@@ -57,6 +62,7 @@ export function sampledGroundContact(x: number[], z: number[], geometries: reado
   const cellAt = (xM: number, zM: number) => gridInterval(z, zM) * x.length + gridInterval(x, xM)
   let next = 0
   for (const [buffer, { positions, index }] of buffers.entries()) for (let i = 0; i < index.count; i += 3) {
+    if (!(next & 2047)) yield
     const a = index.getX(i), b = index.getX(i + 1), c = index.getX(i + 2)
     const cell = cellAt((positions.getX(a) + positions.getX(b) + positions.getX(c)) / 3,
       (positions.getZ(a) + positions.getZ(b) + positions.getZ(c)) / 3)

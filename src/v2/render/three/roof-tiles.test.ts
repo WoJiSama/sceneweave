@@ -1,5 +1,5 @@
 import * as THREE from 'three'
-import { createBlankWorld, filterWorldForAudience, WorldStore } from '@sceneweave/core'
+import { createBlankWorld, filterWorldForAudience, RENDER_PRESETS, WorldStore } from '@sceneweave/core'
 import { exportThreeGroupToGlb } from '@sceneweave/exporters/glb'
 import { createFantasyMedievalPack } from '@sceneweave/pack-fantasy-medieval'
 import { describe, expect, it, vi } from 'vitest'
@@ -51,6 +51,28 @@ function cutTiles(root: THREE.Object3D) {
 }
 
 describe('profiled roof tile geometry', () => {
+  it('skips cold draft buffers and releases detached tile courses when switching back to draft', () => {
+    const { root, lod, add, tracker } = createLod()
+    const roof = add(gable('switch'))
+    const close = camera(8, 15, 16, new THREE.Vector3(4, 4, 3))
+    const draft = { ...frame, features: RENDER_PRESETS.draft }
+    const reduced = { ...frame, features: RENDER_PRESETS.balanced }
+    try {
+      expect(lod.prepareWarmup('off')).toBeUndefined()
+      expect([...lod.primeSteps(close, draft)]).toEqual([])
+      expect(lod.update(close, draft)).toMatchObject({ tileInstances: 0, pending: false })
+      expect(tracker.getStats().geometries).toBe(0)
+      expect(lod.update(close, reduced)).toMatchObject({ nearBuildings: 0 })
+      expect(instances(roof).length).toBeGreaterThan(0)
+      expect(lod.update(close, draft)).toMatchObject({ tileInstances: 0, pending: false })
+      expect(instances(root)).toHaveLength(0)
+      expect(roof.parent).toBe(root)
+      expect(tracker.getStats().geometries).toBe(0)
+    } finally {
+      tracker.disposeAll()
+    }
+  })
+
   it('forms a shell with a wider curved surface, back faces and repeatable UVs', () => {
     const high = makeRoofTileGeometry('clay', true)
     const medium = makeRoofTileGeometry('clay', false)

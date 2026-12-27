@@ -1,7 +1,10 @@
 import { describe, expect, it, vi } from 'vitest'
-import { createBlankWorld, filterSceneForAudience, WorldStore, type WorldDocumentV2 } from '@sceneweave/core'
-import { compileSpatialQuery, prepareSpatialScene, encodeHeightfieldRle, geologyForView } from './index.js'
+import { createBlankWorld, filterSceneForAudience, freezeSnapshot, WorldStore, type WorldDocumentV2 } from '@sceneweave/core'
+import { compileGeology, compileSpatialQuery, createFluidField, editorSupportScene, prepareSpatialScene, prepareSpatialSceneSteps,
+  encodeHeightfieldRle, geologyForView, geologyMeshKey, offerPublicTerrain, planPatchOutlines, prepareLightQuerySteps, supportDiagnosticSteps } from './index.js'
 import * as rockMass from './rock-mass.js'
+import { finishTerrain } from './steps.js'
+import { pendingGround, pendingViews } from './terrain-projection.js'
 
 const p = (x: number, y: number, elevationMm: number) => ({ x, y, elevationMm })
 const rect = (x: number, y: number, x1: number, y1: number) => [{ x, y }, { x: x1, y }, { x: x1, y: y1 }, { x, y: y1 }]
@@ -36,7 +39,138 @@ function example(keys: string) {
 const project = (doc: WorldDocumentV2, player = false) => prepareSpatialScene(filterSceneForAudience(doc, player ? 'player' : 'gm'))
 const capsule = { radiusMm: 260, heightMm: 1700 }
 
+describe('opening plan geometry', () => {
+  it('hands a partially inspected shell to an exact pick with the same support, spills and outlines', () => {
+    const source = example('F')
+    source.terrainAreas.find(area => area.id === 'rock')!.groundSupport = {
+      mode: 'floating', depthMm: 10500, seed: 16, shell: 'contour',
+    }
+    const doc = new WorldStore(source).getSnapshot()
+    const input = editorSupportScene(doc)
+    const scene = finishTerrain(prepareSpatialSceneSteps(input, true))
+    const view = scene.floors[1]
+    const outlines = planPatchOutlines(view)
+    const water = createFluidField(view)
+    expect(water.profile(water.areas[0])?.hasReliableFlow).toBe(true)
+    expect(pendingViews.has(view)).toBe(true)
+    expect(prepareSpatialScene(input)).toBe(scene)
+    const inspection = supportDiagnosticSteps(input)
+    expect(inspection.next().done).toBe(false)
+    expect(pendingGround.has(scene)).toBe(true)
+    const query = compileSpatialQuery(scene)
+    expect(pendingGround.has(input)).toBe(false)
+    expect(pendingViews.has(view)).toBe(false)
+    expect(compileGeology(input)).toBe(geologyForView(view))
+    expect(geologyForView(view)).toBe(geologyForView(input.floors[1]))
+    const reference = project(doc)
+    const exact = compileSpatialQuery(reference)
+    const start = p(4700, 5000, 16000), end = p(4700, 5000, -1000)
+    expect(query.traceSegment(start, end, 'pick')).toEqual(exact.traceSegment(start, end, 'pick'))
+    expect(query.terrainIntervalsAt('air', start, 'host')).toEqual(exact.terrainIntervalsAt('air', start, 'host'))
+    expect(outlines).toEqual(geologyForView(view).patchOutlines('air'))
+    expect(view.spills).toEqual(reference.floors[1].spills)
+    expect(view.spills?.length).toBeGreaterThan(0)
+    expect(Object.isFrozen(view.spills?.[0])).toBe(true)
+    expect(finishTerrain(inspection)).toEqual([])
+  })
+
+  it('derives the GM landing once on first read without exposing a private river to the player', () => {
+    const source = example('FM')
+    source.terrainAreas.find(area => area.id === 'river')!.visibility = 'gm'
+    const doc = new WorldStore(source).getSnapshot()
+    const scene = finishTerrain(prepareSpatialSceneSteps(editorSupportScene(doc), true))
+    const player = finishTerrain(prepareSpatialSceneSteps(filterSceneForAudience(doc, 'player'), true))
+    expect(pendingGround.has(player)).toBe(false)
+    expect(pendingGround.has(scene)).toBe(true)
+    const falls = scene.floors[1].spills
+    expect(falls?.[0].landingKind).toBe('ocean')
+    expect(scene.floors[1].spills).toBe(falls)
+    expect(pendingGround.has(scene)).toBe(false)
+    expect(player.floors[1].spills).toBeUndefined()
+    expect(JSON.stringify(player)).not.toContain('river')
+  })
+})
+
 describe('heightfield rock collision', () => {
+  it('publishes only detached facet coordinates for an exact frozen player projection', () => {
+    const doc = createBlankWorld({ widthMm: 16000, heightMm: 12000 })
+    doc.id = 'published-terrain'
+    doc.relations = { enabled: false, spatialVersion: 2 }
+    const snapshot = new WorldStore(doc).getSnapshot()
+    const editor = prepareSpatialScene(editorSupportScene(snapshot))
+    const publicInput = () => structuredClone(filterSceneForAudience(snapshot, 'player'))
+    const player = freezeSnapshot(prepareSpatialScene(publicInput()))
+    const origin = Array.from(compileGeology(editor).tiles(doc.floors[0].id))[0]
+    const before = structuredClone(origin)
+    expect(geologyMeshKey(origin)).toBeDefined()
+    // A renderer that accidentally edits its own tile cannot change the
+    // detached coordinates, bounds or ownership observed by the player.
+    Object.assign(origin.facets[0].a, { elevationMm: -10000 })
+    Object.assign(origin.facets[0], { entityId: 'private' })
+    Object.assign(origin.boundsMm, { width: 1 })
+    expect(offerPublicTerrain(editor, player)).toBe(true)
+    expect(offerPublicTerrain(editor, player)).toBe(true)
+    const result = Array.from(compileGeology(player).tiles(doc.floors[0].id))[0]
+    expect(result).toEqual(before)
+    expect(result.facets[0].a).not.toBe(origin.facets[0].a)
+    expect(result.boundsMm).not.toBe(origin.boundsMm)
+    expect(geologyMeshKey(result)).toBe(geologyMeshKey(origin))
+    expect(offerPublicTerrain(player, editor)).toBe(false)
+    expect(offerPublicTerrain(Object.freeze({ ...editor }), player)).toBe(false)
+    const override = publicInput()
+    override.floors[0].floor.elevationMm++
+    expect(offerPublicTerrain(editor, freezeSnapshot(prepareSpatialScene(override)))).toBe(false)
+    const hidden = publicInput()
+    Object.assign(hidden.floors[0], { layers: [{ id: 'private', visible: false }] })
+    expect(offerPublicTerrain(editor, freezeSnapshot(prepareSpatialScene(hidden)))).toBe(false)
+  })
+
+  it('copies only numeric collision boxes between identical frozen public inputs and solves every override independently', () => {
+    const doc = createBlankWorld({ widthMm: 32000, heightMm: 24000 })
+    doc.relations = { enabled: false, spatialVersion: 2 }
+    doc.floors.push({ ...doc.floors[0], id: 'loft', index: 1, elevationMm: 20000, terrainDomain: 'none' })
+    doc.escarpments = [{ id: 'ridge', floorId: 'ground', visibility: 'public', highSide: 'left', seed: 0,
+      guideMm: [{ x: 0, y: 12000 }, { x: 32000, y: 12000 }],
+      stations: [{ distanceMm: 0, bottomElevationMm: 0, topElevationMm: 15000, overhangMm: 800 }] }]
+    const snapshot = new WorldStore(doc).getSnapshot()
+    const gm = prepareSpatialScene(editorSupportScene(snapshot))
+    const plan = rockMass.compileRockMassPlan(gm.floors[0], gm)
+    const rock = plan.instances.find(r => r.role === 'structural')!
+    const { minX, minY, maxX, maxY, maxElevationMm } = rock.proxyMm
+    const center = p((minX + maxX) / 2, (minY + maxY) / 2, maxElevationMm - 1)
+    // Neither a renderer holding the original plan nor an untrusted
+    // wrapper can mutate the detached coordinates.
+    Object.assign(rock.proxyMm, { maxElevationMm: -1000000 })
+    const player = () => structuredClone(filterSceneForAudience(snapshot, 'player'))
+    const solve = vi.spyOn(rockMass, 'compileRockMassPlanSteps')
+    try {
+      const published = freezeSnapshot(prepareSpatialScene(player()))
+      const light = finishTerrain(prepareLightQuerySteps(published, undefined, gm))
+      expect(light.audience).toBe('player')
+      expect(light.solidIntervalsAt(center)).toContainEqual(expect.objectContaining({ entityId: rock.id,
+        topElevationMm: maxElevationMm }))
+      expect(solve).not.toHaveBeenCalled()
+      for (const kind of ['order', 'mask', 'cliff', 'mutable', 'document', 'wrapper']) {
+        const input = player()
+        if (kind === 'order') Object.assign(input, { floors: input.floors.toReversed() })
+        if (kind === 'mask') Object.assign(input, { privacyVolumes: [{ id: 'private', floorId: 'ground',
+          outerMm: rect(200,200,4000,4000), holesMm: [rect(300,300,3500,3500)], bottomElevationMm: 50, topElevationMm: 900 }] })
+        if (kind === 'cliff') input.floors[0].escarpments![0].stations[0].topElevationMm++
+        if (kind === 'document') {
+          Object.assign(input, { sourceId: 'other' })
+          for (const view of input.floors) view.sourceId = 'other'
+        }
+        const source = prepareSpatialScene(input)
+        solve.mockClear()
+        const projected = kind === 'mutable' ? source : freezeSnapshot(source)
+        const editor = kind === 'wrapper' ? Object.freeze({ ...gm }) : gm
+        expect(offerPublicTerrain(editor, projected), kind).toBe(false)
+        finishTerrain(prepareLightQuerySteps(projected, undefined, editor))
+        expect(solve, kind).toHaveBeenCalled()
+      }
+    } finally { solve.mockRestore() }
+  })
+
   it.each(['continuous', undefined] as const)('adds exposed slope proxies on %s terrain', terrainDomain => {
     const doc = createBlankWorld({ widthMm: 64000, heightMm: 32000 })
     const floor = doc.floors[0]
@@ -203,7 +337,16 @@ describe('solid, floating, external medium and enclosure composition', () => {
     const wall = store.addWall({ floorId: 'ground', startMm: { x: 4000, y: 0 }, endMm: { x: 4000, y: 10000 }, thicknessMm: 50 })!
     expect(store.addOpening(wall, { kind: 'door', state: 'open', centerOffsetMm: 5000, widthMm: 1600, heightMm: 2000, sillMm: 0 })).toBeTruthy()
     store.addPrivacyMask({ floorId: 'ground', polygonMm: rect(5800, 1000, 6500, 8000), bottomElevationMm: 200, topElevationMm: 24000 })
-    const query = compileSpatialQuery(project(store.getSnapshot(), true))
+    const scene = project(store.getSnapshot(), true)
+    const query = compileSpatialQuery(scene)
+    const lights = finishTerrain(prepareLightQuerySteps(scene))
+    for (const y of [2000, 4200, 5000]) for (const z of [0, 1000, 2050, 21000, 25000]) {
+      for (const end of [5200, 9000]) for (const owner of [undefined, wall]) {
+        const a = p(500, y, z), b = p(end, y, z)
+        expect(lights.blocksLight(a, b, owner)).toBe(!!query.traceSegment(a, b, 'light',
+          owner ? { excludeEntityId: owner } : undefined))
+      }
+    }
     expect(query.intersectsCapsule(p(3900, 5000, 0), capsule)).toBe(false)
     expect(query.intersectsCapsule(p(3800, 3000, 0), capsule)).toBe(true)
     expect(query.sweepCapsule(p(500, 5000, 0), p(5200, 5000, 0), capsule)).toBeUndefined()

@@ -1,3 +1,4 @@
+import type { RenderFeatures } from '@sceneweave/core'
 import type { RenderCamera } from './render-camera.js'
 import * as THREE from 'three'
 import { cloudDensity, cloudOffset, cloudSize, cloudSpanMm } from '@sceneweave/terrain'
@@ -7,16 +8,17 @@ import { resolveMood, type EnclosureV2, type EnvironmentV2, type PackRenderRecip
 import type { ThreeQuality } from './prop-adapter.js'
 import { bloomShader, gradeShader, visualShader } from './visual-shader.js'
 import { environmentSampler } from './environment-atlas.js'
-import { WarmHighlights } from './warm-highlights.js'
-import { StaticFrameCache, type StaticFramePlan } from './static-frame.js'
+import { PostProcessStack } from './post-process-stack.js'
+import type { StaticFrameCache, StaticFramePlan } from './static-frame.js'
 import { configureOptics, mediumOptics, opticalUniforms } from './medium-optics.js'
 import { configureSky, mediumSky, skyUniforms } from './medium-sky.js'
 import { MediumTransparency } from './medium-transparent.js'
 import { A4_LOOK_CALIBRATIONS, MAX_PORTAL_SLOTS, PORTAL_RECORDS_PER_SLOT,
   type A4LookCalibration, type A4WarmupJob, type PortalUniformBuffers } from './a4-contract.js'
-import { warmA4Programs } from './a4-warmup.js'
-import { aoTaps, aoWeights, DualScaleAoPass } from './dual-scale-ao.js'
+import { aoWeights } from './dual-scale-ao.js'
 import { captureIndirect, restoreDetailHooks, stageIndirectCapture } from './indirect-capture.js'
+import { planBackdropShader, PlanDepthFadePass } from './plan-depth-fade.js'
+import type { PlanSliceFrame } from './plan-view-slice.js'
 
 export function requiresMediumPass(env: EnvironmentV2, items?: readonly EnclosureV2[]) {
   return env.globalWaterLevelMm !== undefined || !!env.sky || !!env.landscape || !!items?.some(item => item.sealMedium)
@@ -117,6 +119,10 @@ const fragmentShader = /* glsl */`
   uniform float extinction;
   uniform int maxSteps;
   uniform bool vignette;
+  uniform bool colorGrading;
+  uniform bool preserveAlpha;
+  uniform bool planDepthFade;
+  uniform sampler2D planFadeMask;
   in vec2 fogUV;
   in vec3 fogRay;
   in vec3 fogOriginOffset;
@@ -128,6 +134,7 @@ const fragmentShader = /* glsl */`
   #endif
   ${visualShader}
   ${environmentSampler}
+  ${planBackdropShader}
 
   #if defined(SW_SPATIAL) && !defined(SW_NO_OCEAN)
   uniform mat4 swWorldToClip;
@@ -278,6 +285,10 @@ const fragmentShader = /* glsl */`
     return;
     #endif
     if (glow > 0.0) color.rgb += softGlow();
+    if (!sky && planDepthFade) {
+      float fade = texture(planFadeMask, fogUV).r;
+      color.rgb = swPlanBackdrop(color.rgb, scatter * 1.12, fade);
+    }
     #ifndef SW_SPATIAL
     if (warmBloom > 0.0) color.rgb += warmScatter();
     #endif
@@ -286,20 +297,21 @@ const fragmentShader = /* glsl */`
     float distanceM = z * length(fogRay);
     vec3 ray = normalize(fogRay);
     color.rgb = sky ? swDome(color.rgb, ray) : swIlluminated(color.rgb, swRayEye + ray * distanceM);
-    color.rgb = swLowClouds(color.rgb, ray, distanceM);
+    color.rgb = swLowClouds(color.rgb, ray, distanceM, color.a);
     #endif
     color.rgb = mix(color.rgb, scatter * 1.55, paintedMist(z));
     if (extinction > 0.0) color.rgb = mix(color.rgb, scatter, fogOpacity(z));
     if (sunScatter.r > 0.0) color.rgb += sunlight(z);
     #ifdef SW_SPATIAL
     SwPath path = swTransport(ray, distanceM, sky);
-    gl_FragColor = vec4(path.light + path.through * color.rgb, max(color.a, path.coverage));
+    float alpha = preserveAlpha ? 1.0 - (1.0 - color.a) * (1.0 - path.coverage) : max(color.a, path.coverage);
+    gl_FragColor = vec4(path.light + path.through * color.rgb, alpha);
     gl_FragDepth = textureLod(sceneDepth, fogUV, 0.0).r;
     #else
     vec4 portals = swPortals(eye + vec3(0.0, datum, 0.0), normalize(fogRay), 0.0, z * length(fogRay), !sky);
-    gl_FragColor = vec4(color.rgb + portals.rgb, 1.0);
+    gl_FragColor = vec4(color.rgb + portals.rgb, preserveAlpha ? color.a : 1.0);
     #include <tonemapping_fragment>
-    gl_FragColor.rgb = gradeColor(gl_FragColor.rgb);
+    if (colorGrading) gl_FragColor.rgb = gradeColor(gl_FragColor.rgb);
     if (vignette) {
       vec2 d = fogUV - 0.5;
       gl_FragColor.rgb *= 1.0 - dot(d, d) * 0.14;
@@ -316,16 +328,20 @@ const displayShader = /* glsl */ `
   uniform sampler2D composedColor;
   uniform vec3 grade;
   uniform bool vignette;
+  uniform bool colorGrading;
+  uniform bool preserveAlpha;
   in vec2 fogUV;
   out vec4 pixel;
   #define gl_FragColor pixel
   ${gradeShader}
   ${bloomShader}
   void main() {
-    gl_FragColor = vec4(texture(composedColor, fogUV).rgb, 1.0);
+    gl_FragColor = texture(composedColor, fogUV);
     if (warmBloom > 0.0) gl_FragColor.rgb += warmScatter();
+    if (preserveAlpha) gl_FragColor.rgb = gl_FragColor.a > .0001 ? gl_FragColor.rgb / gl_FragColor.a : vec3(0.0);
+    else gl_FragColor.a = 1.0;
     #include <tonemapping_fragment>
-    gl_FragColor.rgb = gradeColor(gl_FragColor.rgb);
+    if (colorGrading) gl_FragColor.rgb = gradeColor(gl_FragColor.rgb);
     if (vignette) {
       vec2 d = fogUV - .5;
       gl_FragColor.rgb *= 1.0 - dot(d,d) * .14;
@@ -341,6 +357,7 @@ const qualityBudgets = {
 
 type Visuals = ReturnType<typeof resolveVisuals>
 interface VisualFrame {
+  features?: RenderFeatures
   look?: EnvironmentV2['lookStyle']
   lookGrade?: THREE.Vector3
   interior?: boolean
@@ -372,6 +389,9 @@ interface VisualFrame {
   windowGlow?: number
   stationary?: StaticFramePlan
   reflect?: (draw: () => void, reuse: boolean) => void
+  plan?: PlanSliceFrame
+  planDepthRevision?: string
+  transparentBackground?: boolean
 }
 
 /** One capture of the filtered scene, regardless of how many effects are active. */
@@ -403,7 +423,11 @@ export class SceneVisualPass {
     lens: { value: new THREE.Vector3() },
     aspectScale: { value: new THREE.Vector2() },
     grade: { value: new THREE.Vector3() },
+    colorGrading: { value: true },
     vignette: { value: false },
+    preserveAlpha: { value: false },
+    planDepthFade: { value: false },
+    planFadeMask: { value: null as THREE.Texture | null },
     glow: { value: 0 },
     occlusionTaps: { value: 0 },
     swObscurance: { value: null as THREE.Texture | null },
@@ -442,8 +466,9 @@ export class SceneVisualPass {
     defines: { CACHE_BACKGROUND: 1 }, glslVersion: THREE.GLSL3, toneMapped: false,
     depthFunc: THREE.AlwaysDepth, depthWrite: true, blending: THREE.NoBlending,
   })
-  readonly ao = new DualScaleAoPass(this.geometry)
-  private readonly highlights = new WarmHighlights(this.geometry)
+  private readonly post = new PostProcessStack(this.geometry)
+  readonly ao = this.post.ao
+  private readonly planFade = new PlanDepthFadePass(this.geometry)
   private readonly optical = opticalUniforms()
   private readonly sky = skyUniforms()
   private readonly swWorldToClip = { value: new THREE.Matrix4() }
@@ -459,7 +484,8 @@ export class SceneVisualPass {
   private readonly displayMaterial = new THREE.ShaderMaterial({
     name: 'spatial-display', uniforms: {
       composedColor: { value: null as THREE.Texture | null },
-      grade: this.uniforms.grade, vignette: this.uniforms.vignette,
+      colorGrading: this.uniforms.colorGrading, grade: this.uniforms.grade, vignette: this.uniforms.vignette,
+      preserveAlpha: this.uniforms.preserveAlpha,
       swLookGrade: this.uniforms.swLookGrade, swShadowLift: this.uniforms.swShadowLift,
       warmBloom: this.uniforms.warmBloom, warmHighlights: this.uniforms.warmHighlights,
     },
@@ -471,9 +497,10 @@ export class SceneVisualPass {
     fragmentShader: displayShader, glslVersion: THREE.GLSL3,
     depthTest: false, depthWrite: false, blending: THREE.NoBlending,
   })
-  private readonly captureScope = {}
+  private readonly captureScope: object
+  private features?: RenderFeatures
   private readonly transparency: MediumTransparency
-  readonly cache = new StaticFrameCache(this.geometry)
+  readonly cache = this.post.cache
   private readonly camera = new THREE.Camera()
   private readonly samples: number
   private readonly hdr: boolean
@@ -494,7 +521,35 @@ export class SceneVisualPass {
     const bytes = this.hdr ? 12 : 8
     return (rt ? rt.width * rt.height * bytes * (1 + rt.samples) : 0)
       + (this.composed ? this.composed.width * this.composed.height * bytes : 0)
-      + this.highlights.bytes + this.cache.bytes + this.ao.bytes
+      + this.post.bytes + this.planFade.bytes
+  }
+
+  applyFeatures(features: RenderFeatures, medium: boolean) {
+    if (this.features === features && (medium || !this.composed)) return
+    if (this.features !== features) this.resetHistory()
+    this.features = features
+    if (!medium && this.composed) this.releaseComposed()
+  }
+
+  private releaseComposed() {
+    this.composed?.dispose()
+    this.composed = undefined
+    this.displayMaterial.uniforms.composedColor.value = null
+    this.transparency.reset(true)
+  }
+
+  releaseTargets() {
+    this.finishStaging()
+    this.resetHistory()
+    this.releaseComposed()
+    this.target?.dispose()
+    this.target = undefined
+    this.planFade.release()
+    this.uniforms.sceneColor.value = this.uniforms.sceneDepth.value = null
+    this.uniforms.planFadeMask.value = this.uniforms.sunDepth.value = null
+    this.uniforms.localMap.value = null
+    this.uniforms.sunScatter.value.setScalar(0)
+    this.swReflectScene.value = false
   }
 
   clearPortals() {
@@ -504,11 +559,9 @@ export class SceneVisualPass {
 
   resetHistory() {
     this.clearPortals()
-    this.cache.invalidate(true)
-    this.ao.release()
+    this.post.reset()
     this.aoSamples = this.uniforms.occlusionTaps.value = 0
     this.uniforms.swObscurance.value = null
-    this.highlights.release()
     this.uniforms.warmHighlights.value = null
   }
 
@@ -525,7 +578,8 @@ export class SceneVisualPass {
       color.warmth !== 0 || color.saturation !== 100 || color.contrast !== 100
   }
 
-  constructor(renderer: THREE.WebGLRenderer) {
+  constructor(renderer: THREE.WebGLRenderer, scope: object = {}) {
+    this.captureScope = scope
     const triangle = new THREE.Mesh(this.geometry, this.material)
     triangle.frustumCulled = false
     this.scene.add(triangle)
@@ -545,8 +599,7 @@ export class SceneVisualPass {
   }
 
   private warm(renderer: THREE.WebGLRenderer, jobs: A4WarmupJob[]) {
-    if (this.hdr) jobs.push(this.ao.warmup, this.highlights.warmup)
-    return warmA4Programs(renderer, jobs) ?? Promise.resolve()
+    return this.post.warm(renderer, jobs, this.hdr, this.features?.postFx)
   }
 
   prepare(renderer: THREE.WebGLRenderer) {
@@ -634,8 +687,12 @@ export class SceneVisualPass {
     const scale = Math.min(1, Math.sqrt(budget.pixels / (width * height)))
     const captureWidth = Math.max(1, Math.round(width * scale))
     const captureHeight = Math.max(1, Math.round(height * scale))
-    const spatial = frame.worldScene && frame.environment && requiresMediumPass(frame.environment, frame.enclosures)
-    const samples = !spatial && captureWidth * captureHeight <= budget.msaaPixels ? this.samples : 0
+    const faded = frame.plan?.fadedLayers ?? []
+    const features = frame.features ?? this.features
+    const useOptics = !features || features.worldMedium === 'full'
+    const spatial = frame.worldScene && frame.environment && (frame.transparentBackground ||
+      useOptics && (faded.length > 0 || requiresMediumPass(frame.environment, frame.enclosures)))
+    const samples = !spatial && !faded.length && captureWidth * captureHeight <= budget.msaaPixels ? this.samples : 0
     const type = this.hdr ? THREE.HalfFloatType : THREE.UnsignedByteType
     if (!this.target || this.target.samples !== samples) {
       this.target?.dispose()
@@ -658,16 +715,21 @@ export class SceneVisualPass {
       this.composed?.dispose()
       this.composed = undefined
       this.displayMaterial.uniforms.composedColor.value = null
-      this.transparency.reset()
+      this.transparency.reset(true)
     }
     this.uniforms.sceneColor.value = this.target.texture
     this.uniforms.sceneDepth.value = this.target.depthTexture
+    this.uniforms.preserveAlpha.value = !!frame.transparentBackground
+    this.uniforms.planDepthFade.value = false
+    this.uniforms.planFadeMask.value = null
+    if (!faded.length) this.planFade.release()
     const look = frame.look ?? frame.environment?.lookStyle
     const cal = look ? A4_LOOK_CALIBRATIONS[look] : undefined
     const weights = aoWeights(frame.grade?.ambientOcclusion ?? 0, cal, frame.interior)
     this.uniforms.swAoWeights.value.set(...weights)
     this.uniforms.swLookGrade.value.set(0, 1, 1)
-    const graded = !!cal && frame.environment?.visuals3D?.color?.enabled !== false
+    this.uniforms.colorGrading.value = features?.postFx.colorGrading !== false
+    const graded = this.uniforms.colorGrading.value && !!cal && frame.environment?.visuals3D?.color?.enabled !== false
     if (graded && frame.lookGrade) {
       const grade = this.uniforms.swLookGrade.value.copy(frame.lookGrade)
       if (frame.interior) grade.z = 1
@@ -683,9 +745,9 @@ export class SceneVisualPass {
     try {
       if (spatial && scene && frame.environment) {
         configureOptics(this.optical, frame.environment, frame.enclosures ?? [], camera, captureWidth, captureHeight,
-          frame.sun, frame.elapsed, frame.color, fog)
+          frame.sun, frame.elapsed, frame.color, fog, frame.plan?.slice.showOcean)
         this.configureMedium(this.optical.swCount.value === 0, this.optical.swOcean.value.x === 0)
-        configureSky(this.sky, frame.environment, renderer.toneMappingExposure)
+        configureSky(this.sky, frame.environment, renderer.toneMappingExposure, frame.plan?.slice.visibleLowClouds)
         const u = this.optical
         day = this.configureAtmosphere(frame, cal, graded)
         if (this.sky.swMoon.value.w > 0 && !this.sky.swSkyBody.value.x) {
@@ -698,12 +760,12 @@ export class SceneVisualPass {
         }
         if (frame.waterLight && frame.environment.globalWaterLevelMm !== undefined) u.swLight.value.copy(frame.waterLight)
         this.swWorldToClip.value.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse)
-        this.swReflectScene.value = frame.allowNeighbourSamples && !frame.fast && frame.environment.globalWaterLevelMm !== undefined
-          && (frame.budgetScale ?? 1) >= .7 && frame.quality === 'high'
+        this.swReflectScene.value = (!features || features.waterOptics === 'full') && frame.allowNeighbourSamples && !frame.fast && frame.environment.globalWaterLevelMm !== undefined
+          && (frame.budgetScale ?? 1) >= .7 && (features ? features.waterOptics === 'full' : frame.quality === 'high')
         this.optical.swQuality.value = THREE.MathUtils.clamp((frame.budgetScale ?? 1) * (frame.fast ? .5 : 1), .3, 1)
         scene.fog = null
       }
-      const draw = () => this.compose(renderer, camera, frame, drawScene, phase, width, height, captureWidth, captureHeight, steps, day)
+      const draw = () => this.compose(renderer, camera, frame, drawScene, phase, width, height, captureWidth, captureHeight, steps, day, faded)
       // Spatial water is drawn with the other transparent surfaces. Delay its
       // mirror until the main camera has populated the complete sun depth map.
       if (frame.reflect && !spatial) frame.reflect(draw, phase === 'reuse')
@@ -716,13 +778,16 @@ export class SceneVisualPass {
 
   private compose(renderer: THREE.WebGLRenderer, camera: RenderCamera, frame: VisualFrame, drawScene: () => void,
     phase: ReturnType<StaticFrameCache['step']>, width: number, height: number, captureWidth: number, captureHeight: number,
-    steps: number, day: number) {
+    steps: number, day: number, faded: PlanSliceFrame['fadedLayers']) {
     if (!this.target) return
     const original = renderer.getRenderTarget()
     const allowNeighbourSamples = frame.allowNeighbourSamples && !frame.fast
-    const taps = aoTaps(frame.quality, frame.budgetScale)
-    this.aoSamples = this.hdr && phase !== 'reuse' && allowNeighbourSamples && frame.grade?.ambientOcclusion
-      ? taps[0] + taps[1] : 0
+    const features = frame.features ?? this.features
+    const fx = features?.postFx
+    const post = this.post.plan(fx, this.hdr, allowNeighbourSamples, phase, frame.quality, frame.budgetScale,
+      frame.grade?.ambientOcclusion, (frame.light?.halo ?? 0) * (frame.windowGlow ?? 0))
+    const { taps, volume, bloom } = post
+    this.aoSamples = post.aoSamples
     const signed = this.aoSamples > 0
     const scene = frame.worldScene ?? frame.stationary?.scene
     if (phase !== 'reuse') {
@@ -741,8 +806,15 @@ export class SceneVisualPass {
         renderer.setRenderTarget(original)
       }
     }
+    if (scene && frame.plan && faded.length) {
+      const mask = this.planFade.render(renderer, camera, scene, this.target, frame.plan, faded, frame.planDepthRevision)
+      this.uniforms.planFadeMask.value = mask.texture
+      this.uniforms.planDepthFade.value = true
+      this.sceneCalls += mask.calls
+      this.sceneTriangles += mask.triangles
+    }
 
-    const portals = frame.portals
+    const portals = volume ? frame.portals : undefined
     this.clearPortals()
     if (portals?.swPortalCount) {
       const data = portals.swPortalData
@@ -760,12 +832,12 @@ export class SceneVisualPass {
     this.uniforms.eyePosition.value.y -= frame.datum
     this.uniforms.clipRange.value.set(camera.near, camera.far)
     this.uniforms.orthographic.value = camera instanceof THREE.OrthographicCamera
-    this.uniforms.vignette.value = frame.vignette === true && original === null
+    this.uniforms.vignette.value = post.grade && frame.vignette === true && original === null
     this.uniforms.mapBounds.value.set(min.x, min.z, max.x, max.z)
     if (frame.atlas) this.uniforms.localRegion.value.copy(frame.atlas.region)
     const field = frame.atlas?.field
     if (field) this.uniforms.localRelief.value.set(field.low / 1000, field.relief / 1000)
-    const box = field?.fog
+    const box = volume ? field?.fog : undefined
     const minFog = this.uniforms.mistMin.value, maxFog = this.uniforms.mistMax.value
     if (box) {
       minFog.set(box.left / 1000, box.low / 1000 - 0.65, box.top / 1000)
@@ -775,7 +847,7 @@ export class SceneVisualPass {
       maxFog.setScalar(0)
     }
     this.uniforms.localMap.value = frame.atlas?.texture ?? null
-    this.uniforms.localLamps.value = field?.light ? frame.settings.light.lamps / 100 : 0
+    this.uniforms.localLamps.value = features?.localLights !== 'off' && field?.light ? frame.settings.light.lamps / 100 : 0
     const { air, focus, color } = frame.settings
     const { wind, sun, focusDistance } = frame
     const dx = frame.elapsed * (wind ? wind.x * 0.51 / 67 : 0.0068)
@@ -785,13 +857,13 @@ export class SceneVisualPass {
     // before their frequency scaling would snap their positions mid-flight.
     this.sky.swCloudDrift.value.set(dx, dy)
     this.uniforms.scatter.value.copy(frame.color).multiplyScalar(0.69)
-    this.uniforms.extinction.value = 0.007 * air.mist * Math.sqrt(THREE.MathUtils.clamp(frame.density / 2.65, 0.38, 1.6))
+    this.uniforms.extinction.value = volume ? 0.007 * air.mist * Math.sqrt(THREE.MathUtils.clamp(frame.density / 2.65, 0.38, 1.6)) : 0
     this.uniforms.maxSteps.value = steps
     this.uniforms.aspectScale.value.set(height / width, 1)
     this.uniforms.lens.value.set(focusDistance * focus.distance / 100, focusDistance * focus.width / 100,
-      allowNeighbourSamples ? focus.blur * 0.000125 : 0)
+      post.dof ? focus.blur * 0.000125 : 0)
     this.uniforms.grade.value.set(color.warmth / 100, color.saturation / 100, color.contrast / 100)
-    this.uniforms.glow.value = allowNeighbourSamples ? color.glow / 100 : 0
+    this.uniforms.glow.value = post.glow ? color.glow / 100 : 0
     this.uniforms.prefiltered.value = false
     this.uniforms.pixelStep.value.set(1 / captureWidth, 1 / captureHeight)
     this.uniforms.viewSlope.value.set(1 / camera.projectionMatrix.elements[0], 1 / camera.projectionMatrix.elements[5])
@@ -845,17 +917,16 @@ export class SceneVisualPass {
       this.sceneTriangles += 1 + renderer.info.render.triangles
       this.uniforms.prefiltered.value = true
     }
-    const bloom = this.hdr && allowNeighbourSamples && frame.light ? frame.light.halo * (frame.windowGlow ?? 0) : 0
     this.uniforms.warmBloom.value = bloom
     this.uniforms.warmHighlights.value = null
     const reduceHighlights = (source: THREE.WebGLRenderTarget, spatial: boolean) => {
       if (bloom <= 0 || !frame.light) return
-      this.uniforms.warmHighlights.value = this.highlights.render(renderer, source, frame.light.warmTint, spatial)
+      this.uniforms.warmHighlights.value = this.post.highlights.render(renderer, source, frame.light.warmTint, spatial)
       this.sceneCalls++
       this.sceneTriangles++
     }
     this.uniforms.datum.value = frame.datum
-    const depth = renderer.shadowMap.enabled && sun.castShadow ? sun.shadow.map?.depthTexture : null
+    const depth = volume && renderer.shadowMap.enabled && sun.castShadow ? sun.shadow.map?.depthTexture : null
     const valid = phase === 'live' && sun.visible && sun.intensity > 0 && !sun.shadow.needsUpdate && !renderer.shadowMap.needsUpdate
       && (depth?.compareFunction === THREE.LessEqualCompare || depth?.compareFunction === THREE.GreaterEqualCompare)
       && sun.shadow.matrix.elements.every(Number.isFinite)
@@ -868,7 +939,7 @@ export class SceneVisualPass {
       max.y - frame.datum + Math.max(3, .12 * h), THREE.MathUtils.clamp(.65 * diagonal + .20 * focusDistance, 26, 110))
     this.uniforms.worldToSun.value.copy(sun.shadow.matrix)
     this.uniforms.cloudUV.value.w = 0
-    if (air.clouds && sun.intensity > 0) {
+    if (volume && air.clouds && sun.intensity > 0) {
       if (!this.clouds) {
         const samples = detailSamples?.clouds
         const data = samples?.length === cloudSize ** 2 ? samples : cloudDensity()
@@ -931,9 +1002,8 @@ export class SceneVisualPass {
 
   dispose(): void {
     this.finishStaging()
-    this.cache.dispose()
-    this.ao.dispose()
-    this.highlights.dispose()
+    this.post.dispose()
+    this.planFade.dispose()
     releaseMaterial(this.bakeMaterial)
     releaseMaterial(this.mediumMaterial)
     releaseMaterial(this.displayMaterial)

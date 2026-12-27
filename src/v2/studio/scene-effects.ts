@@ -1,11 +1,12 @@
-import { isFluidGuideInsideMm, resolveFluidSettings, resolveVisuals, type WeatherKind, type WorldViewV2 } from '@sceneweave/core'
+import { isFluidGuideInsideMm, isSolidPlanLayer, resolveFluidSettings, resolveVisuals, type ResolvedPlanViewSlice, type WeatherKind, type WorldViewV2 } from '@sceneweave/core'
 import { hasNonZeroHeightfield, isWindTree } from '@sceneweave/terrain'
 
 export const weatherLabels: Record<WeatherKind, string> = { clear: '晴朗', rain: '细雨', snow: '飘雪', fog: '薄雾' }
 
 /** Use the visible floor for both the editor and the export default. A catalog
  * house or a tower has an exterior before the author assigns an address. */
-export function hasPlanRoofs(view: WorldViewV2): boolean {
+export function hasPlanRoofs(view: WorldViewV2, slice?: ResolvedPlanViewSlice): boolean {
+  if (slice) return slice.layers.some(layer => isSolidPlanLayer(layer) && hasPlanRoofs(layer.view))
   const roofed = new Set(view.buildings.filter(building => building.roof.style !== 'none').map(building => building.id))
   return view.rooms.some(room => {
     if (room.storeySection?.hasRoof === false || !room.buildingId) return false

@@ -3,7 +3,7 @@ import {
   type TerrainHeightfieldV2, type WorldPointMm, type WorldViewV2,
 } from '@sceneweave/core'
 import { advance, dot, mixPoint, pointBounds, spatialIndex, unit } from './fluid-geometry.js'
-import type { GeologyV2 } from './geology.js'
+import { slopeGroundSampler, type GeologyV2 } from './geology.js'
 import { decodeHeightfieldRle } from './heightfield.js'
 import { hasSteepHeightfieldHost, SLOPE_RELIEF_MM, SLOPE_SEED, slopeRiseSquared } from './rock-mass-eligibility.js'
 import type { RockMassProtectionIndex } from './rock-mass-protection.js'
@@ -17,7 +17,8 @@ import { finishTerrain } from './steps.js'
 
 const grow = Math.tan(33 * ROCK_DEG)
 const halfWindow = 7500
-type Ground = (p: PointMm) => SolidIntervalV2 | undefined
+type Ground = (p: PointMm, normal?: boolean) =>
+  Pick<SolidIntervalV2, 'topElevationMm' | 'bottomElevationMm' | 'topNormal' | 'entityId'> | undefined
 interface Dip extends WorldPointMm {
   down: PointMm
   grade: number
@@ -28,11 +29,12 @@ function exposedGround(view: WorldViewV2, geology: GeologyV2): Ground {
   const id = view.floor.id
   const ground = new Set(view.terrainAreas.filter(a => a.floorId === id && a.kind === 'ground' && !a.townSurface
     && (view.audience !== 'player' || a.visibility === 'public') && !isLayerHidden(view.layers, a.layerId)).map(a => a.id))
-  return p => {
+  const sample = slopeGroundSampler(geology, id)
+  return (p, normal) => {
     // The highest exposed span owns the surface, even in a column with
     // tunnels or an overhang. An escarpment apron can itself be 'ground'.
-    const s = geology.terrainIntervalsAt(id, p, 'excavated').at(-1)
-    if (s?.top === 'ground' && s.topCliffId === undefined && (s.entityId === undefined || ground.has(s.entityId))) return s
+    const s = sample(p, normal)
+    if (s && (s.entityId === undefined || ground.has(s.entityId))) return s
   }
 }
 
@@ -108,7 +110,7 @@ function profile(dip: Dip, hf: TerrainHeightfieldV2, ground: Ground, floorId: Id
       // The A-D diagonals are exactly the lines x - y = k * cell.
       const step = Math.min(crossing(x, dx), crossing(y, dy), crossing(x - y, dx - dy), halfWindow - distance)
       const p = advance(dip, dip.down, sign * (distance + step))
-      const s = ground(p)
+      const s = ground(p, false)
       if (!s || (s.entityId ?? floorId) !== dip.hostId) break
       const drop = (last.elevationMm - s.topElevationMm) * sign
       if (drop < grow * step - 1e-5) break
@@ -199,7 +201,7 @@ function anchored(ground: Ground, host: Id, floorId: Id, seat: RockSeat, roll: n
   function depth(x: number, y: number, z: number) {
     const strike = u * w * x - v * h * y, rise = v * w * x + u * h * y
     const outward = co * d * z + si * rise
-    const sample = ground({ x: point.x + c * strike + s * outward, y: point.y - s * strike + c * outward })
+    const sample = ground({ x: point.x + c * strike + s * outward, y: point.y - s * strike + c * outward }, false)
     const level = point.elevationMm + co * rise - si * d * z
     if (!sample || (sample.entityId ?? floorId) !== host || level <= sample.bottomElevationMm) return NaN
     return sample.topElevationMm - level

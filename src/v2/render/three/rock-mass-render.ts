@@ -1,21 +1,22 @@
 import * as THREE from 'three'
-import { sameJsonValue, type AudienceSceneV2, type WorldViewV2 } from '@sceneweave/core'
+import { sameJsonValue, type AudienceSceneV2, type RenderFeatures, type WorldViewV2 } from '@sceneweave/core'
 import { bakeSkyVisibility, compileRockContacts, compileRockMassPlan, geologyForView, hasRockMassHosts, planEdgeEcology,
   ROCK_SHAPE_CONTRACTS, skyOccluderTriangles, usesNaturalSurfaceColor, type GeologyV2, type RockMassBoxProxyMm,
   type EdgeEcologyPlanV3, type RockMassArchetype, type RockMassInstanceV3, type RockMassPlanV3,
   type RockSurfaceMeshV3, type RockSurfaceSetV3 } from '@sceneweave/terrain'
 import { A4_INSTANCE_SKY_VIS_ATTR, A4_SKY_VIS_ATTR } from './a4-contract.js'
 import { resolveSurfaceAssetMaterial } from './architecture.js'
-import { finishBuild, type BuildSteps } from './build-steps.js'
+import { cancelBuild, fillBuildWait, finishBuild, type BuildSteps } from './build-steps.js'
 import { mountEdgeEcology, mountEdgeEcologySteps, type EdgeEcologyMountResult } from './edge-foliage.js'
 import type { SurfaceTextureMode } from './engine.js'
 import type { PackResolver } from './pack-context.js'
 import type { ThreeQuality } from './prop-adapter.js'
-import type { ResourceTracker } from './resource-tracker.js'
+import { ResourceTracker } from './resource-tracker.js'
 import { buildRockArchetypeGeometry, type RockArchetypeLod } from './rock-archetypes.js'
-import { beginRockBake, preparedRockFloor } from './rock-bake.js'
-import { attachGroundContact, attachGroundSky, bindRockContactAtlas, participatesInRockContacts, rockContactBudget } from './rock-contact-atlas.js'
+import { beginRockBake, preparedRockFloor, startLocalRockBake } from './rock-bake.js'
+import { attachGroundContact, attachGroundSky, bindRockContactAtlas, participatesInRockContacts, releaseRockContactAtlas, rockContactAtlas, rockContactBudget } from './rock-contact-atlas.js'
 import { registerRockEcologyRunoffs } from './rock-ecology.js'
+import { manageRockPbr, setManagedRockPbr, trackRockDetailTextures } from './rock-pbr.js'
 import { attachRockSurface } from './rock-surface.js'
 import { mineralSurface, registerRockFinish, resolveRockAppearance, rockFinish, rockPaint, type RockMassSurface } from './rock-finish.js'
 
@@ -104,7 +105,7 @@ export function rockSurfaceMesh(geometry: THREE.BufferGeometry, identity: Pick<R
  * are absolute. The stage's camera-relative translation is presentation only. */
 export function* bakeTerrainSkySteps(group: THREE.Group, view: WorldViewV2, scene: AudienceSceneV2 | undefined,
   geology: GeologyV2, plan: RockMassPlanV3 | undefined, quality: ThreeQuality, surfaces: readonly THREE.BufferGeometry[],
-  bake?: RockBake): BuildSteps<Map<string, number>> {
+  bake?: RockBake, defer?: (commit: () => void) => void): BuildSteps<Map<string, number>> {
   if (plan && (plan.audience !== view.audience || plan.floorId !== view.floor.id)) throw new Error('Rock sky projection mismatch')
   const instances = plan?.instances ?? []
   const count = surfaces.reduce((n, g) => n + g.getAttribute('position').count, instances.length)
@@ -158,16 +159,24 @@ export function* bakeTerrainSkySteps(group: THREE.Group, view: WorldViewV2, scen
     }
   }
   const input = { positionsMm, normals, trianglesMm, proxies }
-  const staged = bake && (yield* bake.sky(input))
+  const staged = bake && (yield* bake.sky(input, [positionsMm.buffer, normals.buffer, trianglesMm.buffer]))
+  // A failed worker or an explicit synchronous capture can interrupt a
+  // transfer. Rebuild only detached scratch data from the same projection.
+  if (!staged && !positionsMm.length) return yield* bakeTerrainSkySteps(group, view, scene, geology, plan, quality, surfaces, undefined, defer)
   const { visibility, stats } = staged ?? bakeSkyVisibility(input, { quality }, () => performance.now())
   yield
-  group.userData.swSkyVisStats = stats
-  cursor = 0
-  for (const geometry of surfaces) {
-    const end = cursor + geometry.getAttribute('position').count
-    geometry.setAttribute(A4_SKY_VIS_ATTR, new THREE.Uint8BufferAttribute(visibility.subarray(cursor, end), 1, true))
-    cursor = end
+  const commit = () => {
+    group.userData.swSkyVisStats = stats
+    let offset = 0
+    for (const geometry of surfaces) {
+      const end = offset + geometry.getAttribute('position').count
+      geometry.setAttribute(A4_SKY_VIS_ATTR, new THREE.Uint8BufferAttribute(visibility.subarray(offset, end), 1, true))
+      offset = end
+    }
   }
+  if (defer) defer(commit)
+  else commit()
+  cursor = surfaces.reduce((sum, geometry) => sum + geometry.getAttribute('position').count, 0)
   for (const instance of instances) shades.set(instance.id, visibility[cursor++])
   return shades
 }
@@ -192,10 +201,16 @@ function bindInstanceSky(mesh: THREE.InstancedMesh, instances: RockMassInstanceV
   mesh.onAfterRender = () => { geometry.setAttribute(name, first) }
 }
 
+function triangleCount(geometry: THREE.BufferGeometry) {
+  return (geometry.index?.count ?? geometry.getAttribute('position').count) / 3
+}
+
 interface RockMountOptions {
+  readonly managed?: boolean
+  readonly deferSurfaces?: (capture: (target: RockSurfaceMeshV3[]) => BuildSteps<void>) => void
   readonly beforeBind?: (surfaces: RockSurfaceSetV3) => void | BuildSteps<void>
   readonly exportStatic?: boolean
-  readonly sky?: ReadonlyMap<string, number>
+  readonly sky?: ReadonlyMap<string, number> | ((mesh: THREE.InstancedMesh, instances: RockMassInstanceV3[]) => void)
 }
 
 function* mountRockMassesSteps(group: THREE.Group, view: WorldViewV2, scene: AudienceSceneV2 | undefined, packFor: PackResolver,
@@ -265,7 +280,7 @@ function* mountRockMassesSteps(group: THREE.Group, view: WorldViewV2, scene: Aud
       }
     }
     // At the balanced budget, shadow only the boulders with a metre or more of span.
-    const castsShadow = role === 'structural' || quality === 'high' || archetype === 'talus-boulder' && Math.max(...scaleM) >= 1
+    const castsShadow = role === 'structural' || !options.managed && quality === 'high' || archetype === 'talus-boulder' && Math.max(...scaleM) >= 1
     const area = areas.get(instance.hostId)
     const authored = cliffs.get(instance.hostId)?.surfaceAssetRef || area?.surfaceAssetRef || area?.textureAssetId
     const key = JSON.stringify([archetype, role, cohort ?? (authored ? instance.hostId : area?.packId), castsShadow])
@@ -278,7 +293,7 @@ function* mountRockMassesSteps(group: THREE.Group, view: WorldViewV2, scene: Aud
   rocks.name = 'rock-masses'
   group.add(rocks)
   rocks.updateWorldMatrix(true, false)
-  const lod = quality === 'high' ? 'high' : 'low'
+  const lod = !options.managed && quality === 'high' ? 'high' : 'low'
   const geometries = new Map<string, THREE.BufferGeometry>()
   function geometryFor(archetype: RockMassArchetype, detail: RockArchetypeLod) {
     const key = archetype + '/' + detail
@@ -290,12 +305,11 @@ function* mountRockMassesSteps(group: THREE.Group, view: WorldViewV2, scene: Aud
     return geometry
   }
   function* allocateLod() {
-    const triangles = (geometry: THREE.BufferGeometry) => (geometry.index?.count ?? geometry.getAttribute('position').count) / 3
     for (const batch of batches.values()) {
       const { instances } = batch
       const { archetype } = instances[0]
       const geometry = geometryFor(archetype, lod)
-      const high = triangles(geometry)
+      const high = triangleCount(geometry)
       if (lod === 'low' || instances.length === 1 || high * instances.length <= highDetailTriangles) {
         yield { ...batch, geometry }
         continue
@@ -303,7 +317,7 @@ function* mountRockMassesSteps(group: THREE.Group, view: WorldViewV2, scene: Aud
       // Avoid submitting every bevel on dense repetitions in both passes.
       // The two LODs share their support envelope and the largest rocks keep their high detail.
       const lowGeometry = geometryFor(archetype, 'low')
-      const low = triangles(lowGeometry)
+      const low = triangleCount(lowGeometry)
       if (low >= high) {
         yield { ...batch, geometry }
         continue
@@ -337,7 +351,8 @@ function* mountRockMassesSteps(group: THREE.Group, view: WorldViewV2, scene: Aud
     yield
     const { archetype, role } = instances[0]
     const mesh = new THREE.InstancedMesh(geometry, material, instances.length)
-    if (sky) bindInstanceSky(mesh, instances, sky)
+    if (typeof sky === 'function') sky(mesh, instances)
+    else if (sky) bindInstanceSky(mesh, instances, sky)
     tracker.trackInstance(mesh)
     mesh.name = archetype
     mesh.castShadow = castsShadow
@@ -357,14 +372,32 @@ function* mountRockMassesSteps(group: THREE.Group, view: WorldViewV2, scene: Aud
     mesh.instanceColor!.needsUpdate = true
     mesh.computeBoundingSphere()
     if (role === 'structural') {
-      let indices = indexByGeometry.get(geometry)
-      if (!indices) indexByGeometry.set(geometry, indices = surfaceIndices(geometry))
-      for (let i = 0; i < instances.length; i++) {
-        if (i && !(i & 31)) yield
-        const { id, hostId, hostKind } = instances[i]
-        mesh.getMatrixAt(i, matrix)
-        meshes.push(rockSurfaceMesh(geometry, { id, hostId, hostKind }, matrix.premultiply(rocks.matrixWorld), indices))
+      if (options.managed) {
+        const pickBounds = mesh.boundingSphere
+        mesh.raycast = function (raycaster, hits) {
+          const display = this.geometry, bounds = this.boundingSphere
+          this.geometry = geometry
+          this.boundingSphere = pickBounds
+          try { THREE.InstancedMesh.prototype.raycast.call(this, raycaster, hits) }
+          finally {
+            this.geometry = display
+            this.boundingSphere = bounds
+          }
+        }
       }
+      function* capture(target: RockSurfaceMeshV3[]): BuildSteps<void> {
+        let indices = indexByGeometry.get(geometry)
+        if (!indices) indexByGeometry.set(geometry, indices = surfaceIndices(geometry))
+        for (let i = 0; i < instances.length; i++) {
+          if (i && !(i & 31)) yield
+          const { id, hostId, hostKind } = instances[i]
+          mesh.getMatrixAt(i, matrix)
+          const world = options.deferSurfaces ? matrix : matrix.premultiply(rocks.matrixWorld)
+          target.push(rockSurfaceMesh(geometry, { id, hostId, hostKind }, world, indices))
+        }
+      }
+      if (options.deferSurfaces) options.deferSurfaces(capture)
+      else yield* capture(meshes)
       mesh.userData.rockMassHosts = instances.map(({ hostKind, hostId }): RockMassHost | undefined => {
         if (hostKind === 'escarpment' || hostKind === 'talus' && cliffs.has(hostId)) return { kind: 'escarpment', id: hostId }
         if (areas.has(hostId)) return { kind: 'terrain-area', id: hostId }
@@ -431,23 +464,32 @@ interface TerrainRockOptions {
   readonly geology?: GeologyV2
   readonly plan?: RockMassPlanV3
   readonly hostSurfaces?: readonly RockSurfaceMeshV3[]
+  readonly captureHosts?: (target: RockSurfaceMeshV3[], local?: boolean) => BuildSteps<void>
+  readonly details?: TerrainRockDetails
   readonly groundContacts?: ReadonlyMap<THREE.MeshStandardMaterial, boolean>
   readonly resolveMaterial?: RockMassMaterialResolver
   readonly exportStatic?: boolean
   readonly sky?: ReadonlyMap<string, number>
+  readonly skySurfaces?: readonly THREE.BufferGeometry[]
 }
 
 /** Shared geological and sampled terrain assembly. Ground shader hooks must
  * see the same completed contact binding as the newly mounted rock batches. */
 export function* mountTerrainRocksSteps(group: THREE.Group, view: WorldViewV2, scene: AudienceSceneV2 | undefined,
   packFor: PackResolver, tracker: ResourceTracker, quality: ThreeQuality, mode: SurfaceTextureMode,
-  { geology, plan, hostSurfaces = [], groundContacts, resolveMaterial, sky, bake, exportStatic = tracker.staticScene }: TerrainRockOptions):
+  { geology, plan, hostSurfaces = [], captureHosts, groundContacts, resolveMaterial, sky, skySurfaces, bake, details,
+    exportStatic = tracker.staticScene }: TerrainRockOptions):
   BuildSteps<EdgeEcologyMountResult | undefined> {
   let ecologyPlan: ReturnType<typeof planEdgeEcology> | undefined
   const synchronous = yield
   if (!exportStatic && plan && view.audience === 'gm') {
     residentPlans.set(tracker, plan)
     tracker.onDispose(() => residentPlans.delete(tracker))
+  }
+  if (details && !exportStatic) {
+    yield* mountManagedTerrainRocks(group, view, scene, packFor, tracker, quality, mode, details,
+      { geology, plan, hostSurfaces, captureHosts, groundContacts, resolveMaterial, skySurfaces })
+    return
   }
   if (!synchronous && !exportStatic && scene) {
     bake ??= beginRockBake(view, scene, geology ?? geologyForView(view), plan, quality, tracker)
@@ -458,20 +500,30 @@ export function* mountTerrainRocksSteps(group: THREE.Group, view: WorldViewV2, s
     const ground: THREE.BufferGeometry[] = []
     for (const node of group.children) {
       if (!(node instanceof THREE.Mesh) || node.name !== 'terrain-ground') continue
-      if (!sky) ground.push(node.geometry)
+      if (!sky && !skySurfaces) ground.push(node.geometry)
       if (node.material instanceof THREE.MeshStandardMaterial) attachGroundSky(node.material, tracker)
     }
-    if (!sky && ground.length) sky = yield* bakeTerrainSkySteps(group, view, scene, geology ?? geologyForView(view), plan, quality, ground, bake)
+    if (ground.length) skySurfaces = ground
   }
-  yield* mountRockMassesSteps(group, view, scene, packFor, tracker, quality, mode, resolveMaterial, plan, {
-    exportStatic, sky,
+  // Sky visibility is a per-draw attribute, independent of every instance
+  // transform and ecology probe. Fill the worker wait with that work, then
+  // bind in draw order before exposing the completed floor to the renderer.
+  const lighting = !exportStatic && !sky && skySurfaces &&
+    bakeTerrainSkySteps(group, view, scene, geology ?? geologyForView(view), plan, quality, skySurfaces, bake)
+  const draws: { mesh: THREE.InstancedMesh; instances: RockMassInstanceV3[] }[] = []
+  const hosts = [...hostSurfaces]
+  const rocks = mountRockMassesSteps(group, view, scene, packFor, tracker, quality, mode, resolveMaterial, plan, {
+    exportStatic, sky: lighting ? (mesh, instances) => {
+      if (sky) bindInstanceSky(mesh, instances, sky)
+      else draws.push({ mesh, instances })
+    } : sky,
     *beforeBind(rockSurfaces) {
       if (exportStatic && !plan && view.floor.terrainDomain !== 'patches') return
       if (bake) yield* bake.prepare(true)
       const contacts = rockContactsForView(view, scene, quality, geology, plan)
       yield
       if (plan || view.floor.terrainDomain === 'patches') {
-        const surfaces = { ...rockSurfaces, meshes: [...hostSurfaces, ...rockSurfaces.meshes] }
+        const surfaces = { ...rockSurfaces, meshes: [...hosts, ...rockSurfaces.meshes] }
         const staged = bake && (yield* bake.ecology(surfaces))
         ecologyPlan = staged ?? planEdgeEcology({ view, scene, geology, rockPlan: plan, contacts: contacts ?? undefined, surfaces, quality })
         if (!exportStatic && scene && view.audience === 'gm') saveEcology(tracker, surfaces, ecologyPlan)
@@ -485,9 +537,269 @@ export function* mountTerrainRocksSteps(group: THREE.Group, view: WorldViewV2, s
       }
     },
   })
+  function* build(): BuildSteps<void> {
+    if (captureHosts) yield* captureHosts(hosts)
+    yield* rocks
+  }
+  const assembly = build()
+  if (lighting) {
+    sky = yield* fillBuildWait(lighting, assembly)
+    for (const { mesh, instances } of draws) bindInstanceSky(mesh, instances, sky)
+  }
+  yield* assembly
   if (!ecologyPlan) return
   if (synchronous || exportStatic) return mountEdgeEcology(group, ecologyPlan, view, tracker, quality, { exportStatic })
   return yield* mountEdgeEcologySteps(group, ecologyPlan, view, tracker, quality)
+}
+
+type TerrainRockDetailFeatures = Pick<RenderFeatures['detail'], 'rockDetail' | 'edgeFoliage'>
+
+export class TerrainRockDetails {
+  apply?: (detail: TerrainRockDetailFeatures) => void
+  work?: BuildSteps<void>
+  activeWorker = false
+  ecology?: EdgeEcologyMountResult
+
+  advance(synchronous = false) {
+    if (!this.work) return false
+    if (synchronous) {
+      finishBuild(this.work)
+      this.work = undefined
+      return false
+    }
+    const deadline = performance.now() + 4
+    do {
+      const step = this.work.next()
+      if (step.done) {
+        this.work = undefined
+        return false
+      }
+      if (step.value === 'frame') break
+    } while (performance.now() < deadline)
+    return true
+  }
+
+  cancel() {
+    if (this.work) cancelBuild(this.work)
+    this.work = undefined
+  }
+}
+
+function* mountManagedTerrainRocks(group: THREE.Group, view: WorldViewV2, scene: AudienceSceneV2 | undefined,
+  packFor: PackResolver, tracker: ResourceTracker, quality: ThreeQuality, mode: SurfaceTextureMode, details: TerrainRockDetails,
+  { geology, plan, hostSurfaces = [], captureHosts, groundContacts, resolveMaterial, skySurfaces }: TerrainRockOptions): BuildSteps<void> {
+  manageRockPbr(view, tracker)
+  const ground: THREE.BufferGeometry[] = []
+  const materials = new Set<THREE.MeshStandardMaterial>()
+  for (const node of group.children) {
+    if (!(node instanceof THREE.Mesh) || node.name !== 'terrain-ground') continue
+    ground.push(node.geometry)
+    if (node.material instanceof THREE.MeshStandardMaterial && groundContacts) {
+      attachGroundSky(node.material, tracker)
+      materials.add(node.material)
+    }
+  }
+  if (groundContacts) for (const [material, natural] of groundContacts) {
+    attachGroundContact(material, view, tracker, natural, true)
+    materials.add(material)
+  }
+  const receivers = skySurfaces ?? ground
+  const draws: { mesh: THREE.InstancedMesh; instances: RockMassInstanceV3[];
+    low: THREE.BufferGeometry; castsShadow: boolean;
+    before: THREE.InstancedMesh['onBeforeRender']; after: THREE.InstancedMesh['onAfterRender'] }[] = []
+  const captures: ((target: RockSurfaceMeshV3[]) => BuildSteps<void>)[] = []
+  const rockSurfaces = yield* mountRockMassesSteps(group, view, scene, packFor, tracker, quality, mode, resolveMaterial, plan, {
+    managed: true,
+    sky(mesh, instances) {
+      if (mesh.material instanceof THREE.MeshStandardMaterial) materials.add(mesh.material)
+      const { role, archetype, scaleM } = instances[0]
+      draws.push({ mesh, instances, low: mesh.geometry,
+        castsShadow: role === 'structural' || archetype === 'talus-boulder' && Math.max(...scaleM) >= 1,
+        before: mesh.onBeforeRender, after: mesh.onAfterRender })
+    },
+    deferSurfaces(capture) { captures.push(capture) },
+  })
+  for (const node of group.children) {
+    if (node instanceof THREE.Mesh && node.userData.rockRepeat && node.material instanceof THREE.MeshStandardMaterial)
+      materials.add(node.material)
+  }
+
+  // Surface decoration clones the ground materials after this mount. Retire
+  // programs on the actual receivers too, so a texture-array replacement
+  // cannot leave an old uniform list bound to a new shader (or vice versa).
+  const invalidateContacts = () => {
+    const receivers = new Set(materials)
+    for (const node of group.children) {
+      if (node instanceof THREE.Mesh && (node.name === 'terrain-ground' || node.userData.rockRepeat)
+        && node.material instanceof THREE.MeshStandardMaterial) receivers.add(node.material)
+    }
+    for (const material of receivers) material.dispose()
+  }
+  const hasEcology = hasEdgeEcologyHost(view)
+  const hasContacts = participatesInRockContacts(view)
+  let wanted: TerrainRockDetailFeatures | undefined
+  let installed: TerrainRockDetailFeatures | undefined
+  let ecologyOwner: ResourceTracker | undefined
+  let skyTier: TerrainRockDetailFeatures['rockDetail'] | undefined
+  let surfaces: RockSurfaceSetV3 | undefined
+  const skyGeometries = new Set<THREE.BufferGeometry>()
+  const displayedHigh = new Set<THREE.BufferGeometry>()
+  function releaseDisplay() {
+    for (const { mesh, low, castsShadow } of draws) {
+      mesh.geometry = low
+      mesh.computeBoundingSphere()
+      mesh.castShadow = castsShadow
+    }
+    for (const geometry of displayedHigh) tracker.disposeGeometry(geometry)
+    displayedHigh.clear()
+  }
+
+  function* prepareDisplay(high: Map<RockMassArchetype, THREE.BufferGeometry>) {
+    const replacements = new Map<THREE.InstancedMesh, THREE.BufferGeometry>()
+    let remaining = highDetailTriangles
+    for (const { mesh, low, instances } of draws) {
+      const archetype = instances[0].archetype
+      if (remaining <= 0 || instances.length > remaining / triangleCount(low)) continue
+      if (!high.has(archetype)) {
+        yield
+        high.set(archetype, tracker.trackGeometry(buildRockArchetypeGeometry(archetype, 'high')))
+      }
+      const detail = high.get(archetype)!
+      const cost = triangleCount(detail) * instances.length
+      if (cost > remaining || triangleCount(detail) <= triangleCount(low)) continue
+      remaining -= cost
+      replacements.set(mesh, detail)
+    }
+    return replacements
+  }
+  const clear = (removeSky = true) => {
+    details.ecology?.group?.removeFromParent()
+    details.ecology = undefined
+    ecologyOwner?.disposeAll()
+    ecologyOwner = undefined
+    if (removeSky && skyGeometries.size) {
+      if (!tracker.isDisposed()) for (const geometry of skyGeometries) {
+        // An upgraded display geometry is released as a whole on downgrade.
+        // Three releases only the attributes attached at disposal time.
+        if (displayedHigh.has(geometry)) continue
+        geometry.dispose()
+        for (const name of Object.keys(geometry.attributes)) {
+          if (name === A4_SKY_VIS_ATTR || name.startsWith(A4_INSTANCE_SKY_VIS_ATTR)) geometry.deleteAttribute(name)
+        }
+      }
+      for (const { mesh, before, after } of draws) {
+        mesh.onBeforeRender = before
+        mesh.onAfterRender = after
+      }
+      skyGeometries.clear()
+      delete group.userData.swSkyVisStats
+    }
+    if (removeSky) skyTier = undefined
+    const hadContact = releaseRockContactAtlas(view, tracker)
+    registerRockEcologyRunoffs(tracker, view, [])
+    if (installed) {
+      residentEcology.delete(tracker)
+    }
+    installed = undefined
+    return hadContact
+  }
+
+  function* build(detail: TerrainRockDetailFeatures): BuildSteps<void> {
+    const rock = detail.rockDetail !== 'basic'
+    const flora = detail.edgeFoliage && hasEcology
+    const tier = detail.rockDetail === 'full' ? 'high' : 'balanced'
+    const synchronous = yield
+    if (rock) setManagedRockPbr(view, tracker, true)
+    const bake = synchronous ? undefined : startLocalRockBake(view, scene, tier, flora)
+    details.activeWorker = !!bake
+    const candidate = flora ? new ResourceTracker() : undefined
+    const staging = new THREE.Group()
+    const high = new Map<RockMassArchetype, THREE.BufferGeometry>()
+    let commitSky: (() => void) | undefined
+    let committed = false
+    try {
+      if (bake && (hasContacts || flora)) yield* bake.prepare(true)
+      const stagedContacts = bake?.contactField()
+      const contacts = (rock || flora) && hasContacts
+        ? stagedContacts === undefined ? rockContactsForView(view, scene, tier, geology, plan) : stagedContacts
+        : null
+      yield
+      let ecologyPlan: EdgeEcologyPlanV3 | undefined
+      let ecology: EdgeEcologyMountResult | undefined
+      if (candidate) {
+        if (!surfaces) {
+          const meshes = [...hostSurfaces]
+          if (captureHosts) yield* captureHosts(meshes, true)
+          for (const capture of captures) yield* capture(meshes)
+          surfaces = { ...rockSurfaces, meshes }
+        }
+        const staged = bake && (yield* bake.ecology({ ...surfaces, quality: tier }))
+        ecologyPlan = staged ?? planEdgeEcology({ view, scene, geology, rockPlan: plan,
+          contacts: contacts ?? undefined, surfaces, quality: tier })
+        yield
+        ecology = yield* mountEdgeEcologySteps(staging, ecologyPlan, view, candidate, tier, { frameTracker: tracker })
+      }
+      const updateSky = skyTier !== detail.rockDetail
+      const replacements = updateSky && tier === 'high' ? yield* prepareDisplay(high) : undefined
+      const sky = rock && updateSky && (yield* bakeTerrainSkySteps(group, view, scene, geology ?? geologyForView(view),
+        plan, tier, receivers, bake, commit => { commitSky = commit }))
+      if (tracker.isDisposed() || wanted !== detail) return
+      const hadContact = clear(updateSky)
+      if (updateSky && displayedHigh.size) releaseDisplay()
+      if (replacements) for (const [mesh, geometry] of replacements) {
+        mesh.geometry = geometry
+        // The two forms share the placement envelope. Recompute the sphere
+        // for the renderer without changing the canonical picking surface.
+        mesh.boundingSphere = null
+        mesh.computeBoundingSphere()
+        displayedHigh.add(geometry)
+      }
+      commitSky?.()
+      if (sky) {
+        skyTier = detail.rockDetail
+        for (const geometry of receivers) if (geometry.hasAttribute(A4_SKY_VIS_ATTR)) skyGeometries.add(geometry)
+        for (const { mesh, instances } of draws) {
+          bindInstanceSky(mesh, instances, sky)
+          skyGeometries.add(mesh.geometry)
+        }
+      }
+      if (ecologyPlan && surfaces) {
+        if (scene && view.audience === 'gm') saveEcology(tracker, { ...surfaces, quality: tier }, ecologyPlan)
+        registerRockEcologyRunoffs(tracker, view, ecologyPlan.sprayRunoffs?.length
+          ? [...ecologyPlan.runoffs, ...ecologyPlan.sprayRunoffs] : ecologyPlan.runoffs, scene)
+      }
+      if (rock) bindRockContactAtlas(view, tracker, tier, scene, geology, plan, contacts)
+      if (ecology?.group) group.add(ecology.group)
+      ecologyOwner = candidate
+      if (candidate) trackRockDetailTextures(tracker, candidate)
+      details.ecology = ecology
+      installed = detail
+      committed = true
+      if (hadContact || rockContactAtlas(view, tracker)) invalidateContacts()
+    } finally {
+      bake?.stop()
+      details.activeWorker = false
+      for (const geometry of high.values()) if (!displayedHigh.has(geometry)) tracker.disposeGeometry(geometry)
+      if (!committed) candidate?.disposeAll()
+    }
+  }
+
+  const rank = { basic: 0, standard: 1, full: 2 }
+  details.apply = (detail) => {
+    if (tracker.isDisposed() || wanted?.rockDetail === detail.rockDetail && wanted.edgeFoliage === detail.edgeFoliage) return
+    wanted = detail
+    details.cancel()
+    if (installed && (rank[detail.rockDetail] < rank[installed.rockDetail] || installed.edgeFoliage && !detail.edgeFoliage)) {
+      if (clear(detail.rockDetail !== installed.rockDetail)) invalidateContacts()
+    }
+    if (detail.rockDetail !== 'full' && displayedHigh.size) releaseDisplay()
+    for (const { mesh, castsShadow } of draws) mesh.castShadow = castsShadow || detail.rockDetail === 'full'
+    if (!detail.edgeFoliage) surfaces = undefined
+    if (detail.rockDetail === 'basic') setManagedRockPbr(view, tracker, false)
+    if (detail.rockDetail !== 'basic' && (receivers.length || draws.length || hasContacts) || detail.edgeFoliage && hasEcology)
+      details.work = build(detail)
+  }
+  tracker.onDispose(() => { details.cancel(); clear() })
 }
 
 export function mountTerrainRocks(...args: Parameters<typeof mountTerrainRocksSteps>) {

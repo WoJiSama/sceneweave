@@ -2,6 +2,8 @@ export * from './a4-types.js'
 export * from './sky-visibility.js'
 export * from './portal-apertures.js'
 export * from './geology.js'
+export { bytesPerFacet, packTile, restoreTile, tileTransferBudget, type PackedTile } from './geology-transfer.js'
+export { createGroundTransfer, restoreGroundRuns, type GroundRuns } from './ground-transfer.js'
 export * from './rock-mass-types.js'
 export * from './rock-shape-contract.js'
 export * from './rock-contacts.js'
@@ -15,6 +17,7 @@ export { rockVertexIndex, rockEdgeIndex, unpairedRockEdges } from './excavation-
 export { resolveWalkArrival } from './walk-arrival.js'
 export * from './spills.js'
 export { excavationWallSegments } from './excavation-section.js'
+export * from './plan-section.js'
 export {
   applyTerrainBrush, createEmptyHeightfield, decodeHeightfieldRle, encodeHeightfieldRle, hasNonZeroHeightfield,
   heightfieldFromGrayscale, sampleHeightfieldMm, sampleHeightfieldNormal, type TerrainBrushMode, type TerrainBrushStroke,
@@ -25,7 +28,7 @@ export { createRoofShelter, type RoofDeck, type RoofShelter } from './roof-shelt
 export { projectRoadEndsMm, roadEdgeWidthMm, roadEndFootprintsMm, roadEndSectionsMm, roadLandingsMm, type RoadJoinMm } from './road-ends.js'
 export { townPavingMm } from './town-paving.js'
 export { resolveFluidSettings } from '@sceneweave/core'
-export { createFluidField, createFluidProfile, getFluidSurfaceElevationMm, type EffectiveFluidBank,
+export { createFluidField, createFluidProfile, fluidContactMarginMm, getFluidSurfaceElevationMm, type EffectiveFluidBank,
   type FluidBoundaryKind, type FluidBoundarySegment, type FluidField, type FluidFieldOptions, type FluidProfile, type FluidSample } from './fluid.js'
 export { fluidBankOverrideSegments, paintFluidBankOverride } from './fluid-bank.js'
 export { fluidHeightSampler, type FluidHeightSampler } from './fluid-bed.js'
@@ -37,7 +40,7 @@ export { lightReach } from './light-reach.js'
 export { daylightTime, mapClock, timeAnchors, windowLights } from './clock.js'
 export { collectSupportDiagnostics, evaluateEntitySupport, resolveSupportPlacement, resolveSupportPlane, supportDiagnosticSteps,
   type SupportDiagnostic, type SupportEntity, type SupportEvaluation, type SupportPlaneOptions } from './support-plane.js'
-export { createSupportEditPolicy, NO_SUPPORT_PLANE } from './support-edit.js'
+export { createPlacementSupport, createSupportEditPolicy, editorSupportScene, NO_SUPPORT_PLANE } from './support-edit.js'
 export { cloudDensity, cloudOffset, cloudSize, cloudSpanMm, mapLight } from './sky.js'
 export { rainField, rainFieldSteps, remainingFilm, sameRainField } from './rain-film.js'
 export { naturalNoise } from './natural-noise.js'

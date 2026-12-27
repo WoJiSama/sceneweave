@@ -29,8 +29,12 @@ export function outdoorFilm(view: WorldViewV2, terrain: THREE.Group, tracker: Re
     for (const m of Array.isArray(node.material) ? node.material : [node.material]) {
       if (!(m instanceof THREE.MeshStandardMaterial) || seen.has(m)) continue
       seen.add(m)
-      const original = m.onBeforeCompile, variant = m.customProgramCacheKey()
-      m.customProgramCacheKey = () => variant + '-rain'
+      // The contact atlas can arrive after the rain hook. A frozen key lets
+      // floors with and without the sampler2DArray share an incompatible
+      // program. Only Three's default key reads the current compile hook.
+      const original = m.onBeforeCompile, previousKey = m.customProgramCacheKey
+      const base = previousKey === THREE.Material.prototype.customProgramCacheKey ? original.toString() : undefined
+      m.customProgramCacheKey = () => (base ?? previousKey.call(m)) + '-rain'
       m.onBeforeCompile = (shader, renderer) => {
         original.call(m, shader, renderer)
         Object.assign(shader.uniforms, volumes, { rainAtlas, filmRegion: { value: region }, filmAmount: amount })

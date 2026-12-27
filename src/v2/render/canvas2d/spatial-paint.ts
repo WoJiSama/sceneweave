@@ -1,6 +1,6 @@
-import { escarpmentTrace, type BoundsMm, type EnclosureV2, type PointMm, type WorldViewV2 } from '@sceneweave/core'
+import { escarpmentTrace, polygonAreaMm2, type BoundsMm, type EnclosureV2, type Id, type PointMm, type WorldViewV2 } from '@sceneweave/core'
 import { excavationWallSegments, geologyForView } from '@sceneweave/terrain'
-import type { PlanGroundResult } from './plan-ground.js'
+import { needsSlice, type PlanGroundResult, type PlanSections } from './plan-ground.js'
 
 type Context = CanvasRenderingContext2D
 function ring(ctx: Context, points: readonly PointMm[]) {
@@ -44,10 +44,11 @@ function excludeDryInteriors(ctx: Context, view: WorldViewV2, visible: BoundsMm,
   }
 }
 
-function drawOcean(ctx: Context, view: WorldViewV2, visible: BoundsMm, prepared?: PlanGroundResult) {
+function drawOcean(ctx: Context, view: WorldViewV2, visible: BoundsMm, prepared?: PlanGroundResult, sliced?: SlicedGround2D) {
   const level = view.environment.globalWaterLevelMm
   if (level === undefined) return
-  const cuts = view.excavations?.filter(item => item.floorId === view.floor.id && item.bottomElevationMm < level)
+  const cuts = view.excavations?.filter(item => item.floorId === view.floor.id && item.bottomElevationMm < level
+    && (!sliced || sliced.cutIds.has(item.id)))
   const patches = view.floor.terrainDomain === 'patches'
   const relief = view.floor.heightfield || view.floor.surfaceHostFloorId || patches || view.escarpments?.length
     || view.terrainAreas.some(area => area.elevationMm !== view.floor.elevationMm)
@@ -57,7 +58,7 @@ function drawOcean(ctx: Context, view: WorldViewV2, visible: BoundsMm, prepared?
     Math.max(0, level - height) / (view.environment.underwater?.depthFadeMm ?? 30000) * .14)
   ctx.save()
   ctx.fillStyle = view.environment.underwater?.shallowColor ?? '#63d8da'
-  if (relief || view.floor.elevationMm < level) {
+  if ((!sliced || view.floor.terrainDomain !== 'none') && (relief || view.floor.elevationMm < level)) {
     ctx.save()
     ctx.globalAlpha = opacity(view.floor.elevationMm)
     excludeDryInteriors(ctx, view, visible, view.floor.elevationMm)
@@ -74,7 +75,7 @@ function drawOcean(ctx: Context, view: WorldViewV2, visible: BoundsMm, prepared?
     // and submerged lowlands even when the nominal floor datum is above water.
     ctx.beginPath()
     ctx.rect(x, y, width, height)
-    if (relief) {
+    if (relief && (prepared || needsSlice(view))) {
       const host = view.floor.surfaceHostFloorId ?? view.floor.id
       for (const polygon of prepared?.ocean ?? geologyForView(view).solidSlice(host, level, 'surface')) {
         for (const outline of polygon) {
@@ -110,13 +111,22 @@ function drawOcean(ctx: Context, view: WorldViewV2, visible: BoundsMm, prepared?
   ctx.restore()
 }
 
+export interface SlicedGround2D {
+  showOcean: boolean
+  cutIds: ReadonlySet<Id>
+  sections: PlanSections
+  prepared?: PlanGroundResult | null
+}
+
 /** Draw below furniture, buildings, labels and the final opaque privacy pass. */
 export function drawSpatialGround(ctx: Context, view: WorldViewV2, visible: BoundsMm, pixel: number, color: boolean,
-  prepared?: PlanGroundResult | null) {
-  if (!view.excavations?.length && !view.escarpments?.length && !view.spatialReferences?.length && view.environment.globalWaterLevelMm === undefined) return
+  prepared?: PlanGroundResult | null, sliced?: SlicedGround2D) {
+  if (!sliced?.sections.length && !view.excavations?.length && !view.escarpments?.length
+    && !view.spatialReferences?.length && view.environment.globalWaterLevelMm === undefined) return
   ctx.save()
   for (const cut of view.excavations ?? []) {
     if (cut.floorId !== view.floor.id) continue
+    if (sliced && !sliced.cutIds.has(cut.id)) continue
     ctx.beginPath()
     ring(ctx, cut.polygonMm)
     ctx.fillStyle = color ? '#f1dfc6' : '#ffffff'
@@ -129,7 +139,12 @@ export function drawSpatialGround(ctx: Context, view: WorldViewV2, visible: Boun
     }
   }
   ctx.globalAlpha = 1
-  if (color && prepared !== null) drawOcean(ctx, view, visible, prepared)
+  if (color && prepared !== null && (!sliced || sliced.showOcean)) drawOcean(ctx, view, visible, prepared, sliced)
+  if (sliced) {
+    drawHostSections(ctx, sliced.sections, view.boundsMm, pixel, color)
+    ctx.restore()
+    return
+  }
   for (const cliff of view.escarpments ?? []) {
     const outline = escarpmentTrace(cliff)
     ctx.strokeStyle = color ? '#634635' : '#272522'
@@ -171,6 +186,38 @@ export function drawSpatialGround(ctx: Context, view: WorldViewV2, visible: Boun
     }
   }
   ctx.restore()
+}
+
+function drawHostSections(ctx: Context, sections: PlanSections, bounds: BoundsMm, pixel: number, color: boolean) {
+  for (const section of sections) {
+    if (!section.segments.length) continue
+    const area = section.polygons.reduce((sum, outlines) => sum + outlines.reduce((value, outline, i) =>
+      value + Math.abs(polygonAreaMm2(outline)) * (i ? -1 : 1), 0), 0)
+    ctx.save()
+    if (area < bounds.width * bounds.height * .78) {
+      ctx.beginPath()
+      for (const outlines of section.polygons) for (const outline of outlines) ring(ctx, outline)
+      ctx.fillStyle = color ? 'rgba(94, 70, 53, .17)' : 'rgba(54, 55, 57, .1)'
+      ctx.fill('evenodd')
+    }
+    ctx.beginPath()
+    for (const [a, b] of section.segments) {
+      ctx.moveTo(a.x, a.y)
+      ctx.lineTo(b.x, b.y)
+    }
+    ctx.lineCap = 'round'
+    ctx.lineJoin = 'round'
+    ctx.strokeStyle = color ? 'rgba(102, 80, 63, .16)' : 'rgba(55, 55, 57, .13)'
+    ctx.lineWidth = Math.max(200, pixel * 8)
+    ctx.stroke()
+    ctx.strokeStyle = color ? '#6c5847' : '#464646'
+    ctx.lineWidth = Math.max(90, pixel * 2.4)
+    ctx.stroke()
+    ctx.strokeStyle = color ? '#c7a582' : '#d5d5d4'
+    ctx.lineWidth = Math.max(40, pixel * .8)
+    ctx.stroke()
+    ctx.restore()
+  }
 }
 
 export function drawEnclosures2D(ctx: Context, view: WorldViewV2, pixel: number, ink: boolean, selected: ReadonlySet<string>) {

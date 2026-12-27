@@ -1,14 +1,15 @@
 import clipping from 'polygon-clipping'
 import * as THREE from 'three'
-import { resolveFluidSettings, type PathV2, type TerrainAreaV2, type WorldViewV2 } from '@sceneweave/core'
+import { resolveFluidSettings, type EnclosureV2, type PathV2, type RenderFeatures, type TerrainAreaV2, type WorldViewV2 } from '@sceneweave/core'
 import { createFluidField, fluidHeightSampler, geologyForView, getFluidSurfaceElevationMm, hasSpatialGround,
-  type FluidField, type FluidHeightSampler } from '@sceneweave/terrain'
+  type FluidField, type FluidHeightSampler, type FluidProfile, type FluidSample } from '@sceneweave/terrain'
 import { addMesh, footprintRing, meshGeometry, openRing } from './architecture.js'
 import type { PlanRing, ThreeThemePack } from './architecture.js'
-import { addFluidBed, addFluidCliffs, sampleFluidOpening, type FluidGroundGrid } from './fluid-bed.js'
+import { addFluidBed, addFluidCliffs, captureFluidGeometry, restoreFluidGeometry, sampleFluidOpening, shoreInputs, type FluidGroundGrid } from './fluid-bed.js'
 import { hullSection, makeHull } from './enclosure-geometry.js'
-import { FluidMeshCache } from './fluid-mesh-cache.js'
+import { FluidMeshCache, type FluidSurfaceCache } from './fluid-mesh-cache.js'
 import { setGeometryBounds } from './geometry-bounds.js'
+import { prepareBuild } from './build-steps.js'
 import { addFluidDecorations } from './fluid-decorations.js'
 import { createFluidRenderState, fluidPalette, setUpFluidSurface, type FluidDebugView } from './fluid-material.js'
 import type { ThreeQuality } from './prop-adapter.js'
@@ -17,6 +18,61 @@ import type { PackResolver } from './pack-context.js'
 
 interface FluidRegion { area: TerrainAreaV2; ring: PlanRing }
 interface VisibleFluidRegion { area: TerrainAreaV2; polygons: PlanRing[][] }
+
+function* surfaceMesh(
+  geometry: { points: PlanRing; indices: number[] }, samples: readonly FluidSample[], profile: FluidProfile, level: number,
+  bedY: ArrayLike<number>, palette: ReturnType<typeof fluidPalette>, origin: { x: number; y: number }, cache?: FluidSurfaceCache,
+) {
+  const { liquid } = profile.settings
+  const { x: originX, y: originZ } = origin
+  const key = cache && JSON.stringify([level, liquid, originX, originZ, profile.hasReliableFlow,
+    palette.shallow.toArray(), palette.deep.toArray()])
+  const previous = cache?.previous
+  if (previous && previous.key === key && previous.heights.every((h, i) => Object.is(h, bedY[i]))) {
+    return restoreFluidGeometry(previous.geometry, true)
+  }
+
+  const positions = new Float32Array(3 * samples.length), uvs = new Float32Array(2 * samples.length)
+  const colors = new Float32Array(3 * samples.length)
+  const control = new Float32Array(4 * samples.length), flow = new Float32Array(4 * samples.length)
+  const tint = new THREE.Color()
+  for (let i = 0; i < geometry.points.length; i++) {
+    if (i && i % 1024 === 0) yield
+    const [x, z] = geometry.points[i]
+    const sample = samples[i], depth = Math.max(0, level - bedY[i])
+    positions[i * 3] = x
+    positions[i * 3 + 1] = level
+    positions[i * 3 + 2] = z
+    uvs[i * 2] = profile.hasReliableFlow ? sample.alongMm / 1000 : x - originX / 1000
+    uvs[i * 2 + 1] = profile.hasReliableFlow ? sample.acrossMm / 1000 : z - originZ / 1000
+    const distance = Math.min(100, sample.distanceToBankMm / 1000)
+    const shoreFoam = sample.bank === 'open' ? 0 : sample.bank === 'sand' ? 0.23 : sample.bank === 'soil' ? 0.58 : 0.92
+    const slot = i * 4
+    control[slot] = depth
+    control[slot + 1] = sample.speedMmPerSec / 1000
+    control[slot + 2] = distance
+    control[slot + 3] = shoreFoam
+    flow[slot] = sample.flow.x
+    flow[slot + 1] = sample.flow.y
+    flow[slot + 2] = sample.obstacle01
+    flow[slot + 3] = sample.wake01
+    const colorDepth = THREE.MathUtils.smoothstep(depth, 0.02, liquid === 'lava' ? 0.22 : 0.47)
+    tint.copy(palette.shallow).lerp(palette.deep, colorDepth)
+    tint.toArray(colors, i * 3)
+  }
+  yield
+  const surface = meshGeometry(positions, uvs, geometry.indices, true)
+  if (!surface.index!.count) return surface
+  surface.setAttribute('color', new THREE.BufferAttribute(colors, 3))
+  setGeometryBounds(surface, positions)
+  surface.setAttribute('fluidControl', new THREE.BufferAttribute(control, 4))
+  surface.setAttribute('fluidFlow', new THREE.BufferAttribute(flow, 4))
+  if (cache && key) {
+    const geometry = captureFluidGeometry(surface)
+    if (geometry) cache.previous = { key, heights: new Float64Array(bedY), geometry }
+  }
+  return surface
+}
 
 function* sampleBed(points: PlanRing, height: (x: number, z: number) => number) {
   const bed = new Float64Array(points.length)
@@ -79,7 +135,7 @@ function fluidRegions(field: FluidField, regions: FluidRegion[]): VisibleFluidRe
 export function createFluidRendering(
   view: WorldViewV2, regions: FluidRegion[], pack: ThreeThemePack, tracker: ResourceTracker, quality: ThreeQuality,
   rawGroundHeight: (x: number, z: number, path: PathV2) => number | undefined, cache?: FluidMeshCache, resolvePack?: PackResolver,
-  staticExport = false,
+  staticExport = false, features?: RenderFeatures,
 ) {
   const field = regions.length ? createFluidField(view, { bridgeGroundHeightMm: ({ x, y }, path) => {
     const ground = rawGroundHeight(x / 1000, y / 1000, path)
@@ -107,18 +163,87 @@ export function createFluidRendering(
     }) : []
   }
   const meshes = cache ?? new FluidMeshCache()
-  cache?.begin(view, new Set(bodies.map(({ area }) => area.id)))
+  const generation = cache?.begin(view, new Set(bodies.map(({ area }) => area.id)))
   const state = bodies.length ? createFluidRenderState() : undefined
   const surfaces: THREE.Mesh[] = []
-  const decorations: THREE.Group[] = []
-  const fineDetails: ((fraction: number) => void)[] = []
+  type DecorationMode = RenderFeatures['detail']['waterDecorations']
+  type Decoration = ReturnType<typeof addFluidDecorations> extends Generator<void, infer Result> ? Result : never
+  type SurfaceOptics = ReturnType<typeof setUpFluidSurface>
+  const optics: SurfaceOptics[] = []
+  const decorations: {
+    build: (mode: Exclude<DecorationMode, 'off'>) => ReturnType<typeof addFluidDecorations>
+    buildMode?: DecorationMode
+    current?: Decoration
+    attach: (decoration: Decoration) => void
+    parent: THREE.Group
+  }[] = []
+  let decorationMode: DecorationMode = staticExport ? 'full' : features?.detail.waterDecorations ?? (quality === 'high' ? 'full' : 'reduced')
+  let decorationJob: AbortController | undefined
+  let showDecorations = true
+  let fraction = 1
+  let samplingAllowed = !view.privacyMasks.length && !view.privacyVolumes?.length
+  let waterOptics = features?.waterOptics ?? (quality === 'high' ? 'full' : 'flat')
+  tracker.onDispose(() => {
+    decorationJob?.abort()
+    decorationJob = undefined
+  })
+  if (features?.worldMedium === 'simple') state?.setOcean(view.enclosures, view.environment.globalWaterLevelMm)
+
+  function applyDecorationVisibility() {
+    const visible = decorationMode !== 'off' && showDecorations
+    state?.setDecorations(visible)
+    for (const { current } of decorations) if (current) current.group.visible = visible
+  }
+
+  function refreshDecorations() {
+    decorationJob?.abort()
+    decorationJob = undefined
+    applyDecorationVisibility()
+    if (decorationMode === 'off') {
+      for (const entry of decorations) {
+        const current = entry.current?.group
+        if (!current) continue
+        current.removeFromParent()
+        tracker.disposeDetached([current], entry.parent)
+        entry.current = undefined
+        entry.buildMode = undefined
+      }
+      return
+    }
+    if (!decorations.length || tracker.isDisposed()) return
+    const controller = new AbortController()
+    decorationJob = controller
+    const mode = decorationMode
+    function* work() {
+      for (const entry of decorations) {
+        if (controller.signal.aborted) return
+        if (entry.buildMode === mode) continue
+        const next = yield* entry.build(mode)
+        if (controller.signal.aborted) return
+        const old = entry.current?.group
+        entry.attach(next)
+        entry.buildMode = mode
+        if (old) {
+          old.removeFromParent()
+          tracker.disposeDetached([old], entry.parent)
+        }
+        yield
+      }
+    }
+    const task = prepareBuild(work(), controller.signal).catch(error => {
+      if (!controller.signal.aborted) console.error(error)
+    }).finally(() => {
+      if (decorationJob === controller) decorationJob = undefined
+    })
+    tracker.trackModel(task)
+  }
   const openings: ReturnType<typeof sampleFluidOpening>[] = []
   const bedHeights = new Map<string, FluidHeightSampler>()
   const supportedSources = new Set(view.derivedRelations?.waterfronts?.flatMap(pier => pier.supports.map(part => part.waterSourceId)))
-  let hasRefraction = false
   let shelter: ReturnType<typeof shelteredWater> | undefined
 
-  function* mount(parent: THREE.Group, groundHeight: (x: number, z: number) => number, grid?: FluidGroundGrid, shoreHeight = groundHeight) {
+  function* mount(parent: THREE.Group, groundHeight: (x: number, z: number) => number, grid?: FluidGroundGrid, shoreHeight = groundHeight,
+    sampledLand?: TerrainAreaV2[]) {
     if (!state || !field) return
     const budgetFactor = Math.max(0.09, Math.min(1, 6 / bodies.length))
     for (const { area, polygons } of bodies) {
@@ -129,7 +254,8 @@ export function createFluidRendering(
       group.userData.terrainId = profile.area.id
       const ocean = view.environment.globalWaterLevelMm
       const submerged = profile.settings.liquid === 'water' && ocean !== undefined && profile.surfaceElevationMm <= ocean
-      let { geometry, samples, sampleDecoration, sampleShore, bed, flow: flowCache } = yield* meshes.mesh(profile, polygons, quality, budgetFactor)
+      let { geometry, samples, sampleDecoration, sampleShore, bed, decorations: decorationCache, surface: surfaceCache } =
+        yield* meshes.mesh(profile, polygons, quality, budgetFactor, generation)
       if (!geometry.indices.length) continue
       yield
       const height = fluidHeightSampler(profile, shoreHeight, sampleShore)
@@ -139,16 +265,18 @@ export function createFluidRendering(
       // Carved and suspended land already contains a solid bed, including
       // its cut openings. A second bed could protrude into a tunnel or sky.
       const integral = geologicalBed && !view.excavations?.some(cut => cut.id === area.spaceId)
+      const shore = sampledLand && !geologicalBed && bed && bodies.length <= 6 ? shoreInputs(view, sampledLand, profile) : undefined
       let bedY = integral ? yield* sampleBed(geometry.points, groundHeight)
-        : addFluidBed(group, profile, geometry, samples, height, sourcePack, tracker, bed)
+        : addFluidBed(group, profile, geometry, samples, height, sourcePack, tracker, bed, shore)
       yield
-      if (!integral) addFluidCliffs(group, profile, geometry, height, groundHeight, sourcePack, tracker, grid, shoreHeight)
+      if (!integral) addFluidCliffs(group, profile, geometry, height, groundHeight, sourcePack, tracker, grid, shoreHeight,
+        field.areas.length === 1 ? bed : undefined, shore)
       if (profile.boundaries.some(boundary => boundary.kind === 'open')) openings.push(sampleFluidOpening(profile, height))
       yield
       if (staticExport && submerged) {
         const visible = (shelter ??= shelteredWater(view))(profile.surfaceElevationMm, polygons)
         if (visible.length) {
-          const clipped = yield* meshes.mesh(profile, visible, quality, budgetFactor)
+          const clipped = yield* meshes.mesh(profile, visible, quality, budgetFactor, generation)
           geometry = clipped.geometry
           samples = clipped.samples
           bedY = yield* sampleBed(geometry.points, integral ? groundHeight : (x, z) => height.heightAt(x, z))
@@ -158,55 +286,17 @@ export function createFluidRendering(
           continue
         }
       }
-      const attachment = view.floor.terrainDomain === 'patches' || staticExport && submerged
-        ? { group: new THREE.Group(), flow: () => new Float32Array(3 * samples.length), setDetail: () => {} }
-        : yield* addFluidDecorations(group, profile, height, groundHeight, sourcePack, quality, budgetFactor, sampleDecoration)
-      yield
-      if (attachment.group.children.length) decorations.push(attachment.group)
-      const positions = new Float32Array(3 * samples.length), uvs = new Float32Array(2 * samples.length)
-      const colors = new Float32Array(3 * samples.length)
-      const control = new Float32Array(4 * samples.length), flow = new Float32Array(4 * samples.length)
-      const decorationFlow = attachment.flow(geometry.points, samples, flowCache)
-      const tint = new THREE.Color()
       const { liquid, opacity } = profile.settings
       // A still surface uses one phase origin across every visible source in the view.
-      const { x: originX, y: originZ } = effective ? view.boundsMm : profile.boundsMm
-      for (let i = 0; i < geometry.points.length; i++) {
-        if (i && i % 1024 === 0) yield
-        const [x, z] = geometry.points[i]
-        const sample = samples[i], depth = Math.max(0, height.level - bedY[i])
-        positions[i * 3] = x
-        positions[i * 3 + 1] = height.level
-        positions[i * 3 + 2] = z
-        uvs[i * 2] = profile.hasReliableFlow ? sample.alongMm / 1000 : x - originX / 1000
-        uvs[i * 2 + 1] = profile.hasReliableFlow ? sample.acrossMm / 1000 : z - originZ / 1000
-        const distance = Math.min(100, sample.distanceToBankMm / 1000)
-        const shoreFoam = sample.bank === 'open' ? 0 : sample.bank === 'sand' ? 0.23 : sample.bank === 'soil' ? 0.58 : 0.92
-        const slot = i * 4
-        control[slot] = depth
-        control[slot + 1] = sample.speedMmPerSec / 1000
-        control[slot + 2] = distance
-        control[slot + 3] = shoreFoam
-        flow[slot] = sample.flow.x
-        flow[slot + 1] = sample.flow.y
-        flow[slot + 2] = sample.obstacle01
-        flow[slot + 3] = sample.wake01
-        const colorDepth = THREE.MathUtils.smoothstep(depth, 0.02, liquid === 'lava' ? 0.22 : 0.47)
-        tint.copy(palette.shallow).lerp(palette.deep, colorDepth)
-        tint.toArray(colors, i * 3)
-      }
-      yield
-      const surface = meshGeometry(positions, uvs, geometry.indices, true)
+      const surface = yield* surfaceMesh(geometry, samples, profile, height.level, bedY, palette,
+        effective ? view.boundsMm : profile.boundsMm, staticExport ? undefined : surfaceCache)
       if (!surface.index!.count) {
         surface.dispose()
         tracker.trackObject(group)
         continue
       }
-      surface.setAttribute('color', new THREE.BufferAttribute(colors, 3))
-      setGeometryBounds(surface, positions)
-      surface.setAttribute('fluidControl', new THREE.BufferAttribute(control, 4))
-      surface.setAttribute('fluidFlow', new THREE.BufferAttribute(flow, 4))
-      surface.setAttribute('fluidDecorationFlow', new THREE.Float32BufferAttribute(decorationFlow, 3))
+      // Exposed stones can change with dry contacts alone, independently of the water field.
+      surface.setAttribute('fluidDecorationFlow', new THREE.Float32BufferAttribute(new Float32Array(3 * samples.length), 3))
       const material = new THREE.MeshStandardMaterial({
         color: 0xffffff, vertexColors: true, roughness: liquid === 'lava' ? 0.62 : liquid === 'coolant' ? 0.26 : 0.37,
         transparent: liquid !== 'lava', opacity: liquid === 'lava' ? 1 : opacity, depthWrite: liquid === 'lava',
@@ -217,14 +307,35 @@ export function createFluidRendering(
       // Reuse the resolved shoreline, including islands and higher-priority
       // cuts. A winding river's bounding rectangle is mostly dry land.
       if (!staticExport) mesh.userData.fluidOutline = polygons
-      if (liquid === 'water' && ocean !== undefined && !staticExport) material.userData.globalWaterClip = true
+      if (liquid === 'water' && !staticExport) material.userData.globalWaterClip = true
       mesh.castShadow = false
       mesh.renderOrder = 1
       yield
-      const refractive = setUpFluidSurface(mesh, profile, palette, quality, tracker, state)
-      mesh.userData.refractive = refractive
-      if (refractive && attachment.group.children.length) fineDetails.push(attachment.setDetail)
-      hasRefraction ||= refractive
+      const setup = setUpFluidSurface(mesh, profile, palette, quality, tracker, state)
+      setup.setOptics(samplingAllowed ? waterOptics : 'flat')
+      optics.push(setup)
+      if (view.floor.terrainDomain !== 'patches' && !(staticExport && submerged)) {
+        const entry: (typeof decorations)[number] = {
+          parent: group,
+          build: mode => addFluidDecorations(group, profile, height, groundHeight, sourcePack,
+            mode === 'full' ? 'high' : 'balanced', budgetFactor, sampleDecoration, decorationCache, shore),
+          attach: decoration => {
+            entry.current = decoration
+            tracker.trackObject(decoration.group)
+            decoration.setDetail(fraction)
+            decoration.group.visible = showDecorations && decorationMode !== 'off'
+            const flow = surface.getAttribute('fluidDecorationFlow') as THREE.BufferAttribute
+            flow.copyArray(decoration.flow(geometry.points, samples))
+            flow.needsUpdate = true
+          },
+        }
+        if (decorationMode !== 'off') {
+          const mode = decorationMode
+          entry.attach(yield* entry.build(mode))
+          entry.buildMode = mode
+        }
+        decorations.push(entry)
+      }
       surfaces.push(mesh)
       parent.add(group)
     }
@@ -233,7 +344,24 @@ export function createFluidRendering(
     lowestBed: bodies.reduce((lowest, { area }) =>
       Math.min(lowest, (getFluidSurfaceElevationMm(view, area) - resolveFluidSettings(area).depthMm) / 1000), Infinity),
     surfaces,
-    get hasRefraction() { return hasRefraction },
+    get hasRefraction() { return optics.some(surface => surface.refractive) },
+    get hasReflection() { return optics.some(surface => surface.reflect) },
+    get allowReflection() { return samplingAllowed && waterOptics === 'full' },
+    get pendingDetails() { return decorationJob !== undefined },
+    setFeatures(next: RenderFeatures, allowSampling = true, globalWaterLevelMm = view.environment.globalWaterLevelMm,
+      enclosures: readonly EnclosureV2[] = view.enclosures ?? []) {
+      if (staticExport) return
+      samplingAllowed = allowSampling && !view.privacyMasks.length && !view.privacyVolumes?.length
+      waterOptics = next.waterOptics
+      for (const surface of optics) surface.setOptics(samplingAllowed ? waterOptics : 'flat')
+      if (!samplingAllowed || waterOptics === 'flat') state?.setRefraction()
+      if (next.worldMedium === 'simple') state?.setOcean(enclosures, globalWaterLevelMm)
+      else state?.setOcean()
+      if (decorationMode !== next.detail.waterDecorations) {
+        decorationMode = next.detail.waterDecorations
+        refreshDecorations()
+      }
+    },
     mount,
     bedHeightAt(sourceId: string, x: number, z: number) {
       return bedHeights.get(sourceId)?.heightAt(x, z)
@@ -251,12 +379,13 @@ export function createFluidRendering(
       state?.setSky(top, horizon, wind, atlas)
     },
     setDebug(debug: FluidDebugView) { state?.setDebug(debug) },
-    setDetail(fraction: number) {
-      for (const setDetail of fineDetails) setDetail(fraction)
+    setDetail(value: number) {
+      fraction = value
+      for (const { current } of decorations) current?.setDetail(fraction)
     },
     setDecorations(visible: boolean) {
-      state?.setDecorations(visible)
-      for (const node of decorations) node.visible = visible
+      showDecorations = visible
+      applyDecorationVisibility()
     },
   }
 }

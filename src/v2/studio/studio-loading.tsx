@@ -96,13 +96,22 @@ interface StudioLazyProps {
 }
 
 export function lazyStudioView<Props extends object>(load: () => Promise<{ default: (props: Props) => ReactNode }>) {
-  return function StudioLazyView({ loading, onBack, backLabel = '返回首页', ...props }: Props & StudioLazyProps) {
-    const [{ View, attempt }, setView] = useState(() => ({ View: lazy(load), attempt: 0 }))
+  let ready: ((props: Props) => ReactNode) | undefined
+  async function preload() {
+    const module = await load()
+    ready = module.default
+    return module
+  }
+  // An already resolved chunk (including its styles) can render on the
+  // first commit. React.lazy would suspend once even for a settled promise.
+  function StudioLazyView({ loading, onBack, backLabel = '返回首页', ...props }: Props & StudioLazyProps) {
+    const [{ View, attempt }, setView] = useState(() => ({ View: ready ?? lazy(preload), attempt: 0 }))
     return <StudioChunkBoundary key={attempt} onBack={onBack} backLabel={backLabel}
-      onRetry={() => setView(current => ({ View: lazy(load), attempt: current.attempt + 1 }))}>
+      onRetry={() => setView(current => ({ View: lazy(preload), attempt: current.attempt + 1 }))}>
       <Suspense fallback={<main className="sw-recovery" role="status">{loading}</main>}>
         <View {...props as Props} />
       </Suspense>
     </StudioChunkBoundary>
   }
+  return Object.assign(StudioLazyView, { preload })
 }

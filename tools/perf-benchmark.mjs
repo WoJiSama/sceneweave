@@ -54,10 +54,12 @@ async function sampleMotion(page, canvas, mode, count, idle) {
   const box = await canvas.boundingBox()
   if (!box) throw new Error(`The ${mode} canvas is not visible.`)
   const is2D = mode === '2d'
-  const button = is2D ? 'middle' : pan ? 'left' : 'right'
+  const button = !is2D && pan ? 'left' : 'middle'
   const gesture = await canvas.evaluateHandle((element, idle) => {
     const input = { element, down: null }
-    if (!idle) element.addEventListener('pointerdown', event => { input.down = event }, { capture: true, once: true })
+    // OrbitDrag consumes the press in the canvas capture phase. Observe it
+    // on the document first and supply relative motion under pointer lock.
+    if (!idle) element.ownerDocument.addEventListener('pointerdown', event => { input.down = event }, { capture: true, once: true })
     return input
   }, idle)
   if (!idle) {
@@ -111,9 +113,11 @@ async function sampleMotion(page, canvas, mode, count, idle) {
           // Repeat the original sweep at the same speed for the longer orbit.
           const progress = ((frame + warmupFrames) % (warmupFrames + sampleFrames)) / (warmupFrames + (is2D ? panFrames : sampleFrames) - 1)
           const sweep = is2D ? progress : (1 - Math.cos(progress * Math.PI * 2)) / 2
+          const previousX = pointer.clientX, previousY = pointer.clientY
           pointer.clientX = clientX + (is2D ? 42 : 76) * sweep
           pointer.clientY = clientY + 12 * Math.sin(progress * Math.PI * 2)
-          element.dispatchEvent(new PointerEvent('pointermove', { ...pointer, button: -1 }))
+          element.dispatchEvent(new PointerEvent('pointermove', { ...pointer, button: -1,
+            movementX: Math.round(pointer.clientX) - Math.round(previousX), movementY: Math.round(pointer.clientY) - Math.round(previousY) }))
         }
       }
       const webgl = is2D ? null : {
@@ -248,21 +252,21 @@ async function measureScenario(browser, url, scenario, propCount, doc = buildCam
     await page.getByRole('group', { name: '视图模式' }).getByRole('button', { name: '3D 沙盘' }).click()
     const canvas = page.locator('.sw-three-host canvas')
     const quality = page.getByRole('group', { name: '3D 画质档位' })
-    const preset = page.getByRole('group', { name: '3D 镜头预设' }).getByRole('button', {
-      name: scenario === 'waterside' || scenario === 'custom' && waterside ? '水岸近景' : '全景', exact: true,
-    })
+    const preset = page.getByRole('combobox', { name: '取景', exact: true })
+    const camera = scenario === 'waterside' || scenario === 'custom' && waterside ? 'waterside' : 'overview'
     for (const [mode, label] of [['high', '高画质'], ['balanced', '流畅模式']]) {
       await quality.getByRole('button', { name: label, exact: true }).click()
       await canvas.waitFor()
       await page.waitForFunction(({ mode, propCount }) => {
         const metrics = window.__sceneweave3dMetrics?.()
-        return metrics?.quality === mode && metrics.propCount === propCount && metrics.drawCalls > 0 && metrics.triangles > 0
+        return metrics?.effects?.preset === mode && metrics.quality === mode && metrics.propCount === propCount
+          && metrics.drawCalls > 0 && metrics.triangles > 0
       }, { mode, propCount }, { timeout: 60_000 })
       const ready = performance.now() - started
       await page.waitForLoadState('networkidle')
-      await preset.click()
+      await preset.selectOption(camera)
       for (let round = 1; round <= (comparison ? 3 : 1); round++) {
-        if (round > 1) await preset.click()
+        if (round > 1) await preset.selectOption(camera)
         if (comparison) await page.waitForFunction(() => !window.__sceneweave3dMetrics().refining)
         if (includeIdle) {
           await page.waitForFunction(() => {

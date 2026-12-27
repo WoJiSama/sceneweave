@@ -1,11 +1,5 @@
-import {
-  filterSceneForAudience, type AudienceSceneV2, type Id, type LightV2, type PointMm,
-  type PropV2, type WorldDocumentV2, type WorldViewV2,
-} from '@sceneweave/core'
-import {
-  bindGeologyToView, evaluateEntitySupport, geologyForView,
-  NO_SUPPORT_PLANE, resolveSupportPlacement, supportDiagnosticSteps, type SupportEntity,
-} from '@sceneweave/terrain'
+import type { AudienceSceneV2, Id, LightV2, PointMm, PropV2, WorldDocumentV2, WorldViewV2 } from '@sceneweave/core'
+import { bindGeologyToView, createPlacementSupport, geologyForView, NO_SUPPORT_PLANE, type SupportEntity } from '@sceneweave/terrain'
 import type { EditorDraft2D, HitResult2D } from '@sceneweave/render-canvas2d'
 import type { projectWorkspace } from './spatial-scene.js'
 
@@ -27,13 +21,12 @@ export function groundProjection(source: ReturnType<typeof projectWorkspace>) {
 // The single-floor editor may have no precomputed spatial scene.
 export function placementChecks(doc: WorldDocumentV2, view: WorldViewV2, scene?: AudienceSceneV2) {
   if (view.audience !== 'gm') return
-  let cached = scene
-  const source = () => cached ??= filterSceneForAudience(doc, 'gm')
+  const support = createPlacementSupport(doc, scene)
   const { floor } = view
   const point = (item: PropV2 | LightV2, pickedGround = false) =>
-    item.airborne || resolveSupportPlacement(source(), item, pickedGround) ? undefined : NO_SUPPORT_PLANE
+    item.airborne || support.canPlace(item, pickedGround) ? undefined : NO_SUPPORT_PLANE
   function structure(item: SupportEntity) {
-    return evaluateEntitySupport(source(), item).supported ? undefined :
+    return support.supports(item) ? undefined :
       'centerlineMm' in item && item.kind === 'bridge' ? '桥梁两端都需要有效的支撑平面。' : '此处无支撑平面，请移至地面或楼板。'
   }
   function placement(draft: EditorDraft2D, elevationMm: number, spaceId: Id | undefined, airborne: boolean) {
@@ -75,5 +68,5 @@ export function placementChecks(doc: WorldDocumentV2, view: WorldViewV2, scene?:
       if (reason) return reason
     }
   }
-  return { point, placement, move, diagnostics: () => supportDiagnosticSteps(source()) }
+  return { point, placement, move, diagnostics: support.diagnostics }
 }

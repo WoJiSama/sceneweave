@@ -3,15 +3,16 @@ import {
   createEscarpmentProfile, createGroundSamplerMm, resolveFluidSettings, type EscarpmentV2,
   type AudienceSceneV2, type MaterialTriple, type PointMm, type TerrainAreaV2, type TerrainExcavationV2, type WorldPointMm, type WorldViewV2,
 } from '@sceneweave/core'
-import { A4_PORTAL_USERDATA_KEY, extractExcavationApertures, geologyForView, naturalNoise, rockEdgeIndex, unpairedRockEdges, usesNaturalSurfaceColor,
+import { A4_PORTAL_USERDATA_KEY, extractExcavationApertures, geologyForView, geologyMeshKey, naturalNoise, rockEdgeIndex, unpairedRockEdges, usesNaturalSurfaceColor,
   type GeologyFacetV2, type GeologyTileV2, type RockSurfaceMeshV3 } from '@sceneweave/terrain'
 import { addMesh, meshGeometry, resolveSurfaceAssetMaterial, surfaceMaterial } from './architecture.js'
 import type { SurfaceTextureMode } from './engine.js'
 import type { NaturalGround } from './natural-ground.js'
 import type { PackResolver } from './pack-context.js'
 import { rockNormalSteps, weldTable, type RockFaceKind } from './rock-normals.js'
-import { bakeTerrainSkySteps, beginRockBake, mountTerrainRocksSteps, rockPlanForView, rockSceneForView, rockSurfaceMesh } from './rock-mass-render.js'
+import { type TerrainRockDetails, beginRockBake, mountTerrainRocksSteps, rockPlanForView, rockSceneForView, rockSurfaceMesh } from './rock-mass-render.js'
 import { mineralSurface, plannedLithologies, registerRockFinish, resolveRockAppearance, rockFinish, rockPaint, type RockMassSurface } from './rock-finish.js'
+import { acquireRockPbrLease } from './rock-pbr.js'
 import { updateSurfaceNormals } from './surface-normals.js'
 import { setGeometryBounds } from './geometry-bounds.js'
 import type { ThreeQuality } from './prop-adapter.js'
@@ -26,8 +27,19 @@ interface Piece {
   indices: Uint32Array
   faceKinds?: RockFaceKind[]
 }
-type Batch = { part: RockPart; entityId?: string; paintId?: string; faces: GeologyFacetV2[]; axes: number[]; piece?: Piece; repeat?: string }
+interface TileBuffers {
+  piece?: Piece
+  repeat?: string
+  sides?: Uint32Array
+}
+type Batch<Axes extends ArrayLike<number> = ArrayLike<number>> = {
+  part: RockPart; entityId?: string; paintId?: string; faces: GeologyFacetV2[]; axes: Axes; buffers: TileBuffers
+}
 const packed = new WeakMap<GeologyTileV2, Batch[]>()
+// The lineage only identifies an exact numeric restore. Keep every face,
+// rim, material and live geometry local to the projection that owns it.
+type Layout = { part: RockPart; runs: Uint32Array; axes: Uint8Array; buffers: TileBuffers }
+const publishedBuffers = new WeakMap<object, Layout[]>()
 const halfGroundSlopeSq = Math.tan(Math.PI / 8) ** 2
 
 /** Limit the relaxed crease to actual turns. A long straight run on the
@@ -56,6 +68,7 @@ function guideBends(cliff: EscarpmentV2) {
 // Project a face too steep for turf along its dominant axis. The welded
 // vertices stay put, including the intersections with the cave ceiling.
 function sideAxis({ a, b, c }: GeologyFacetV2) {
+  if (a.elevationMm === b.elevationMm && a.elevationMm === c.elevationMm) return 0
   const x = b.x - a.x, y = b.y - a.y, z = b.elevationMm - a.elevationMm
   const u = c.x - a.x, v = c.y - a.y, w = c.elevationMm - a.elevationMm
   const nx = y * w - z * v, ny = z * u - x * w, nz = x * v - y * u
@@ -63,12 +76,33 @@ function sideAxis({ a, b, c }: GeologyFacetV2) {
   return Math.abs(nx) > Math.abs(ny) ? 1 : 2
 }
 
-function groups(tile: GeologyTileV2) {
+function samePoint(a: WorldPointMm, b: WorldPointMm) {
+  return a === b || a.x === b.x && a.y === b.y && a.elevationMm === b.elevationMm
+}
+
+function groups(tile: GeologyTileV2): Batch[] {
   const cached = packed.get(tile)
   if (cached) return cached
-  const byId = new Map<string, Batch>()
-  let batch: Batch | undefined
-  for (const face of tile.facets) {
+  const key = geologyMeshKey(tile)
+  const layout = key && publishedBuffers.get(key)
+  if (layout) {
+    const batches = layout.map(({ part, runs, axes, buffers }) => {
+      const faces: GeologyFacetV2[] = new Array(axes.length)
+      let offset = 0
+      for (let i = 0; i < runs.length; i += 2) {
+        for (let j = runs[i]; j < runs[i + 1]; j++) faces[offset++] = tile.facets[j]
+      }
+      return { part, entityId: faces[0].entityId, faces, axes, buffers }
+    })
+    packed.set(tile, batches)
+    return batches
+  }
+  const runs = key ? new Map<Batch, number[]>() : undefined
+  const byId = new Map<string, Batch<number[]>>()
+  let batch: Batch<number[]> | undefined
+  let current: number[] | undefined
+  for (let i = 0; i < tile.facets.length; i++) {
+    const face = tile.facets[i]
     const axis = sideAxis(face)
     const part: RockPart = face.spaceId ? 'excavation' : face.kind === 'ground' ?
       (axis ? 'slope' : 'ground') :
@@ -76,12 +110,23 @@ function groups(tile: GeologyTileV2) {
     if (!batch || batch.part !== part || batch.entityId !== face.entityId) {
       const key = part + '/' + (face.entityId ?? '')
       batch = byId.get(key)
-      if (!batch) byId.set(key, batch = { part, entityId: face.entityId, faces: [], axes: [] })
+      if (!batch) byId.set(key, batch = { part, entityId: face.entityId, faces: [], axes: [], buffers: {} })
+      if (runs) {
+        current?.push(i)
+        current = runs.get(batch)
+        if (!current) runs.set(batch, current = [])
+        current.push(i)
+      }
     }
     batch.faces.push(face)
     batch.axes.push(axis)
   }
   const batches = [...byId.values()]
+  if (key && runs) {
+    current?.push(tile.facets.length)
+    publishedBuffers.set(key, batches.map(b => ({ part: b.part, buffers: b.buffers,
+      axes: Uint8Array.from(b.axes), runs: Uint32Array.from(runs.get(b)!) })))
+  }
   packed.set(tile, batches)
   return batches
 }
@@ -89,11 +134,11 @@ function groups(tile: GeologyTileV2) {
 // A painted cliff used to disable immutable tile reuse for the entire floor.
 // Re-evaluate only the affected faces against this view's current paint.
 function paintedBatches(batch: Batch, paint: (face: GeologyFacetV2) => string | undefined) {
-  const parts = new Map<string | undefined, Batch>()
+  const parts = new Map<string | undefined, Batch<number[]>>()
   for (let i = 0; i < batch.faces.length; i++) {
     const face = batch.faces[i], paintId = paint(face)
     let part = parts.get(paintId)
-    if (!part) parts.set(paintId, part = { part: batch.part, entityId: batch.entityId, paintId, faces: [], axes: [] })
+    if (!part) parts.set(paintId, part = { part: batch.part, entityId: batch.entityId, paintId, faces: [], axes: [], buffers: {} })
     part.faces.push(face)
     part.axes.push(batch.axes[i])
   }
@@ -113,54 +158,79 @@ function* geometryFor(batch: Batch, repeat: [number, number] = [1, 1], collectRi
   const returns = untextured && cave
   const signature = repeat.join(',') + '/' + seed + '/' + !!natural +
     (returns ? '/' + returns.bottomElevationMm + '/' + returns.clearHeightMm + '/' + !!returns.cutColor : '')
-  if (batch.piece && batch.repeat === signature) return batch.piece
+  const { buffers } = batch
+  if (collectRim && buffers.sides && !rims.has(batch)) retainRim(batch, buffers.sides)
+  if (buffers.piece && buffers.repeat === signature) return buffers.piece
   const textureOffset = ((Math.imul(seed, 0x9e3779b1) >>> 0) / 4294967296) * 19 + .37
   const count = batch.faces.length
   const id = weldTable(count * 3, 1e-4)
-  const stride = batch.part === 'ground' ? 1 : batch.part === 'excavation' ? 6 : 3
-  const known = new Uint32Array(count * 3 * stride), points: WorldPointMm[] = []
-  const indices = new Uint32Array(count * 3), axes = new Uint8Array(count * 3)
-  const rim = collectRim && batch.part === 'excavation' && !rims.has(batch) ? rockEdgeIndex() : undefined
-  function vertex(q: WorldPointMm, position: number, axis: number) {
-    const key = position * stride + axis
-    const found = known[key]
-    if (found) return found - 1
-    const index = points.length
-    axes[index] = axis
-    points.push(q)
-    known[key] = index + 1
-    return index
+  const points: WorldPointMm[] = [], indices = new Uint32Array(count * 3)
+  const axes = batch.part === 'ground' ? undefined : new Uint8Array(count * 3)
+  // Vertical is Z in the kernel, Y in Three. Reverse the winding once.
+  if (!axes) {
+    // Turf has no UV seams or portals. In draw order the dense weld IDs are
+    // already the final indices. Adjacent triangles often share an entire edge.
+    const ground = (q: WorldPointMm) => {
+      const index = id(q.x, q.y, q.elevationMm)
+      if (index === points.length) points.push(q)
+      return index
+    }
+    for (let i = 0; i < count; i++) {
+      if ((i & 1023) === 1023) yield
+      const { a, b, c } = batch.faces[i], previous = batch.faces[i - 1]
+      const k = i * 3
+      indices[k] = previous && samePoint(a, previous.a) ? indices[k - 3] : ground(a)
+      indices[k + 1] = previous && samePoint(c, previous.b) ? indices[k - 1] : ground(c)
+      indices[k + 2] = previous && samePoint(b, previous.c) ? indices[k - 2] : ground(b)
+    }
+  } else {
+    const stride = batch.part === 'excavation' ? 6 : 3
+    const known = new Uint32Array(count * 3 * stride)
+    const rim = collectRim && batch.part === 'excavation' && !rims.has(batch) ? rockEdgeIndex(count) : undefined
+    const vertex = (q: WorldPointMm, position: number, axis: number) => {
+      const key = position * stride + axis
+      const found = known[key]
+      if (found) return found - 1
+      const index = points.length
+      axes[index] = axis
+      points.push(q)
+      known[key] = index + 1
+      return index
+    }
+    let ia = 0, ib = 0, ic = 0
+    for (let i = 0; i < count; i++) {
+      if ((i & 1023) === 1023) yield
+      const { a, b, c, kind } = batch.faces[i]
+      const axis = batch.axes[i] + (kind === 'excavation-ceiling' ? 3 : 0)
+      const previous = batch.faces[i - 1], prevB = ib
+      ia = previous && samePoint(a, previous.a) ? ia : id(a.x, a.y, a.elevationMm)
+      ib = previous && samePoint(b, previous.c) ? ic : id(b.x, b.y, b.elevationMm)
+      ic = previous && samePoint(c, previous.b) ? prevB : id(c.x, c.y, c.elevationMm)
+      rim?.triangle(i, ia, ib, ic)
+      indices[i * 3] = vertex(a, ia, axis)
+      indices[i * 3 + 1] = vertex(c, ic, axis)
+      indices[i * 3 + 2] = vertex(b, ib, axis)
+    }
+    if (rim) retainRim(batch, rim.unmatched)
   }
-  for (let i = 0; i < count; i++) {
-    if ((i & 1023) === 1023) yield
-    const { a, b, c, kind } = batch.faces[i]
-    const axis = batch.axes[i] + (kind === 'excavation-ceiling' ? 3 : 0)
-    const ia = id(a.x, a.y, a.elevationMm), ib = id(b.x, b.y, b.elevationMm), ic = id(c.x, c.y, c.elevationMm)
-    rim?.triangle(i, ia, ib, ic)
-    // Vertical is Z in the kernel, Y in Three. Reverse the winding once.
-    indices[i * 3] = vertex(a, ia, axis)
-    indices[i * 3 + 1] = vertex(c, ic, axis)
-    indices[i * 3 + 2] = vertex(b, ib, axis)
-  }
-  if (rim) retainRim(batch, rim.unmatched)
   const positions = new Float32Array(points.length * 3), uv = new Float32Array(points.length * 2)
   const colors = batch.part === 'ground' ? undefined : new Float32Array(positions.length)
   for (let i = 0; i < points.length; i++) {
     if ((i & 2047) === 2047) yield
-    const q = points[i], axis = axes[i] % 3
+    const q = points[i], direction = axes?.[i] ?? 0, axis = direction % 3
     const x = q.x / 1000, y = q.elevationMm / 1000, z = q.y / 1000
     positions[i * 3] = x
     positions[i * 3 + 1] = y
     positions[i * 3 + 2] = z
     // A cavity's seed shifts the glTF UV phase, never the world strata.
-    const shift = axes[i] >= 3 && natural ? textureOffset : 0
+    const shift = direction >= 3 && natural ? textureOffset : 0
     uv[i * 2] = ((axis === 1 ? z : x) + shift) / repeat[0]
     uv[i * 2 + 1] = (axis ? y : z) / repeat[1]
     if (colors) {
       // Keep the floor and inherited texture finishes unchanged. The same
       // value field crosses tile, UV and arch boundaries. Explicit paint
       // supplies the entire hue, automatic rock keeps its mineral variation.
-      const wallOrCeiling = axes[i] && returns
+      const wallOrCeiling = direction && returns
       const shade = wallOrCeiling ? returnValue(x, y, z, wallOrCeiling) : 1
       const [r, g, b] = wallOrCeiling && wallOrCeiling.cutColor ? [1, 1, 1] : mineralTint(x, y, z, seed, batch.part === 'floating-rock')
       colors[i * 3] = r * shade
@@ -190,12 +260,15 @@ function* geometryFor(batch: Batch, repeat: [number, number] = [1, 1], collectRi
       const kind = batch.faces[i / 3].kind
       faceKinds.push(kind === 'excavation-ceiling' || kind === 'excavation-floor' ? kind : 'excavation-wall')
     }
-    indices[used++] = indices[i]
-    indices[used++] = indices[i + 1]
-    indices[used++] = indices[i + 2]
+    if (used !== i) {
+      indices[used] = indices[i]
+      indices[used + 1] = indices[i + 1]
+      indices[used + 2] = indices[i + 2]
+    }
+    used += 3
   }
-  batch.repeat = signature
-  return batch.piece = { positions, uv, colors, indices: indices.subarray(0, used), faceKinds, folded }
+  buffers.repeat = signature
+  return buffers.piece = { positions, uv, colors, indices: indices.subarray(0, used), faceKinds, folded }
 }
 
 function returnValue(x: number, y: number, z: number, cut: TerrainExcavationV2) {
@@ -300,7 +373,8 @@ const rims = new WeakMap<Batch, Map<string, Rim>>()
 
 /** In a welded shell only unpaired cave edges can meet the outside. Cancel
  * the floor as well, or an invisible transverse beam can cross a gallery. */
-function retainRim(batch: Batch, unmatched: Map<number, number>) {
+function retainRim(batch: Batch, unmatched: Map<number, number> | Uint32Array) {
+  batch.buffers.sides ??= Uint32Array.from(unmatched.values())
   const edges = new Map<string, Rim>()
   for (const side of unmatched.values()) {
     const face = batch.faces[Math.floor(side / 3)]
@@ -374,12 +448,12 @@ export function* mountGeologicalGround(group: THREE.Group, view: WorldViewV2, pa
   tint: (geometry: THREE.BufferGeometry, datum: number) => void,
   recordEdge: (x: number, z: number, h: number) => void,
   swatch: (surface: MaterialTriple<THREE.Texture>) => THREE.Color = s => new THREE.Color(s.color),
-  scene?: AudienceSceneV2, exportStatic = tracker.staticScene) {
+  scene?: AudienceSceneV2, exportStatic = tracker.staticScene, details?: TerrainRockDetails) {
   const geology = geologyForView(view)
   scene = rockSceneForView(view, scene)
   const plan = rockPlanForView(view, scene)
   const synchronous: boolean | void = yield
-  const bake = exportStatic || synchronous ? undefined : beginRockBake(view, scene, geology, plan, quality, tracker)
+  const bake = exportStatic || synchronous || details ? undefined : beginRockBake(view, scene, geology, plan, quality, tracker)
   const lithologies = plannedLithologies(plan)
   const groundContacts = new Map<THREE.MeshStandardMaterial, boolean>()
   const areas = new Map(view.terrainAreas.map(area => [area.id, area]))
@@ -490,8 +564,19 @@ export function* mountGeologicalGround(group: THREE.Group, view: WorldViewV2, pa
         material.vertexColors = true
         material.flatShading = false
         finish = { key: materialKey, areaId: area?.id, material, repeat: triple.repeatMeters ?? [1, 1], cohort }
-        if (part !== 'ground') registerRockFinish(finish, input)
-        else if (automatic) groundContacts.set(material, false)
+        if (part !== 'ground') {
+          const registered = registerRockFinish(finish, input)
+          // The host already knows its finish. Decode its library maps while
+          // the remaining tiles, normals, sky and ecology are still building.
+          // A painted surface must first resolve its actual colour swatch.
+          if (!details && !exportStatic && !tracker.staticScene && registered.library && typeof createImageBitmap === 'function') {
+            const preload = () => {
+              if (!tracker.isDisposed() && registered.library && !registered.pending) acquireRockPbrLease(registered.lithology, tracker)
+            }
+            if (registered.pending) registered.onResolved = preload
+            else preload()
+          }
+        } else if (automatic) groundContacts.set(material, false)
         surfaces.set(materialKey, finish)
       }
       if (rockHost && entityId && finish) {
@@ -533,6 +618,10 @@ export function* mountGeologicalGround(group: THREE.Group, view: WorldViewV2, pa
     const finish = material ?? natural!.apply(geometry)
     const mesh = addMesh(group, name, tracker.trackGeometry(geometry), finish)
     mesh.userData.weldedTerrain = true
+    if (!exportStatic) {
+      mesh.userData.planSectionHost = view.floor.id
+      if (part === 'excavation') mesh.userData.planExcavationFloor = id && cuts.get(id)?.floorId
+    }
     mesh.castShadow = shadow
     if (!material) {
       mesh.userData.naturalSurface = true
@@ -553,21 +642,28 @@ export function* mountGeologicalGround(group: THREE.Group, view: WorldViewV2, pa
     }
     yield
   }
-  if (normals.some(s => s.rock || s.folded)) yield* rockNormalSteps(normals, exportStatic)
+  if (normals.some(s => s.rock || s.folded)) yield* rockNormalSteps(normals, exportStatic, exportStatic ? undefined : {
+    pieces: Array.from(regions.values(), region => region.pieces),
+    guides: JSON.stringify(view.escarpments ?? []),
+  })
   portals?.finish(group, packFor, tracker)
   if (!exportStatic) {
     yield
     group.userData[A4_PORTAL_USERDATA_KEY] = extractExcavationApertures(view, geology, scene, portals?.edges.values())
   }
-  const sky = exportStatic ? undefined : yield* bakeTerrainSkySteps(group, view, scene, geology, plan, quality, normals.map(s => s.geometry), bake)
-  const hostSurfaces: RockSurfaceMeshV3[] = []
-  for (const { mesh, id, hostKind } of hostMeshes) {
-    mesh.updateWorldMatrix(true, false)
-    hostSurfaces.push(rockSurfaceMesh(mesh.geometry, { id: `${id}/face/${hostSurfaces.length}`, hostId: id, hostKind }, mesh.matrixWorld))
-    yield
+  function* captureHosts(surfaces: RockSurfaceMeshV3[], local = false) {
+    if (!local) group.updateWorldMatrix(true, true)
+    for (const { mesh, id, hostKind } of hostMeshes) {
+      if (local) mesh.updateMatrix()
+      surfaces.push(rockSurfaceMesh(mesh.geometry, { id: `${id}/face/${surfaces.length}`, hostId: id, hostKind },
+        local ? mesh.matrix : mesh.matrixWorld))
+      yield
+    }
   }
   const edgeEcology = yield* mountTerrainRocksSteps(group, view, scene, packFor, tracker, quality, mode, {
-    geology, plan, hostSurfaces, groundContacts, exportStatic, sky, bake,
+    geology, plan, captureHosts, groundContacts, exportStatic,
+    details,
+    skySurfaces: exportStatic ? undefined : normals.map(s => s.geometry), bake,
     resolveMaterial(instance, resolvePack) {
       const cliff = cliffs.get(instance.hostId)
       if (instance.hostKind === 'heightfield' || instance.hostKind === 'talus' && !cliff && view.floor.terrainDomain !== 'patches') {

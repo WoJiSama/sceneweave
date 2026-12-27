@@ -1,6 +1,6 @@
 import * as THREE from 'three'
 import { describe, expect, it, vi } from 'vitest'
-import { createBlankWorld, createNaturalSurface, filterWorldForAudience, type TerrainAreaV2, type WorldViewV2 } from '@sceneweave/core'
+import { createBlankWorld, createNaturalSurface, filterWorldForAudience, RENDER_PRESETS, type TerrainAreaV2, type WorldViewV2 } from '@sceneweave/core'
 import { createFantasyMedievalPack } from '@sceneweave/pack-fantasy-medieval'
 import { compileGeology, compileRockMassPlan, createEmptyHeightfield, encodeHeightfieldRle, geologyForView, type GeologyFacetV2 } from '@sceneweave/terrain'
 import * as terrainPlanner from '@sceneweave/terrain'
@@ -13,6 +13,8 @@ import * as atlasBinding from './rock-contact-atlas.js'
 import * as rockEcology from './rock-ecology.js'
 import * as rockSurface from './rock-surface.js'
 import { rockContactAtlas } from './rock-contact-atlas.js'
+import type { RockBakeRequest, RockBakeResponse } from './rock-bake.js'
+import { rockPbrGpuBytes } from './rock-pbr.js'
 import { rockFinish } from './rock-finish.js'
 import { mountSurfaceDetails } from './surface-visuals.js'
 import { ResourceTracker } from './resource-tracker.js'
@@ -51,6 +53,93 @@ function covers(geometry: THREE.BufferGeometry, x: number, y: number, z: number)
   for (let i = 0; i < a.count; i++) if (Math.abs(a.getX(i) - x) + Math.abs(a.getY(i) - y) + Math.abs(a.getZ(i) - z) < .001) return true
   return false
 }
+
+describe('runtime terrain detail', () => {
+  it.each(['draft', 'clay'] as const)('keeps a %s cold mount structural and upgrades it in place', preset => {
+    const v = filterWorldForAudience(createBlankWorld({ widthMm: 64000, heightMm: 32000 }), 'gm')
+    const field = createEmptyHeightfield(v.boundsMm)
+    v.floor = { ...v.floor, nature: createNaturalSurface(), heightfield: { ...field,
+      rleMm: encodeHeightfieldRle(Array.from({ length: field.cols * field.rows }, (_, i) =>
+        Math.min(8000, Math.max(0, 2 * (19000 - Math.floor(i / field.cols) * field.cellSizeMm))))) } }
+    v.environment = { ...v.environment, landscape: { baseFloorId: v.floor.id } }
+    const pack = createFantasyMedievalPack(), tracker = new ResourceTracker()
+    const planEcology = vi.spyOn(terrainPlanner, 'planEdgeEcology')
+    const fetch = vi.fn()
+    vi.stubGlobal('fetch', fetch)
+    vi.stubGlobal('createImageBitmap', vi.fn())
+    vi.stubGlobal('OffscreenCanvas', vi.fn())
+    try {
+      const low = RENDER_PRESETS[preset]
+      const terrain = buildTerrain(v, pack, tracker, 'pure-3d', true, undefined, 'balanced',
+        undefined, undefined, undefined, true, { features: low })
+      mountSurfaceDetails(terrain.group, v, tracker, { pack, quality: 'balanced' }, terrain)
+      const ground = terrain.group.getObjectByName('terrain-ground') as THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>
+      const shader = { ...THREE.ShaderLib.standard, uniforms: {} } as Parameters<typeof ground.material.onBeforeCompile>[0]
+      ground.material.onBeforeCompile(shader, {} as THREE.WebGLRenderer)
+      expect(shader.uniforms.naturalDetail.value).toBeNull()
+      expect(ground.material.map?.name).toBe('Natural ground albedo')
+      const rocks = terrain.group.getObjectByName('rock-masses')
+      expect(rocks?.children.length).toBeGreaterThan(0)
+      expect(terrain.pendingDetails).toBe(false)
+      expect(terrain.grass).toBeUndefined()
+      expect(terrain.edgeEcology).toBeUndefined()
+      expect(ground.geometry.hasAttribute(A4_SKY_VIS_ATTR)).toBe(false)
+      expect(rockPbrGpuBytes(tracker)).toBe(0)
+      expect(fetch).not.toHaveBeenCalled()
+      expect(planEcology).not.toHaveBeenCalled()
+      vi.unstubAllGlobals()
+
+      const terminate = vi.fn()
+      const messages: RockBakeRequest[] = []
+      let reply: ((data: RockBakeResponse) => void) | undefined
+      vi.stubGlobal('Worker', class {
+        onmessage!: (event: { data: RockBakeResponse }) => void
+        terminate = terminate
+        postMessage(data: RockBakeRequest) {
+          messages.push(data)
+          reply = data => this.onmessage({ data })
+        }
+      })
+      terrain.applyRenderFeatures!(RENDER_PRESETS.high)
+      expect(terrain.pendingDetails).toBe(true)
+      expect(terrain.hasActiveDetailWorker).toBe(false)
+      for (let frame = 0; frame < 20 && !messages.length; frame++) expect(terrain.advanceDetails!()).toBe(true)
+      expect(messages[0]).toMatchObject({ kind: 'prepare', local: true })
+      expect(terrain.hasActiveDetailWorker).toBe(true)
+      terrain.applyRenderFeatures!(low)
+      expect(terminate).toHaveBeenCalledOnce()
+      expect(terrain.hasActiveDetailWorker).toBe(false)
+      reply?.({ kind: 'plans', exact: true, plans: [compileRockMassPlan(v)] })
+      expect(terrain.advanceDetails!()).toBe(false)
+      expect(planEcology).not.toHaveBeenCalled()
+
+      terrain.applyRenderFeatures!(RENDER_PRESETS.high)
+      expect(terrain.advanceDetails!(true)).toBe(false)
+      expect(terrain.grass?.group.parent).toBe(terrain.group)
+      expect(planEcology).toHaveBeenCalledOnce()
+      expect(shader.uniforms.naturalDetail.value).toBeInstanceOf(THREE.DataArrayTexture)
+      expect(ground.geometry.hasAttribute(A4_SKY_VIS_ATTR)).toBe(true)
+      const atlas = rockContactAtlas(v, tracker)
+      expect(atlas).toBeDefined()
+      const disposed = vi.fn()
+      atlas!.swRockContact.value.addEventListener('dispose', disposed)
+      terrain.applyRenderFeatures!(low)
+      expect(disposed).toHaveBeenCalledOnce()
+      expect(shader.uniforms.naturalDetail.value).toBeNull()
+      expect(terrain.grass).toBeUndefined()
+      expect(terrain.edgeEcology).toBeUndefined()
+      expect(ground.geometry.hasAttribute(A4_SKY_VIS_ATTR)).toBe(false)
+      expect(rockPbrGpuBytes(tracker)).toBe(0)
+      expect(terrain.group.getObjectByName('terrain-ground')).toBe(ground)
+      expect(terrain.group.getObjectByName('rock-masses')).toBe(rocks)
+    } finally {
+      tracker.disposeAll()
+      pack.disposeTextures?.()
+      planEcology.mockRestore()
+      vi.unstubAllGlobals()
+    }
+  })
+})
 
 describe('spatial terrain in the ordinary Three scene', () => {
   it.each(['sampled', 'geological'])('applies sky visibility without toe paint on custom %s ground', path => {

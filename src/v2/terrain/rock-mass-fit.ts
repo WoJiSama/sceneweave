@@ -1,6 +1,6 @@
 import { createEscarpmentProfile, type EscarpmentV2, type PointMm, type WorldPointMm } from '@sceneweave/core'
 import { advance, difference, dot, unit } from './fluid-geometry.js'
-import type { GeologyV2 } from './geology.js'
+import { cliffRootAttached, type GeologyV2 } from './geology.js'
 import type { RockMassProtectionIndex } from './rock-mass-protection.js'
 import {
   ROCK_DEG, rockClamp, rockProxyBox, rockShallowDip, type RockAttempt, type RockFitHint, type RockRotationRad,
@@ -34,18 +34,6 @@ export interface CliffCourse {
 const zero = { x: 0, y: 0, elevationMm: 0 }
 function extent(size: RockSizeMm, [pitch, yaw, roll]: RockRotationRad, axis: PointMm) {
   return rockProxyBox(zero, size, [pitch, yaw + Math.atan2(axis.y, axis.x), roll]).maxX
-}
-
-function transform(p: WorldPointMm, [w, d, h]: RockSizeMm, [pitch, yaw, roll]: RockRotationRad,
-  [x, y, z]: readonly [number, number, number]) {
-  const across = x * w * Math.cos(roll) - y * h * Math.sin(roll)
-  const up = x * w * Math.sin(roll) + y * h * Math.cos(roll)
-  const out = z * d * Math.cos(pitch) + up * Math.sin(pitch)
-  return {
-    x: p.x + across * Math.cos(yaw) + out * Math.sin(yaw),
-    y: p.y - across * Math.sin(yaw) + out * Math.cos(yaw),
-    elevationMm: p.elevationMm + up * Math.cos(pitch) - z * d * Math.sin(pitch),
-  }
 }
 
 export function cliffRail(cliff: EscarpmentV2, geology: GeologyV2) {
@@ -84,7 +72,8 @@ export function cliffRail(cliff: EscarpmentV2, geology: GeologyV2) {
   function supported(s: number, p: WorldPointMm, size: RockSizeMm, rotation: RockRotationRad, type: RockMassArchetype) {
     const contract = ROCK_SHAPE_CONTRACTS[type]
     const axis = strike(s), half = extent(size, rotation, axis)
-    const center = s + dot(difference(p, at(s).pointMm), axis)
+    const anchor = at(s)
+    const center = s + dot(difference(p, anchor.pointMm), axis)
     // Reject bridges across sharp corners even if the centre happens to
     // touch a solid. Closed guides sample through their seam as usual.
     for (let i = cliff.closed ? 0 : 1; i < guides.length; i++) {
@@ -94,34 +83,35 @@ export function cliffRail(cliff: EscarpmentV2, geology: GeologyV2) {
     }
     // Check the footprint against the *offset* face at several heights.
     // Account for strike foreshortening when a broad plane turns uphill.
-    const normal = { x: Math.sin(rotation[1]), y: Math.cos(rotation[1]) }
-    const reach = Math.abs(contract.rearZ) * size[1]
+    const [pitch, yaw, roll] = rotation, [w, d, h] = size
+    const normal = { x: Math.sin(yaw), y: Math.cos(yaw) }
+    const slope = Math.tan(pitch)
+    const reach = Math.abs(contract.rearZ) * d + Math.min(650, d * .3)
     for (const side of [-1, -.5, .5, 1]) {
       const row = at(center + half * side)
-      if (dot(row.outward, at(s).outward) < .65) return false
+      if (dot(row.outward, anchor.outward) < .65) return false
       for (const t of [-.3, 0, .3]) {
-        const z = p.elevationMm + t * size[2]
-        const gap = dot(difference(p, railPoint(row, z)), normal) + (z - p.elevationMm) * Math.tan(rotation[0])
-        if (gap > reach + Math.min(650, size[1] * .3)) return false
+        const z = p.elevationMm + t * h
+        const gap = dot(difference(p, railPoint(row, z)), normal) + (z - p.elevationMm) * slope
+        if (gap > reach) return false
       }
     }
     // An empty box corner can still hit the ground. Require contact inside
     // the sculpted rear core on both flanks of this particular escarpment.
+    const u = Math.cos(roll), v = Math.sin(roll), co = Math.cos(pitch), si = Math.sin(pitch)
     let left = false, right = false
-    for (const root of contract.rootContacts) {
-      if (!root[0]) continue
-      const q = transform(p, size, rotation, root)
-      // A gallery replaces the original cliff top with its own floor.
-      // Check ownership on the host, then occupancy after subtraction.
-      const inside = (span: { bottomElevationMm: number; topElevationMm: number }) =>
-        span.bottomElevationMm < q.elevationMm && q.elevationMm < span.topElevationMm
-      if (!geology.terrainIntervalsAt(cliff.floorId, q, 'host').some(span =>
-        (span.topCliffId === cliff.id || span.bottomCliffId === cliff.id) && inside(span))
-        || !geology.terrainIntervalsAt(cliff.floorId, q, 'excavated').some(inside)) continue
-      if (root[0] < 0) left = true
-      if (root[0] > 0) right = true
+    for (const [x, y, z] of contract.rootContacts) {
+      if (!x || (x < 0 ? left : right)) continue
+      const across = x * w * u - y * h * v, up = x * w * v + y * h * u
+      const out = z * d * co + up * si
+      const q = { x: p.x + across * normal.y + out * normal.x, y: p.y - across * normal.x + out * normal.y,
+        elevationMm: p.elevationMm + up * co - z * d * si }
+      if (!cliffRootAttached(geology, cliff.floorId, cliff.id, q)) continue
+      if (x < 0) left = true
+      else right = true
+      if (left && right) return true
     }
-    return left && right
+    return false
   }
 
   function seat(course: CliffCourse, size: RockSizeMm, fit: RockFitHint): RockSeat | undefined {

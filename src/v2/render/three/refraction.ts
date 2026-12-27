@@ -52,7 +52,7 @@ export function captureScene(renderer: THREE.WebGLRenderer, target: THREE.WebGLR
   }
 }
 
-/** A single linear colour + depth capture for the active audience and floor. */
+/** A single linear colour + depth capture for all visible floors in the active audience. */
 export class RefractionPass {
   private target?: THREE.WebGLRenderTarget
   private readonly frustum = new THREE.Frustum()
@@ -70,11 +70,13 @@ export class RefractionPass {
     this.calls = this.triangles = 0
   }
 
-  render(renderer: THREE.WebGLRenderer, scene: THREE.Scene, camera: RenderCamera, terrain: TerrainScene,
+  render(renderer: THREE.WebGLRenderer, scene: THREE.Scene, camera: RenderCamera, terrain: TerrainScene | readonly TerrainScene[],
     enabled: boolean, helpers: readonly (THREE.Object3D | undefined)[]): void {
     this.calls = this.triangles = 0
-    if (!enabled || !terrain.hasFluidRefraction || !renderer.extensions?.has('EXT_color_buffer_float')) {
-      terrain.setFluidRefraction()
+    const layers = 'group' in terrain ? [terrain] : terrain
+    const refractive = layers.filter(layer => layer.hasFluidRefraction)
+    if (!enabled || !refractive.length || !renderer.extensions?.has('EXT_color_buffer_float')) {
+      for (const layer of layers) layer.setFluidRefraction()
       this.release()
       renderer.render(scene, camera)
       return
@@ -82,13 +84,13 @@ export class RefractionPass {
 
     // The same camera renders the background and the liquid. Render once per view, regardless of river count.
     camera.updateMatrixWorld()
-    if (scene.matrixWorldAutoUpdate) terrain.group.updateWorldMatrix(true, true)
+    if (scene.matrixWorldAutoUpdate) for (const layer of refractive) layer.group.updateWorldMatrix(true, true)
     this.frustum.setFromProjectionMatrix(this.projection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse))
     const canvas = renderer.domElement
     this.eye.setFromMatrixPosition(camera.matrixWorld)
     const focalPixels = 0.5 * canvas.height * camera.projectionMatrix.elements[5]
     let pixelsPerMetre = 0
-    for (const mesh of terrain.fluidSurfaces) {
+    for (const layer of refractive) for (const mesh of layer.fluidSurfaces) {
       if (!mesh.visible || mesh.userData.refractive === false) continue
       if (!mesh.geometry.boundingBox) mesh.geometry.computeBoundingBox()
       this.worldBounds.copy(mesh.geometry.boundingBox!).applyMatrix4(mesh.matrixWorld)
@@ -99,11 +101,15 @@ export class RefractionPass {
     // The fine ripples displace the bed by about 14 mm. Skip the capture below a pixel of detail.
     const weight = THREE.MathUtils.smoothstep(pixelsPerMetre, 72, 116)
     if (!weight) {
-      terrain.setFluidRefraction()
+      this.release()
+      for (const layer of refractive) layer.setFluidRefraction()
       // Below the refraction threshold, progressively drop small submerged gravel and
       // sub-pixel blades. Restore the full batches for export and other views.
-      terrain.setFluidDetail(THREE.MathUtils.smoothstep(pixelsPerMetre, 48, 72))
-      try { renderer.render(scene, camera) } finally { terrain.setFluidDetail(1) }
+      const detail = THREE.MathUtils.smoothstep(pixelsPerMetre, 48, 72)
+      for (const layer of refractive) layer.setFluidDetail(detail)
+      try { renderer.render(scene, camera) } finally {
+        for (const layer of refractive) layer.setFluidDetail(1)
+      }
       return
     }
     const scale = Math.min(1, 1600 / Math.max(canvas.width, canvas.height))
@@ -117,18 +123,18 @@ export class RefractionPass {
     const shadows = renderer.shadowMap
     const autoUpdate = shadows.autoUpdate
     try {
-      captureScene(renderer, this.target, [...terrain.fluidSurfaces, ...helpers], () => {
+      captureScene(renderer, this.target, [...layers.flatMap(layer => layer.fluidSurfaces), ...helpers], () => {
         renderer.render(scene, camera)
         this.calls = renderer.info.render.calls
         this.triangles = renderer.info.render.triangles
       }, true)
       // Lighting, casters and camera are identical in this pass.
       shadows.autoUpdate = false
-      terrain.setFluidRefraction(this.target, weight)
+      for (const layer of refractive) layer.setFluidRefraction(this.target, weight)
       renderer.render(scene, camera)
     } finally {
       shadows.autoUpdate = autoUpdate
-      terrain.setFluidRefraction()
+      for (const layer of refractive) layer.setFluidRefraction()
     }
   }
 }

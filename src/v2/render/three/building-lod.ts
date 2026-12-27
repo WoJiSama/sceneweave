@@ -25,7 +25,7 @@ export class BuildingPartLod {
       mesh.computeBoundingBox()
       if (mesh.boundingBox) entry.bounds.union(mesh.boundingBox)
     } else {
-      mesh.geometry.computeBoundingBox()
+      if (!mesh.geometry.boundingBox) mesh.geometry.computeBoundingBox()
       if (mesh.geometry.boundingBox) entry.bounds.union(mesh.geometry.boundingBox)
     }
     entry.parts.push({ mesh, near: mesh.geometry, medium, fine })
@@ -39,13 +39,15 @@ export class BuildingPartLod {
     this.camera.setFromMatrixPosition(camera.matrixWorld)
     this.forward.set(0, 0, -1).transformDirection(camera.matrixWorld)
     const pixelsPerMetre = frame.heightPx * camera.projectionMatrix.elements[5] * .5
+    const detail = frame.features?.detail.roofTiles
     for (const [root, { parts, bounds }] of this.roots) {
       root.localToWorld(bounds.getCenter(this.position))
       const depth = this.position.sub(this.camera).dot(this.forward)
       const projected = depth > 0 ? pixelsPerMetre * .22 / (camera instanceof THREE.OrthographicCamera ? 1 : Math.max(camera.near, depth)) : 0
       const before = this.tiers.get(root)
       const near = frame.quality === 'high' ? 12.5 : 16
-      const tier = frame.purpose !== 'viewport' ? 2 : frame.fast ? 0 : projected > near - (before === 2 ? 2 : 0) ? 2
+      const tier = frame.purpose !== 'viewport' ? 2 : frame.fast || detail === 'off' ? 0
+        : detail !== 'reduced' && projected > near - (before === 2 ? 2 : 0) ? 2
         : projected > (before === 1 ? 5 : 6.5) ? 1 : 0
       if (tier === before) continue
       this.tiers.set(root, tier)

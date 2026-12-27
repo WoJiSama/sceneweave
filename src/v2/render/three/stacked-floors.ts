@@ -1,5 +1,5 @@
 import * as THREE from 'three'
-import type { WorldViewV2 } from '@sceneweave/core'
+import type { RenderFeatures, WorldViewV2 } from '@sceneweave/core'
 import { createTerrainProvider, hasNonZeroHeightfield } from '@sceneweave/terrain'
 import { buildArchitectureSteps, type ThreeThemePack } from './architecture.js'
 import { isArchitectureDetail, onArchitectureDetail } from './architecture-details.js'
@@ -9,16 +9,17 @@ import type { StackedFloorView3D, SurfaceTextureMode } from './engine.js'
 import type { LampShadows } from './lamp-shadows.js'
 import { mergePropMeshKey } from './merged-prop-mesh.js'
 import { makePackResolver } from './pack-context.js'
-import { buildPropNode, type PropNode3D, type ThreeQuality } from './prop-adapter.js'
+import { applyPropRenderFeatures, buildPropNode, type PropNode3D, type ThreeQuality } from './prop-adapter.js'
 import { ResourceTracker } from './resource-tracker.js'
 import { StaticPropBatches } from './static-prop-batches.js'
+import { setSurfaceDetailFeatures } from './surface-detail.js'
 import { surfaceVisuals } from './surface-visuals.js'
-import { buildTerrainSteps } from './terrain.js'
+import { buildTerrainSteps, type TerrainScene } from './terrain.js'
 import { TransparentFloorBatches } from './transparent-floor-batches.js'
 import { WallRenderBatches } from './wall-render-batches.js'
 
 function* mountStackedFloor({ view, relative }: StackedFloorView3D, active: WorldViewV2, pack: ThreeThemePack, tracker: ResourceTracker,
-  quality: ThreeQuality, mode: SurfaceTextureMode, lamps?: LampShadows, scope?: object, packs?: ReadonlyMap<string, ThreeThemePack>) {
+  quality: ThreeQuality, mode: SurfaceTextureMode, lamps?: LampShadows, scope?: object, packs?: ReadonlyMap<string, ThreeThemePack>, features?: RenderFeatures) {
   const resolvePack = makePackResolver(pack, packs)
   const ghost = relative === 'above'
   const floor = new THREE.Group()
@@ -32,7 +33,7 @@ function* mountStackedFloor({ view, relative }: StackedFloorView3D, active: Worl
   content.position.y = -datum
   floor.add(content)
   const terrainProvider = hasNonZeroHeightfield(view.floor.heightfield) ? createTerrainProvider(view) : undefined
-  const terrain = yield* buildTerrainSteps(view, pack, tracker, mode, false, terrainProvider, 'balanced', undefined, undefined, resolvePack)
+  const terrain = yield* buildTerrainSteps(view, pack, tracker, mode, false, terrainProvider, 'balanced', undefined, undefined, resolvePack, false, { features })
   yield
   const architecture = yield* buildArchitectureSteps({ ...view, buildings: [] }, pack, tracker, mode, terrainProvider, resolvePack)
   content.add(terrain.group, architecture.group)
@@ -86,7 +87,7 @@ function* mountStackedFloor({ view, relative }: StackedFloorView3D, active: Worl
   for (const prop of view.props) {
     yield
     // Context floors are unlit by their own props.
-    const node = buildPropNode(prop, view, pack, tracker, quality, () => {}, terrainProvider, undefined, scope, packs)
+    const node = buildPropNode(prop, view, pack, tracker, quality, () => {}, terrainProvider, undefined, scope, packs, features)
     applyBridgeRailPose(node, terrain.bridgeRailPoses.get(prop.id))
     styleObject(node, true)
     lamps?.attach(node)
@@ -99,7 +100,7 @@ function* mountStackedFloor({ view, relative }: StackedFloorView3D, active: Worl
     props.set(prop.id, node)
     content.add(node)
   }
-  return { floor, content, architecture, props,
+  return { floor, content, architecture, props, terrain,
     applySurface: surfaceVisuals(terrain, architecture.group, view, tracker, undefined, { pack, resolvePack, quality }) }
 }
 
@@ -109,18 +110,32 @@ export class StackedFloors {
   readonly group = new THREE.Group()
   readonly tracker = new ResourceTracker()
   readonly bounds = new THREE.Box3()
+  readonly terrains: TerrainScene[] = []
+  private readonly props: PropNode3D[] = []
+
+  applyFeatures(features: RenderFeatures) {
+    applyPropRenderFeatures(this.props, features)
+    for (const terrain of this.terrains) {
+      terrain.applyRenderFeatures?.(features)
+      terrain.setFluidFeatures?.(features, false)
+    }
+  }
+
   readonly surfaces: ReturnType<typeof surfaceVisuals>[] = []
   private readonly batches: ({ props: StaticPropBatches; walls: WallRenderBatches } | TransparentFloorBatches)[] = [];
 
   *build(siblings: readonly StackedFloorView3D[], active: WorldViewV2, pack: ThreeThemePack, quality: ThreeQuality,
-    mode: SurfaceTextureMode, lamps?: LampShadows, packs?: ReadonlyMap<string, ThreeThemePack>): BuildSteps<void> {
+    mode: SurfaceTextureMode, lamps?: LampShadows, packs?: ReadonlyMap<string, ThreeThemePack>, features?: RenderFeatures): BuildSteps<void> {
+    if (features) setSurfaceDetailFeatures(this.tracker, features)
     this.group.name = 'multi-floor-context'
     this.group.position.y = active.floor.elevationMm / 1000
     this.group.updateMatrixWorld()
     const scope = lamps ? {} : undefined
     for (const sibling of siblings) {
-      const { floor, content, architecture, props, applySurface } = yield* mountStackedFloor(sibling, active, pack, this.tracker,
-        quality, mode, lamps, scope, packs)
+      const { floor, content, architecture, props, terrain, applySurface } = yield* mountStackedFloor(sibling, active, pack, this.tracker,
+        quality, mode, lamps, scope, packs, features)
+      this.terrains.push(terrain)
+      this.props.push(...props.values())
       this.group.add(floor)
       this.surfaces.push(applySurface)
       yield

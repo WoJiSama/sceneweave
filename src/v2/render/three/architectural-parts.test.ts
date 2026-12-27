@@ -1,11 +1,36 @@
 import { describe, expect, it, vi } from 'vitest'
-import { BoxGeometry, BufferGeometry, Group, Mesh, MeshStandardMaterial } from 'three'
+import { BoxGeometry, BufferGeometry, Group, Matrix4, Mesh, MeshStandardMaterial, Quaternion, Vector3 } from 'three'
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js'
-import { architecturalBox, assembleArchitecture } from './architectural-parts.js'
+import { architecturalBox, assembleArchitecture, boxShape } from './architectural-parts.js'
 import { BeveledWindowTrim, BuildingPieces } from './building-detail-meshes.js'
 import { ResourceTracker } from './resource-tracker.js'
 
 describe('local architecture templates', () => {
+  it('keeps the exact face order, translation rounding and normals of tilted and diagonal beams', () => {
+    const size: [number, number, number] = [.02300000031, 8.123456789, 1 / 11]
+    const at: [number, number, number] = [-1.7320508, .1, -245.78975]
+    const beam = new Quaternion().setFromUnitVectors(new Vector3(0, 1, 0), new Vector3(4, -6, 1).normalize())
+    for (const rotation of [undefined, new Matrix4().makeRotationZ(-Math.PI / 4),
+      new Matrix4().makeRotationY(Math.PI), new Matrix4().makeRotationFromQuaternion(beam)]) {
+      const source = new BoxGeometry(...size)
+      if (rotation) source.applyMatrix4(rotation)
+      source.translate(...at)
+      const shape = boxShape(size, rotation)
+      const actual = assembleArchitecture([{ shape, at }])!
+      // Corner masonry can edit its private positions in place.
+      shape.vertices.fill(99)
+      expect(boxShape(size, rotation).vertices[0]).not.toBe(99)
+      for (const key of ['position', 'normal', 'uv']) expect(actual.attributes[key].array).toEqual(source.attributes[key].array)
+      expect(actual.index!.array).toEqual(source.index!.array)
+      source.computeBoundingBox()
+      source.computeBoundingSphere()
+      expect(actual.boundingBox).toEqual(source.boundingBox)
+      expect(actual.boundingSphere).toEqual(source.boundingSphere)
+      source.dispose()
+      actual.dispose()
+    }
+  })
+
   it('keeps every original triangle, normal and UV seam on tilted bevels and rotated tower blocks', () => {
     const tracker = new ResourceTracker()
     const size: [number, number, number] = [.12826, .179312, .155]

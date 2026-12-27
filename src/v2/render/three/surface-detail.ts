@@ -1,9 +1,9 @@
 import * as THREE from 'three'
-import type { SurfaceDetailKind, SurfaceDetailRecipe, WorldViewV2, resolveVisuals } from '@sceneweave/core'
+import type { RenderFeatures, SurfaceDetailKind, SurfaceDetailRecipe, WorldViewV2, resolveVisuals } from '@sceneweave/core'
 import { hasNonZeroHeightfield } from '@sceneweave/terrain'
 import type { EffectFrame } from './effect-frame.js'
 import type { ThreeQuality } from './prop-adapter.js'
-import type { ResourceTracker } from './resource-tracker.js'
+import { ResourceTracker } from './resource-tracker.js'
 import { builtinMaterialColor } from './builtin-material-color.js'
 import { lampAtlasId, plainLampShader, wrapsWithLampShader } from './lamp-shadows.js'
 import { surfaceNoiseTexture, surfaceWaterDetails, surfaceWaterTexture, type SurfaceWaterDetails } from './surface-detail-textures.js'
@@ -11,7 +11,7 @@ import { surfaceNoiseTexture, surfaceWaterDetails, surfaceWaterTexture, type Sur
 export { surfaceWaterDetails, type SurfaceWaterDetails } from './surface-detail-textures.js'
 
 type SurfaceSettings = ReturnType<typeof resolveVisuals>['surface']
-type SurfaceFrame = Pick<EffectFrame, 'quality' | 'purpose' | 'fast' | 'detailScale'>
+type SurfaceFrame = Pick<EffectFrame, 'features' | 'quality' | 'purpose' | 'fast' | 'detailScale'>
 
 export interface SurfaceDetailOptions {
   kind: SurfaceDetailKind
@@ -32,6 +32,9 @@ export const nativePathShading = new WeakMap<THREE.BufferGeometry, number>()
 
 const kinds: Record<SurfaceDetailKind, number> = { wall: 0, stone: 1, wood: 2, roof: 3, terrain: 4 }
 const frames = new WeakMap<ResourceTracker, { value: THREE.Vector4 }>()
+const rockScales = new WeakMap<ResourceTracker, number>()
+const surfaceEnabled = new WeakMap<ResourceTracker, boolean>()
+const noiseOwners = new WeakMap<ResourceTracker, ResourceTracker>()
 
 interface SurfaceWaterLayer {
   readonly id: number
@@ -57,11 +60,16 @@ export function setSurfaceDetailWater(tracker: ResourceTracker, view: WorldViewV
   }
   if (tracker.isDisposed() || layer.view === view) return layer
   layer.view = view
+  if (surfaceEnabled.get(tracker) !== false) refreshSurfaceWaterLayer(tracker, key, layer, view)
+  return layer
+}
+
+function refreshSurfaceWaterLayer(tracker: ResourceTracker, key: string, layer: SurfaceWaterLayer, view: WorldViewV2) {
   const masked = view.audience === 'player' && view.privacyMasks.length > 0
   const waters = masked ? [] : view.terrainAreas.filter(item => item.kind === 'water')
   const signature = waters.length ? JSON.stringify([view.floor.elevationMm, view.floor.implicitWaterLevel,
     hasNonZeroHeightfield(view.floor.heightfield), waters.map(item => [item.polygonMm, item.elevationMm, item.fluid?.liquid, item.fluid?.surfaceElevationMm])]) : ''
-  if (layer.signature === signature) return layer
+  if (layer.signature === signature) return
   layer.signature = signature
   const old = layer.swShoreAtlas.value
   const data = signature ? surfaceWaterDetails(view) : undefined
@@ -69,7 +77,7 @@ export function setSurfaceDetailWater(tracker: ResourceTracker, view: WorldViewV
     if (old) tracker.disposeTexture(old)
     layer.swShoreAtlas.value = null
     layer.swShoreRect.value.set(0, 0, 0, 0)
-    return layer
+    return
   }
   // Terrain, props and walls have separate owners but read the same
   // immutable projection. A changed shape takes a new source even when
@@ -93,7 +101,6 @@ export function setSurfaceDetailWater(tracker: ResourceTracker, view: WorldViewV
   layer.swShoreAtlas.value = texture
   layer.swShoreRect.value.copy(data.region)
   layer.swShoreElevations.value.copy(data.elevations)
-  return layer
 }
 
 const shoreSources = new Map<string, WeakRef<THREE.DataTexture['source']>>()
@@ -107,10 +114,64 @@ export function frameUniform(tracker: ResourceTracker, quality: ThreeQuality = '
   return state
 }
 
+export function rockFrameUniform(tracker: ResourceTracker, quality?: ThreeQuality) {
+  const frame = frameUniform(tracker, quality)
+  const value = new THREE.Vector4()
+  return { get value() {
+    const scale = rockScales.get(tracker)
+    return scale === undefined ? frame.value : value.copy(frame.value).setX(scale)
+  } }
+}
+
+function rockScale(features: RenderFeatures, cap: number) {
+  return Math.min(cap, features.detail.rockDetail === 'full' ? 1 : features.detail.rockDetail === 'standard' ? .55 : 0)
+}
+
+export function setSurfaceDetailFeatures(tracker: ResourceTracker, features: RenderFeatures): void {
+  if (tracker.isDisposed()) return
+  rockScales.set(tracker, rockScale(features, 1))
+  const enabled = features.detail.surfaceShader
+  if (surfaceEnabled.get(tracker) === enabled) return
+  surfaceEnabled.set(tracker, enabled)
+  frameUniform(tracker).value.x = +enabled
+  if (!enabled) {
+    noiseOwners.get(tracker)?.disposeAll()
+    noiseOwners.delete(tracker)
+  }
+  for (const [key, layer] of waterLayers.get(tracker) ?? []) {
+    if (enabled && layer.view) refreshSurfaceWaterLayer(tracker, key, layer, layer.view)
+    else if (layer.swShoreAtlas.value) {
+      tracker.disposeTexture(layer.swShoreAtlas.value)
+      layer.swShoreAtlas.value = null
+      layer.swShoreRect.value.set(0, 0, 0, 0)
+      layer.signature = undefined
+    }
+  }
+}
+
+function surfaceGrain(tracker: ResourceTracker) {
+  const enabled = surfaceEnabled.get(tracker)
+  if (tracker.isDisposed() || enabled === false) return null
+  if (enabled === undefined) return surfaceNoiseTexture(tracker)
+  let owner = noiseOwners.get(tracker)
+  if (!owner) {
+    const created = new ResourceTracker()
+    const detach = tracker.onDispose(() => created.disposeAll())
+    created.onDispose(detach)
+    noiseOwners.set(tracker, owner = created)
+  }
+  return surfaceNoiseTexture(owner)
+}
+
 /** Fast viewport gestures skip microdetail branches. Captures and export keep full detail. */
 export function setSurfaceDetailFrame(tracker: ResourceTracker, frame: SurfaceFrame, settings?: SurfaceSettings) {
   const state = frameUniform(tracker)
-  state.value.x = frame.purpose !== 'viewport' ? 1 : frame.fast ? 0 : Math.min(frame.quality === 'balanced' ? .55 : 1, frame.detailScale ?? 1)
+  const cap = frame.purpose !== 'viewport' ? 1 : frame.fast ? 0 : frame.detailScale ?? 1
+  if (frame.features) {
+    setSurfaceDetailFeatures(tracker, frame.features)
+    rockScales.set(tracker, rockScale(frame.features, cap))
+  }
+  state.value.x = frame.features?.detail.surfaceShader === false ? 0 : Math.min(cap, frame.purpose !== 'viewport' || frame.quality === 'high' ? 1 : .55)
   if (settings) setSurfaceDetailSettings(tracker, settings)
 }
 
@@ -321,6 +382,27 @@ export function surfaceDetailInstanceColor(material: THREE.Material) {
   if (same) return color
 }
 
+function installSurfaceShader(source: Standard, material: Standard, hasWater: boolean, uniforms: object) {
+  const previous = source.onBeforeCompile, previousKey = source.customProgramCacheKey
+  const defaultKey = previousKey === THREE.Material.prototype.customProgramCacheKey ? previous.toString() : undefined
+  material.customProgramCacheKey = () => (defaultKey ?? previousKey.call(source)) + (hasWater ? '/sw-surface/water' : '/sw-surface/dry')
+  material.onBeforeCompile = (shader, renderer) => {
+    previous.call(material, shader, renderer)
+    Object.assign(shader.uniforms, uniforms)
+    shader.vertexShader = vertex + shader.vertexShader.replace('#include <project_vertex>', '#include <project_vertex>\n' + vertexPosition)
+    shader.fragmentShader = (hasWater ? '#define SW_SURFACE_WATER\n' : '') + fragment + shader.fragmentShader.replace(
+      '#include <clearcoat_normal_fragment_begin>', finish + '\n#include <clearcoat_normal_fragment_begin>')
+  }
+}
+
+/** Compile-only samples never draw. Use the exact editable shader without
+ * preparing noise textures or a projection of the floor's waterline. */
+export function stageSurfaceShader(sample: Standard, recipe?: SurfaceDetailRecipe) {
+  if (recipe && (recipe.relief || recipe.staining || recipe.moss) && !sample.transparent && !sample.emissive.getHex()) {
+    installSurfaceShader(sample, sample, true, {})
+  }
+}
+
 /** Clone the assigned lit material, retain upstream GLSL and all authored PBR textures. */
 export function attachSurfaceDetail(source: Standard, tracker: ResourceTracker, options: SurfaceDetailOptions): Standard {
   const { kind, recipe, quality, water, waterLayer, imported, localGrain, mossTint } = options
@@ -352,12 +434,10 @@ export function attachSurfaceDetail(source: Standard, tracker: ResourceTracker, 
   const material = tracker.trackMaterial(source.clone(), true)
   material.onBeforeRender = source.onBeforeRender
   if (source.defines) material.defines = { ...source.defines }
-  const previous = source.onBeforeCompile, previousKey = source.customProgramCacheKey
-  const defaultKey = previousKey === THREE.Material.prototype.customProgramCacheKey ? previous.toString() : undefined
   const hasWater = Boolean(waterLayer || water)
   const frame = frameUniform(tracker, quality)
   const uniforms = {
-    swSurfaceNoise: { value: surfaceNoiseTexture(tracker) }, swDetailFrame: frame,
+    swSurfaceNoise: { get value() { return surfaceGrain(tracker) } }, swDetailFrame: frame,
     swDetailRecipe: { value: new THREE.Vector4(recipe.relief, recipe.staining, recipe.moss, weight) },
     swDetailPlacement: { value: new THREE.Vector4(options.elevationMm / 1000, kinds[kind], grain, options.pathShade ?? 0) },
     swDetailMoss: { value: moss },
@@ -368,19 +448,12 @@ export function attachSurfaceDetail(source: Standard, tracker: ResourceTracker, 
       swShoreRect: { value: water.region }, swShoreElevations: { value: water.elevations },
     }),
   }
-  material.customProgramCacheKey = () => (defaultKey ?? previousKey.call(source)) + (hasWater ? '/sw-surface/water' : '/sw-surface/dry')
-  material.onBeforeCompile = (shader, renderer) => {
-    previous.call(material, shader, renderer)
-    Object.assign(shader.uniforms, uniforms)
-    shader.vertexShader = vertex + shader.vertexShader.replace('#include <project_vertex>', '#include <project_vertex>\n' + vertexPosition)
-    shader.fragmentShader = (hasWater ? '#define SW_SURFACE_WATER\n' : '') + fragment + shader.fragmentShader.replace(
-      '#include <clearcoat_normal_fragment_begin>', finish + '\n#include <clearcoat_normal_fragment_begin>')
-  }
+  installSurfaceShader(source, material, hasWater, uniforms)
   installed.add(material)
   if (instanceBase && colored) instanceColors.set(material, { base: instanceBase, multiplier: colored.multiplier })
   if (Object.getPrototypeOf(source) === THREE.MeshStandardMaterial.prototype && plainLampShader(source)) {
     batchable.set(material, { hooks: [material.onBeforeCompile, material.customProgramCacheKey], worldGrain: !localGrain,
-      uniformKey: uniforms.swSurfaceNoise.value.id + '/' + lampAtlasId(source) + '/' + variantKey })
+      uniformKey: lampAtlasId(source) + '/' + variantKey })
   }
   materials.set(variantKey, material)
   material.addEventListener('dispose', () => {

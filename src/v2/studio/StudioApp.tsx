@@ -2,7 +2,8 @@ import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRe
 import type { WorldDocumentV2 } from '@sceneweave/core'
 import type { MiniaturePreset } from '@sceneweave/pack-miniatures'
 import type { createMiniatureLibrary, createProjectStorage, MapArchiveScope, MapDirectoryImportV2, MapLinkV2, MapLocationV2, StoredMiniature } from '@sceneweave/storage'
-import { readHomeMapDirectory, readHomeMiniatures, type HomeMiniatureSummary, type MapDirectoryV2, type MapSummaryV2 } from '@sceneweave/storage/home-index'
+import { projectReaderThreshold, readHomeMapDirectory, readHomeMiniatures, unpackInWorker, withPreparedProjectReader,
+  type HomeMiniatureSummary, type MapDirectoryV2, type MapSummaryV2 } from '@sceneweave/storage/home-index'
 import { StudioHome, type HomeGallery, type HomeTab } from './StudioHome.js'
 import { StudioNewTokenModal } from './StudioTokenHome.js'
 import type { HomeActionError } from './studio-home-ui.js'
@@ -11,8 +12,8 @@ import type { WorkspaceSession } from './open-project.js'
 import { downloadBlob } from './download-blob.js'
 import type { DirectoryEdit } from './StudioMapDirectory.js'
 import type { BlankMapSize, BlankStarterKey, StarterShowcaseKey, StudioAtlasProps, StudioBlueprintModalProps, StudioNewMapEntry } from './studio-types.js'
-import { DEFAULT_CREATION_THEME, type CreationThemeId } from './pack-registry.js'
-import { riversideShowcaseThemes, showcases, showcaseUrl, type ShowcaseProgress } from './studio-showcases.js'
+import { DEFAULT_CREATION_THEME, prefetchThreeThemePack, type CreationThemeId } from './pack-registry.js'
+import { readShowcaseBytes, riversideShowcaseThemes, showcases, showcaseUrl, type ShowcaseProgress } from './studio-showcases.js'
 import type { UnderlayMapDraft } from './underlay-import.js'
 import type { UvttMap } from './uvtt-import.js'
 import { applyUiTheme, readUiTheme, writeUiTheme, type UiTheme } from './ui-theme.js'
@@ -59,11 +60,13 @@ function prefetchMaps() {
   void Promise.all([loadCore(), loadStorage(), loadWorkspace()]).catch(() => {})
 }
 
-// Separate schema initialization from the editor bundle's module evaluation.
-// This also overlaps worker validation with the remaining downloads.
+// Begin module downloads alongside project validation. Only explicit 3D opens
+// need a renderer before the workspace is mounted.
 function prefetchWorkspace(startIn3D = false) {
-  void loadCore().then(() => Promise.all([loadWorkspace(), loadWorkspaceStyles(),
-    startIn3D && import('@sceneweave/render-three')])).catch(() => {})
+  void Promise.all([loadCore(), loadStorage(), loadProjectTools(), StudioWorkspace.preload(),
+    !startIn3D && import('@sceneweave/render-canvas2d').then(module => module.preparePlanWorker(document)),
+    startIn3D && import('@sceneweave/render-three').then(module => module.prewarmViewportRenderer()),
+    startIn3D && import('three')]).catch(() => {})
 }
 
 function prefetchTokens() {
@@ -154,14 +157,32 @@ function assertEmbeddedAssets(doc: WorldDocumentV2) {
   }
 }
 
+function freshProjectId() {
+  return crypto.randomUUID?.() ?? Array.from(crypto.getRandomValues(new Uint8Array(16)),
+    byte => byte.toString(16).padStart(2, '0')).join('')
+}
+
 function copyProject(doc: WorldDocumentV2): WorldDocumentV2 {
   assertEmbeddedAssets(doc)
-  const id = crypto.randomUUID?.() ?? Array.from(crypto.getRandomValues(new Uint8Array(16)),
-    byte => byte.toString(16).padStart(2, '0')).join('')
-  return { ...doc, id }
+  return { ...doc, id: freshProjectId() }
 }
 
 type ShowcaseCache = Map<StarterShowcaseKey, Uint8Array<ArrayBuffer>>
+
+// Small, bounded transfers can reach the validator before the workspace
+// modules finish evaluating. The archive reader enforces all actual limits.
+const earlyBytes = 1024 * 1024
+async function readOpeningArchive(bytes: Uint8Array) {
+  const limit = bytes.length <= earlyBytes ? earlyBytes : (await loadCore()).ARCHIVE_LIMITS.compressedBytes
+  if (bytes.length > limit) throw new Error('Invalid project ZIP archive')
+  const [entries, storage, tools] = await Promise.all([
+    bytes.length < projectReaderThreshold ? undefined : unpackInWorker(bytes, limit),
+    loadStorage(),
+    loadProjectTools(),
+  ])
+  const archive = storage.readOpeningArchive(entries ?? bytes)
+  return tools.openMapText(archive.text, archive.embedded)
+}
 
 export async function loadShowcase(key: StarterShowcaseKey, report?: (progress: ShowcaseProgress) => void,
   cache?: ShowcaseCache): Promise<WorldDocumentV2> {
@@ -178,19 +199,30 @@ export async function loadShowcase(key: StarterShowcaseKey, report?: (progress: 
     return { ...doc, environment: { ...doc.environment, stageMode: 'landscape' } }
   }
   const cached = cache?.get(key)
-  if (cached) return (await loadStorage()).readProjectArchiveV2(cached)
-  report?.({ name, received: 0 })
-  const [response, { ARCHIVE_LIMITS }, { readProjectArchiveV2 }, { readShowcaseBytes }] = await Promise.all([
-    fetch(showcaseUrl(key)), loadCore(), loadStorage(), loadProjectTools(),
-  ])
-  if (!response.ok) throw new Error(`样板下载失败（${response.status}）`)
-  const bytes = await readShowcaseBytes(response, ARCHIVE_LIMITS.compressedBytes, name, report)
-  // Let the progress UI commit even when a worker isn't available.
-  if (report) await new Promise(resolve => setTimeout(resolve, 0))
-  const doc = await readProjectArchiveV2(bytes)
-  // Retain only validated, ready-to-download ZIPs. Each preview gets a fresh document.
-  if (doc.name === name && bytes.length <= 1024 * 1024) cache?.set(key, bytes)
-  return { ...doc, name }
+  return withPreparedProjectReader(async () => {
+    if (cached) return readOpeningArchive(cached)
+    report?.({ name, received: 0 })
+    const request = new AbortController()
+    try {
+      const response = await fetch(showcaseUrl(key), { signal: request.signal })
+      if (!response.ok) throw new Error(`样板下载失败（${response.status}）`)
+      const length = Number(response.headers.get('Content-Length'))
+      const bounded = !response.headers.get('Content-Encoding') && Number.isSafeInteger(length) && length > 0 && length <= earlyBytes
+      const limit = bounded ? earlyBytes : (await loadCore()).ARCHIVE_LIMITS.compressedBytes
+      const bytes = await readShowcaseBytes(response, limit, name, report)
+      if (report && (typeof Worker === 'undefined' || bytes.length < projectReaderThreshold)) {
+        await new Promise(resolve => setTimeout(resolve, 0))
+      }
+      const doc = await readOpeningArchive(bytes)
+      // Retain only validated, ready-to-download ZIPs. Each preview gets a fresh document.
+      if (doc.name === name && bytes.length <= earlyBytes) cache?.set(key, bytes)
+      return doc.name === name ? doc : (await loadCore()).copyWorldIdentity(doc, doc.id, name)
+    } catch (error) {
+      // A module can fail while fetch is still reporting progress.
+      request.abort()
+      throw error
+    }
+  }, cached?.length, 'archive')
 }
 
 async function withProjectLock<T>(id: string, action: () => Promise<T>): Promise<T> {
@@ -401,6 +433,7 @@ export function StudioApp() {
   const open = useCallback(async (doc: WorldDocumentV2, options: WorkspaceStart & {
     saved?: boolean; preview?: boolean; previous?: WorkspaceSession; containerId?: string | null
   } = {}) => {
+    if (options.startIn3D) void prefetchThreeThemePack(doc.packId).catch(() => {})
     const next = await makeSession(doc, options.saved === true, options.containerId ?? null, options.preview, options.startIn3D)
     if (options.previous && !(await flush(options.previous))) return
     setBusyLabel(doc.packId === 'miniatures' ? '正在打开棋子工坊…' : '正在打开工作区…')
@@ -462,11 +495,13 @@ export function StudioApp() {
   }, [runHomeTask])
 
   const openShowcase = useCallback((key: StarterShowcaseKey, startIn3D = false, containerId: string | null = null) => {
-    prefetchWorkspace(startIn3D)
     prepareShowcase(key, async doc => {
       setBusyLabel('正在打开工作区…')
-      await open(copyProject(doc), { containerId, startIn3D, preview: true })
+      assertEmbeddedAssets(doc)
+      const { copyWorldIdentity } = await loadCore()
+      await open(copyWorldIdentity(doc, freshProjectId(), doc.name), { containerId, startIn3D, preview: true })
     })
+    prefetchWorkspace(startIn3D)
   }, [open, prepareShowcase])
 
   function createBlankMap(theme: BlankStarterKey, size: BlankMapSize, packId: CreationThemeId, containerId: string | null) {
@@ -577,7 +612,7 @@ export function StudioApp() {
 
   const openStoredMap = useCallback(async (id: string, active?: WorkspaceSession) => {
     if (directory.maps.some(map => map.id === id && map.packId !== 'miniatures')) prefetchWorkspace()
-    const doc = await directoryStorage.loadProject(id)
+    const doc = await withPreparedProjectReader(() => directoryStorage.loadProject(id))
     if (!doc || (active && doc.packId === 'miniatures')) throw new Error('找不到这张本地地图。')
     const next = await makeSession(doc, true, directory.maps.find(map => map.id === id)?.containerId ?? null)
     if (active && !(await flush(active))) return
@@ -602,7 +637,7 @@ export function StudioApp() {
     const destination = outgoing ? link.target : link.source
     if (!origin) throw new Error('此入口不在当前地图。')
     if (!destination) throw new Error('此入口尚未关联目标。')
-    const target = await storage.loadProject(destination.mapId)
+    const target = await withPreparedProjectReader(() => storage.loadProject(destination.mapId))
     const arrival = target && target.packId !== 'miniatures' && resolveMapLocation(target, destination)
     if (!target || !arrival) throw new Error('找不到入口关联的地图、楼层或落点。')
     const next = await makeSession(target, true, directory.maps.find(map => map.id === target.id)?.containerId ?? null)
@@ -737,11 +772,27 @@ export function StudioApp() {
     let next: WorkspaceSession | undefined
     runHomeTask('正在导入工程…', async () => {
       if (!next) {
-        const imported = await (await loadProjectTools()).readProjectFile(file)
+        const archive = filename.endsWith('.sceneweave2.zip')
+        const imported = await withPreparedProjectReader(async () => {
+          void loadStorage().catch(() => {})
+          if (archive) {
+            if (file.size >= projectReaderThreshold && file.size <= earlyBytes) return readOpeningArchive(new Uint8Array(await file.arrayBuffer()))
+            return readOpeningArchive(await (await loadProjectTools()).readArchiveBytes(file))
+          }
+          if (filename.endsWith('.json')) {
+            // Large raw documents still need off-thread JSON parsing and
+            // validation. Only the archive reader starts from binary entries.
+            const text = await file.text()
+            if (text.length >= projectReaderThreshold) return (await loadStorage()).readProjectJsonV2(text)
+            return (await loadProjectTools()).openMapText(text)
+          }
+          return (await loadProjectTools()).readProjectFile(file)
+        }, file.size, archive ? 'archive' : 'document')
         assertEmbeddedAssets(imported)
         const storage = await getStorage()
         const projects = await storage.listProjects()
-        const doc = projects.some(map => map.id === imported.id) ? copyProject(imported) : imported
+        const doc = projects.some(map => map.id === imported.id)
+          ? (await loadCore()).copyWorldIdentity(imported, freshProjectId(), imported.name) : imported
         const session = await makeSession(doc, true, target)
         await storage.importDirectory({ maps: [{ doc, containerId: session.containerId }], containers: [], links: [] })
         next = session

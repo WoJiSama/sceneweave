@@ -1,8 +1,8 @@
 import * as THREE from 'three'
 import { NATURAL_BIOMES } from '@sceneweave/core'
-import type { BoundsMm, WorldViewV2 } from '@sceneweave/core'
-import { createNaturalField, hasRockMassHosts, naturalChanges, type NaturalField, type TerrainBoundsM } from '@sceneweave/terrain'
-import { detailSize, lendDetailSamples, sampleDetails, samplePixels, sampleSize, type NaturalPixels, type Channels, type DetailSamples } from './natural-samples.js'
+import type { BoundsMm, RenderFeatures, WorldViewV2 } from '@sceneweave/core'
+import { createGroundTransfer, createNaturalField, hasRockMassHosts, naturalChanges, type NaturalField, type TerrainBoundsM } from '@sceneweave/terrain'
+import { detailSize, lendDetailSamples, sampleDetails, sampleDetailSteps, samplePixels, sampleSize, type NaturalPixels, type Channels, type DetailSamples } from './natural-samples.js'
 import type { BuildSteps } from './build-steps.js'
 
 type GroundSamples = Channels & Pick<NaturalPixels, 'detail'>
@@ -14,7 +14,7 @@ const pending = new WeakSet<NaturalPixels>()
 /** The hidden viewport owns all floor buffers. A single worker pulls one
  * floor at a time, so opening many floors does not multiply worker memory,
  * saturate low-core machines, or generate the common biome detail twice. */
-export function startGroundRasters(views: readonly WorldViewV2[]) {
+export function startGroundRasters(views: readonly WorldViewV2[], features?: RenderFeatures) {
   if (typeof Worker === 'undefined') return
   const jobs: RasterJob[] = [], pixels = new Map<string, NaturalPixels>()
   let detail: Uint8Array<ArrayBuffer> | undefined
@@ -27,7 +27,7 @@ export function startGroundRasters(views: readonly WorldViewV2[]) {
     const size = sampleSize(bounds)
     const cells = size.width * size.height
     if (cells < 8192) continue
-    if (!detailPixels) detail ??= new Uint8Array(detailSize ** 2 * NATURAL_BIOMES.length * 4)
+    if (!detailPixels && features?.detail.surfaceShader !== false) detail ??= new Uint8Array(detailSize ** 2 * NATURAL_BIOMES.length * 4)
     const bytes = cells * 4
     const channels = { view, detail, colors: new Uint8Array(bytes), biomes: new Uint8Array(bytes), controls: new Uint8Array(bytes) }
     jobs.push({ pixels: channels, bounds })
@@ -35,8 +35,10 @@ export function startGroundRasters(views: readonly WorldViewV2[]) {
   }
   if (!jobs.length) return
   const extra = views.length > 1 && !detailPixels ? {
-    waves: views.some(v => v.terrainAreas.some(a => a.kind === 'water')),
-    leaves: views.some(hasRockMassHosts),
+    grain: !features || features.detail.surfaceShader || features.detail.rockDetail !== 'basic',
+    clouds: !features || features.postFx.volumetrics,
+    waves: (!features || features.waterOptics === 'full') && views.some(v => v.terrainAreas.some(a => a.kind === 'water')),
+    leaves: (!features || features.detail.edgeFoliage) && views.some(hasRockMassHosts),
   } : undefined
   let releaseSamples: (() => void) | undefined
   let worker: Worker | undefined
@@ -45,9 +47,9 @@ export function startGroundRasters(views: readonly WorldViewV2[]) {
     if (cursor === jobs.length) return
     const { pixels: { view }, bounds } = jobs[cursor]
     deadline = performance.now() + 1500
-    // Never clone embedded media or extension data into a sampling job.
-    worker!.postMessage({ view: { ...view, assets: {}, notes: [], lights: [], extensions: undefined }, bounds, detail: !!detail && !cursor,
-      extra: cursor === jobs.length - 1 ? extra : undefined })
+    const { pack, runs, buffers } = createGroundTransfer()
+    worker!.postMessage({ view: pack(view), runs, bounds, detail: !!detail && !cursor,
+      extra: cursor === jobs.length - 1 && extra && Object.values(extra).some(Boolean) ? extra : undefined }, buffers)
   }
   function write(data: GroundSamples) {
     const target = jobs[cursor].pixels
@@ -128,6 +130,12 @@ function sameRasterInput(source: WorldViewV2, target: WorldViewV2) {
 }
 
 /** Repeatable albedo variation, two slope components, and roughness. */
+export function* createNaturalDetailTextureSteps(prepared?: Uint8Array<ArrayBuffer>) {
+  const data = prepared ?? detailPixels ?? (yield* sampleDetailSteps())
+  detailPixels ??= data
+  return createNaturalDetailTexture(data)
+}
+
 export function createNaturalDetailTexture(prepared?: Uint8Array<ArrayBuffer>): THREE.DataArrayTexture {
   const data = prepared ?? (detailPixels ??= sampleDetails())
   const texture = new THREE.DataArrayTexture(data, detailSize, detailSize, NATURAL_BIOMES.length)

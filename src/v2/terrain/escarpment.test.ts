@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest'
-import { createBlankWorld, escarpmentCourses, filterSceneForAudience, type EscarpmentV2, type WorldPointMm } from '@sceneweave/core'
+import { createBlankWorld, escarpmentCourses, filterSceneForAudience, pointInPolygonMm, type EscarpmentV2, type WorldPointMm } from '@sceneweave/core'
 import { escarpmentPanels } from './escarpment.js'
-import { compileGeology } from './geology.js'
+import { cliffRootAttached, compileGeology } from './geology.js'
 import { compileSpatialQuery } from './spatial-query.js'
 import { rockVertexIndex } from './excavation-weld.js'
 import { createTerrainProvider } from './provider.js'
@@ -43,6 +43,33 @@ function shellEdges({ geology, cliff }: ReturnType<typeof fixture>) {
 function facesOf(cliff: EscarpmentV2) {
   return escarpmentPanels([cliff], () => 0).panels.map(p => p.face)
 }
+
+it('keeps flank contacts strictly inside both the cliff and the excavated solid', () => {
+  const { doc, floorId, cliff } = fixture(800, (doc, c) => {
+    doc.excavations = [{ id: 'arch', floorId: c.floorId, terrainFloorId: c.floorId, visibility: 'public',
+      polygonMm: rect(9000, 8000, 15000, 16000), bottomElevationMm: 2000, clearHeightMm: 4300,
+      ceiling: { kind: 'arch', riseMm: 1800, axisDeg: 90 } }]
+  })
+  for (const audience of ['gm', 'player'] as const) {
+    const geology = compileGeology(filterSceneForAudience(doc, audience))
+    let attached = 0, excavated = 0
+    for (const x of [8999, 9000, 12000, 15000, 15001]) for (const y of [11000, 12000, 12300, 12800]) {
+      const host = geology.terrainIntervalsAt(floorId, p(x, y), 'host')
+      const spans = geology.terrainIntervalsAt(floorId, p(x, y), 'excavated')
+      for (const z of [1999.5, 2000, 5200, 6300, 8100, 9999, 10000]) {
+        const original = host.some(s => (s.topCliffId === cliff.id || s.bottomCliffId === cliff.id) &&
+          s.bottomElevationMm < z && z < s.topElevationMm)
+        const remains = spans.some(s => s.bottomElevationMm < z && z < s.topElevationMm)
+        if (original && remains) attached++
+        if (original && !remains) excavated++
+        expect(cliffRootAttached(geology, floorId, cliff.id, q(x, y, z))).toBe(original && remains)
+        expect(cliffRootAttached(geology, floorId, 'another', q(x, y, z))).toBe(false)
+      }
+    }
+    expect(attached).toBeGreaterThan(0)
+    expect(excavated).toBeGreaterThan(0)
+  }
+})
 
 it('displaces seeded vertical rock only within the envelope and preserves exact unseeded profiles', () => {
   const f = fixture(0, (_, c) => { c.seed = 0 })
@@ -352,6 +379,38 @@ it('G07 the sea meets an overhang along the actual height section', () => {
   expect(f.query.mediumAt(q(12031, 13900, 4900))).toBe('solid')
   expect(f.query.mediumAt(q(12031, 14500, 6000))).toBe('air')
   expect(f.geology.section(f.floorId, 5000).some(([a, b]) => a.y === 14000 && b.y === 14000)).toBe(true)
+})
+
+it.each([0, 3000, -2500])('preserves vertical and sloping cliff crossings around course edges (%i mm overhang)', overhang => {
+  const { geology, floorId } = fixture(overhang)
+  for (const level of [1199, 1200, 1201, 5000, 9100]) {
+    const crossing = 12000 + overhang * level / 10000
+    const slice = geology.solidSlice(floorId, level, 'surface')
+    expect(slice).toHaveLength(1)
+    const [edge] = slice[0]
+    expect(Math.max(...edge.map(([, y]) => y))).toBeCloseTo(crossing, 5)
+    const y = Math.round(crossing)
+    expect(geology.section(floorId, level)).toContainEqual([p(32000, y), p(0, y)])
+  }
+})
+
+it('keeps whole-cell compression consistent with the rock columns under folded ledges', () => {
+  const { geology, floorId } = fixture(3500, (doc, cliff) => {
+    cliff.seed = 13
+    doc.excavations = [{ id: 'portal', floorId: cliff.floorId, terrainFloorId: cliff.floorId, visibility: 'public',
+      polygonMm: rect(9400, 8000, 21200, 15800), bottomElevationMm: 2700, clearHeightMm: 3900 }]
+  })
+  expect(geology.solidSlice(floorId, 10001, 'surface')).toEqual([])
+  for (const level of [-1, 0, 4021, 9440, 10000]) {
+    const polygons = geology.solidSlice(floorId, level).map(poly => poly.map(ring => ring.map(([x, y]) => p(x, y))))
+    for (let x = 257; x < 32000; x += 1349) for (let y = 6617; y < 18000; y += 383) {
+      const q = p(x, y)
+      const inside = polygons.some(([outer, ...holes]) => pointInPolygonMm(q, outer) && !holes.some(hole => pointInPolygonMm(q, hole)))
+      const solid = geology.terrainIntervalsAt(floorId, q, 'excavated')
+        .some(span => span.bottomElevationMm <= level && span.topElevationMm >= level)
+      expect(inside, JSON.stringify([level, x, y])).toBe(solid)
+    }
+  }
 })
 
 function island(privateRock: boolean) {

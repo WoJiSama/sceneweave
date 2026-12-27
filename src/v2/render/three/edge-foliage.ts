@@ -12,6 +12,7 @@ import type { ThreeQuality } from './prop-adapter.js'
 import type { ResourceTracker } from './resource-tracker.js'
 
 export interface EdgeEcologyMountOptions {
+  readonly frameTracker?: ResourceTracker
   readonly exportStatic?: boolean
 }
 
@@ -101,7 +102,7 @@ export function* mountEdgeEcologySteps(
   const group = new THREE.Group()
   group.name = 'edge-ecology'
   group.userData.edgeEcology = true
-  const uniforms = animated ? edgeEcologyUniforms(tracker, quality) : undefined
+  const uniforms = animated ? edgeEcologyUniforms(options?.frameTracker ?? tracker, quality) : undefined
   const turfOnly = !plan.cascades.length && plan.pockets.every(p => !p.shrubs.length)
   if (opaqueTriangles) yield* mountBatch(group, opaque, tracker, uniforms, null, turfOnly)
   if (leaves && foliageTriangles) {

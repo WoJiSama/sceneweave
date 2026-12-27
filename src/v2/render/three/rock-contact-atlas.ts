@@ -8,8 +8,8 @@ import { installIndirectCapture } from './indirect-capture.js'
 import {
   encodeEcologyContactPixels, getRockEcologyRunoffs, matchesRockProjection, registerRockEcologyRunoffs,
 } from './rock-ecology.js'
-import { registerRockCustomTexture } from './rock-pbr.js'
-import { frameUniform } from './surface-detail.js'
+import { registerRockCustomTexture, unregisterRockCustomTexture } from './rock-pbr.js'
+import { rockFrameUniform } from './surface-detail.js'
 
 export function participatesInRockContacts(v: WorldViewV2) {
   if (v.floor.terrainDomain === 'none' || v.audience === 'player' && v.floor.visibility === 'gm') return false
@@ -194,7 +194,7 @@ export function bindRockContactAtlas(view: WorldViewV2, tracker: ResourceTracker
       atlases.delete(tracker)
       mounted.delete(tracker)
     })
-  } else {
+  } else if (mounted.get(tracker) !== view) {
     // Shared trackers may have more than one floor. Require exact identity.
     mounted.set(tracker, null)
   }
@@ -207,6 +207,17 @@ export function bindRockContactAtlas(view: WorldViewV2, tracker: ResourceTracker
 
 // A single nearest sample per active layer. Interpolating byte pairs or
 // unrelated elevations would create a fictitious ledge between floors.
+export function releaseRockContactAtlas(view: WorldViewV2, tracker: ResourceTracker) {
+  const floors = atlases.get(tracker)
+  const atlas = floors?.get(view)
+  if (!atlas) return false
+  const texture = atlas.uniforms.swRockContact.value
+  floors?.delete(view)
+  unregisterRockCustomTexture(tracker, texture)
+  tracker.disposeTexture(texture)
+  return true
+}
+
 export const contactGLSL = /* glsl */ `
 uniform highp sampler2DArray swRockContact;
 uniform vec4 swRockContactRect;
@@ -295,12 +306,18 @@ const skyGround = new WeakSet<THREE.MeshStandardMaterial>()
 const contactGround = new WeakSet<THREE.MeshStandardMaterial>()
 export const groundIndirect = 'reflectedLight.indirectDiffuse *= max(swSkyVisFloor,swGroundAO*swSkyAO(swGroundShelter));'
 
+export function setSkyAttributeDefaults(material: THREE.MeshStandardMaterial) {
+  const data = material as THREE.MeshStandardMaterial & { defaultAttributeValues?: Record<string, number[]> }
+  data.defaultAttributeValues = { ...data.defaultAttributeValues, [A4_SKY_VIS_ATTR]: [1], [A4_INSTANCE_SKY_VIS_ATTR]: [1] }
+}
+
 export function attachGroundSky(material: THREE.MeshStandardMaterial, tracker: ResourceTracker) {
   if (tracker.staticScene || skyGround.has(material)) return
   skyGround.add(material)
+  setSkyAttributeDefaults(material)
   const old = material.onBeforeCompile, key = material.customProgramCacheKey
-  const base = key === THREE.Material.prototype.customProgramCacheKey ? old.toString() : key.call(material)
-  material.customProgramCacheKey = () => base + '/ground-sky'
+  const base = key === THREE.Material.prototype.customProgramCacheKey ? old.toString() : undefined
+  material.customProgramCacheKey = () => (base ?? key.call(material)) + '/ground-sky'
   material.onBeforeCompile = (shader, renderer) => {
     old.call(material, shader, renderer)
     bindSkyVisibility(shader, tracker)
@@ -315,19 +332,23 @@ export function attachGroundSky(material: THREE.MeshStandardMaterial, tracker: R
 /** Apply after the ground PBR layers. Roads and authored paving never get
  * this hook. Natural ground reuses the existing rock slopes in array layer 4. */
 export function attachGroundContact(material: THREE.MeshStandardMaterial, view: WorldViewV2,
-  tracker: ResourceTracker, natural = false) {
-  const contact = rockContactAtlas(view, tracker)
-  // A suspended shell can have rain shelter but no toe pigment.
-  if (!contact || !(contact.swRockContactFlags.value.y || contact.swRockContactFlags.value.w) ||
-    tracker.staticScene || contactGround.has(material)) return
+  tracker: ResourceTracker, natural = false, dynamic = false) {
+  const contactForDraw = () => {
+    const contact = rockContactAtlas(view, tracker)
+    // A suspended shell can have rain shelter but no toe pigment.
+    return contact && (contact.swRockContactFlags.value.y || contact.swRockContactFlags.value.w) ? contact : undefined
+  }
+  if ((!dynamic && !contactForDraw()) || tracker.staticScene || contactGround.has(material)) return
   contactGround.add(material)
   attachGroundSky(material, tracker)
   const old = material.onBeforeCompile, key = material.customProgramCacheKey
-  const base = key === THREE.Material.prototype.customProgramCacheKey ? old.toString() : key.call(material)
-  material.customProgramCacheKey = () => base + '/rock-ground'
+  const base = key === THREE.Material.prototype.customProgramCacheKey ? old.toString() : undefined
+  material.customProgramCacheKey = () => (base ?? key.call(material)) + (contactForDraw() ? '/rock-ground' : '')
   material.onBeforeCompile = (shader, renderer) => {
     old.call(material, shader, renderer)
-    Object.assign(shader.uniforms, contact, { swRockFrame: frameUniform(tracker) })
+    const contact = contactForDraw()
+    if (!contact) return
+    Object.assign(shader.uniforms, contact, { swRockFrame: rockFrameUniform(tracker) })
     shader.vertexShader = 'varying vec3 swGroundWorld;\n' + shader.vertexShader.replace('#include <project_vertex>',
       '#include <project_vertex>\nswGroundWorld = (modelMatrix * vec4(transformed,1.)).xyz;')
     const hook = '#include <clearcoat_normal_fragment_begin>'

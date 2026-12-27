@@ -152,3 +152,4 @@ export async function exportThreeGroupToGlb(root: Object3D, options: StaticGlbOp
 }
 
 export { createGlbExporter } from './glb-plugin.js'
+export { prepareStaticGlbExport } from './glb-scene.js'

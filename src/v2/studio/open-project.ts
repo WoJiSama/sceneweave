@@ -1,48 +1,6 @@
 import { ARCHIVE_LIMITS, ExtensionRegistry, MINIATURE_ID, sameJsonValue, tokenDescriptor, WorldStore,
-  type WorldDocumentV2 } from '@sceneweave/core'
+  type OpeningAssets, type WorldDocumentV2 } from '@sceneweave/core'
 import { runOpeningSteps } from './opening-steps.js'
-import type { ShowcaseProgress } from './studio-showcases.js'
-
-export async function readShowcaseBytes(response: Response, maxBytes: number, name: string,
-  report?: (progress: ShowcaseProgress) => void) {
-  // Fetch decodes compressed HTTP bodies, but Content-Length counts encoded bytes.
-  const encoding = response.headers.get('Content-Encoding')
-  const length = Number(response.headers.get('Content-Length'))
-  const total = (!encoding || encoding.toLowerCase() === 'identity') && Number.isSafeInteger(length) && length > 0
-    ? length : undefined
-  const tooLarge = () => new Error(`ZIP 工程包大小超出 ${maxBytes / 1024 / 1024} MiB。`)
-  if (total && total > maxBytes) {
-    await response.body?.cancel()
-    throw tooLarge()
-  }
-  report?.({ name, received: 0, total })
-  let received = 0
-  let update: ReturnType<typeof setTimeout> | undefined
-  const stream = response.body && typeof TransformStream !== 'undefined'
-    ? response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
-        transform(chunk, controller) {
-          received += chunk.byteLength
-          if (received > maxBytes) throw tooLarge()
-          if (total && received > total) throw new Error('示范场景大小与下载信息不符，请重试。')
-          // Coalesce packets, including the last burst before a network stall.
-          if (report && update === undefined) {
-            update = setTimeout(() => {
-              update = undefined
-              report({ name, received, total })
-            }, 100)
-          }
-          controller.enqueue(chunk)
-        },
-      }))
-    : null
-  const buffer = await (stream ? new Response(stream) : response).arrayBuffer()
-    .finally(() => clearTimeout(update))
-  const bytes = new Uint8Array(buffer)
-  if (bytes.length > maxBytes) throw tooLarge()
-  if (!bytes.length || (total && bytes.length !== total)) throw new Error('示范场景下载不完整，请重试。')
-  report?.({ name, received: bytes.length, total: bytes.length, complete: true })
-  return bytes
-}
 
 export interface WorkspaceSession {
   store: WorldStore
@@ -72,6 +30,11 @@ export async function readProjectFile(file: File): Promise<WorldDocumentV2> {
     return readProjectArchiveV2(bytes)
   }
   throw new Error('请选择 .sceneweave2.zip 或 .json 工程文件。')
+}
+
+export async function openMapText(text: string, embedded?: OpeningAssets) {
+  const store = await runOpeningSteps(WorldStore.openSteps(text, undefined, embedded))
+  return store.getSnapshot()
 }
 
 /** Previews, local maps, imports and linked maps share one opening path.
@@ -104,10 +67,12 @@ export async function makeWorkspaceSession(doc: WorldDocumentV2, saved: boolean,
   const geometry = spatial || mayNeedShell ? await import('./spatial-scene.js') : undefined
   const { next, restoredGeometry } = geometry?.prepareOpeningFloatingShells(doc) ?? { next: doc, restoredGeometry: undefined }
   const options = { expandFloorBounds: true, restoredGeometry }
-  const store = spatial && !next.extensions
-    ? await runOpeningSteps(WorldStore.openSteps(JSON.stringify(next), options))
-    : new WorldStore(next, options)
+  // Reuse an immutable checked snapshot. Never serialize a caller's raw
+  // object before its descriptors and unknown keys have been inspected.
+  const store = new WorldStore(next, options)
   const snapshot = store.getSnapshot()
-  await geometry?.prepareOpeningScene(snapshot, startIn3D)
+  // Direct 3D entry can orbit the filtered floor outlines while the
+  // workspace computes supports, spills and the separate portal projection.
+  if (!startIn3D) await geometry?.prepareOpeningScene(snapshot)
   return { store, saved: saved ? next === doc ? snapshot : doc : null, pending: null, preview: preview ? snapshot : null, containerId }
 }

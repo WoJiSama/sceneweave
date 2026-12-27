@@ -50,6 +50,7 @@ export function createFantasyMedievalPack(): ThemePack3D<typeof Three, Three.Obj
   const propTextures = createFantasyPropTextures()
   return {
     id: 'fantasy-medieval',
+    setSurfaceTextureLoader: quaternius.setSurfaceTextureLoader,
     name: 'Fantasy Medieval',
     description: 'Handcrafted taverns, wooded trails, and weathered ruins with warm miniature materials and lighting.',
     renderRecipe: {

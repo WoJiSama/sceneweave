@@ -1,6 +1,6 @@
 import { HalfFloatType, RGBAFormat, UnsignedByteType, WebGLRenderTarget, type WebGLRenderer } from 'three'
 import type { A4WarmupJob } from './a4-contract.js'
-import { collectPrograms, compileMaterials, initializePrograms, waitForUploads, type Program } from './material-link.js'
+import { collectPrograms, compileMaterials, initializeQueuedPrograms, type Program } from './material-link.js'
 import { yieldToBrowser } from './build-steps.js'
 
 /** Submit each pass against its real framebuffer format. Snapshot all linked
@@ -26,15 +26,9 @@ export function warmA4Programs(renderer: WebGLRenderer, jobs: readonly A4WarmupJ
   async function finish(pending: Set<Program>) {
     // The driver links these small passes concurrently with scene assembly.
     // Avoid polling a discarded context or querying a retired material.
-    const steps = initializePrograms(renderer, pending)
+    const steps = initializeQueuedPrograms(renderer, pending)
     const gl = renderer.getContext()
     try {
-      // KHR completion only covers the linked program. A first uniform
-      // lookup can still block on other queued pass and target setup.
-      for (const _step of waitForUploads(renderer)) {
-        if (signal?.aborted || gl.isContextLost()) return
-        await yieldToBrowser()
-      }
       let start = performance.now()
       while (!signal?.aborted && !gl.isContextLost()) {
         const step = steps.next()

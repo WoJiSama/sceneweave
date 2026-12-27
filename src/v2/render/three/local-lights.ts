@@ -48,7 +48,13 @@ export class LocalLights {
   private readonly ndc = new THREE.Vector3()
   private revision = 0
 
-  constructor(private readonly cap: 16 | 32) {}
+  constructor(private cap: 0 | 16 | 32) {}
+
+  setCapacity(cap: 0 | 16 | 32) {
+    if (this.cap === cap) return
+    this.cap = cap
+    if (this.count > cap) this.reset()
+  }
 
   get count() { return this.uniforms.swLocalLightCount.value }
   /** Only changes to the light buffer actually consumed by the shaders
@@ -67,7 +73,7 @@ export class LocalLights {
   }
 
   update(camera: THREE.Camera, sources: readonly LocalLightSource[], shadows?: OcclusionRows) {
-    if (!sources.length) {
+    if (!this.cap || !sources.length) {
       if (this.count) this.reset()
       return
     }

@@ -22,7 +22,7 @@ function fixture() {
   } as unknown as THREE.WebGLRenderer
   const pass = new RefractionPass()
   const draw = (enabled = true) => pass.render(renderer, scene, camera, terrain, enabled, [helper, undefined])
-  return { pass, render, camera, group, water, helper, renderer, input, terrain, draw }
+  return { pass, render, camera, scene, group, water, helper, renderer, input, terrain, draw }
 }
 
 describe('fluid refraction capture', () => {
@@ -113,4 +113,45 @@ describe('fluid refraction capture', () => {
     expect(water.every(node => node.visible)).toBe(true)
     pass.release()
   })
+})
+
+
+it('captures a wet sibling behind a dry active floor and binds one shared target', () => {
+  const first = fixture(), second = fixture(), dry = fixture()
+  first.scene.add(second.group, dry.group)
+  Object.assign(dry.terrain, { hasFluidRefraction: false })
+  let capture: THREE.WebGLRenderTarget | null = null
+  try {
+    first.render.mockImplementation(() => {
+      const target = first.renderer.getRenderTarget()
+      if (target !== first.input) {
+        capture = target
+        expect([...first.water, ...second.water, ...dry.water].every(mesh => !mesh.visible)).toBe(true)
+      } else {
+        expect(capture).toBeTruthy()
+        expect(first.terrain.setFluidRefraction).toHaveBeenLastCalledWith(capture, expect.any(Number))
+        expect(second.terrain.setFluidRefraction).toHaveBeenLastCalledWith(capture, expect.any(Number))
+        expect(dry.terrain.setFluidRefraction).not.toHaveBeenCalled()
+      }
+    })
+    const layers = [dry.terrain, first.terrain, second.terrain]
+    first.pass.render(first.renderer, first.scene, first.camera, layers, true, [])
+    expect(first.render).toHaveBeenCalledTimes(2)
+    expect(first.pass.targetBytes).toBeGreaterThan(0)
+    expect(first.terrain.setFluidRefraction).toHaveBeenLastCalledWith()
+    expect(second.terrain.setFluidRefraction).toHaveBeenLastCalledWith()
+    first.render.mockImplementation(() => expect(first.renderer.getRenderTarget()).toBe(first.input))
+    first.pass.render(first.renderer, first.scene, first.camera, layers, false, [])
+    expect(first.render).toHaveBeenCalledTimes(3)
+    expect(first.pass.targetBytes).toBe(0)
+  } finally {
+    first.pass.release()
+    for (const item of [first, second, dry]) {
+      item.input.dispose()
+      for (const mesh of item.water) {
+        mesh.geometry.dispose()
+        for (const material of [mesh.material].flat()) material.dispose()
+      }
+    }
+  }
 })

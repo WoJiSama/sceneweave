@@ -54,6 +54,24 @@ function place(c: RockCandidate, protection: RockMassProtectionIndex, geology: G
 
 const compare = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0
 const compiled = new WeakMap<AudienceSceneV2, WeakMap<WorldViewV2, RockMassPlanV3>>()
+type StructuralBox = Pick<RockMassInstanceV3, 'id' | 'floorId' | 'proxyMm'>
+const boxes = new WeakMap<RockMassPlanV3, StructuralBox[]>()
+
+/** Pure collision input detached at solve time. A renderer can retain or
+ * modify its plan without affecting the coordinates used for light rays. */
+export function solvedStructuralBoxes(scene: AudienceSceneV2) {
+  const plans = compiled.get(scene)
+  if (!plans) return
+  const result: StructuralBox[] = []
+  for (const view of scene.floors) {
+    if (!hasRockMassHosts(view)) continue
+    const plan = plans.get(view)
+    const snapshot = plan && boxes.get(plan)
+    if (!snapshot) return
+    result.push(...snapshot)
+  }
+  return result
+}
 
 // Freeze the allocation before any seat is tested. Even a completely
 // blocked bay keeps its quota. Splits can displace only local accents.
@@ -153,6 +171,10 @@ export function* compileRockMassPlanSteps(view: WorldViewV2, scene?: AudienceSce
     const plans = compiled.get(projection) ?? new WeakMap<WorldViewV2, RockMassPlanV3>()
     const completed = plans.get(source)
     if (completed) return completed
+    if (audience === 'gm' && Object.isFrozen(projection) && projection.floors.includes(source)) {
+      boxes.set(plan, instances.filter(rock => rock.role === 'structural')
+        .map(({ id, floorId, proxyMm }) => ({ id, floorId, proxyMm: { ...proxyMm } })))
+    }
     plans.set(source, plan)
     compiled.set(projection, plans)
   }

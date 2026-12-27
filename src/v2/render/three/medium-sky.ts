@@ -1,5 +1,5 @@
 import * as THREE from 'three'
-import type { EnvironmentV2 } from '@sceneweave/core'
+import type { EnvironmentV2, LowCloudBandV2 } from '@sceneweave/core'
 
 export function skyUniforms() {
   return {
@@ -12,7 +12,8 @@ export function skyUniforms() {
   }
 }
 
-export function configureSky(u: ReturnType<typeof skyUniforms>, environment: EnvironmentV2, exposure = 1) {
+export function configureSky(u: ReturnType<typeof skyUniforms>, environment: EnvironmentV2, exposure = 1,
+  lowClouds: readonly LowCloudBandV2[] | undefined = environment.sky?.lowClouds) {
   const { sky } = environment
   const moon = sky?.moon, night = environment.timeOfDay === 'night'
   u.swSkyBody.value.set((sky?.sunVisible ?? (!!sky && !night)) ? 1 : 0, sky?.stars ?? 0, sky?.aurora ?? 0,
@@ -25,7 +26,7 @@ export function configureSky(u: ReturnType<typeof skyUniforms>, environment: Env
   const luminance = .2126 * silver.r + .7152 * silver.g + .0722 * silver.b
   silver.multiplyScalar(1 / (luminance * Math.max(1, exposure)))
   for (let i = 0; i < 2; i++) {
-    const band = sky?.lowClouds?.[i]
+    const band = lowClouds?.[i]
     const cloud = u.swCloudLayers.value[i]
     if (band) cloud.set(band.baseElevationMm / 1000, band.thicknessMm / 1000,
       1000 / (band.scaleMm ?? 33000), band.coverage ?? .55)
@@ -104,7 +105,7 @@ export const mediumSky = /* glsl */`
     return smoothstep(1.25, 7.5, t) * smoothstep(2.0, 8.0, stop - t);
   }
 
-  vec3 swLowClouds(vec3 base, vec3 ray, float stop) {
+  vec3 swLowClouds(vec3 base, vec3 ray, float stop, inout float alpha) {
     // The opaque capture leaves depth 1 at the sky. Its far-plane range
     // still bounds the march but does not represent a surface.
     bool sky = textureLod(sceneDepth, fogUV, 0.0).r >= 1.0;
@@ -141,7 +142,9 @@ export const mediumSky = /* glsl */`
       }
       float coverage = 1.0 - exp(-1.6 * integrated * stride / max(band.y, 2.0));
       float back = max(0.0, dot(ray, swSun));
-      base = mix(base, swAir * .86 + swLight * (.10 + .18 * back), coverage * cloudParams.x);
+      float opacity = coverage * cloudParams.x;
+      alpha += (1.0 - alpha) * opacity;
+      base = mix(base, swAir * .86 + swLight * (.10 + .18 * back), opacity);
     }
     return base;
   }

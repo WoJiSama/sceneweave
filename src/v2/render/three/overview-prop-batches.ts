@@ -2,7 +2,7 @@ import type { RenderCamera } from './render-camera.js'
 import * as THREE from 'three'
 import { plainLampShader } from './lamp-shadows.js'
 import { TreeShadowDepth } from './tree-shadow.js'
-import type { PropV2 } from '@sceneweave/core'
+import type { PropV2, RenderFeatures } from '@sceneweave/core'
 import type { ThreeThemePack } from './architecture.js'
 import { canInstance } from './instance-transform.js'
 import type { PackResolver } from './pack-context.js'
@@ -163,13 +163,20 @@ export class OverviewPropBatches {
   }
 
   /** Run the interactive draw with simplified props when every source is small enough on screen. */
-  renderIfDistant(camera: RenderCamera, viewportHeight: number, draw: () => void): boolean {
+  renderIfDistant(camera: RenderCamera, viewportHeight: number, draw: () => void,
+    treeOverview: RenderFeatures['detail']['treeOverview'] = 'standard'): boolean {
+    if (treeOverview === 'off') {
+      if (this.plan !== undefined) this.releasePlan()
+      this.distant = false
+      return false
+    }
     if (this.invalid || (!this.models && !this.resolvePack) || !(viewportHeight > 0) || !Number.isFinite(viewportHeight)
       || !this.group.parent || !this.root.visible || this.root.renderOrder !== 0) return false
     if (this.layout === undefined) this.layout = this.collectLayout()
     if (!this.layout) return false
     camera.updateWorldMatrix(true, false)
-    const limit = this.distant ? exitPixels : enterPixels
+    const scale = treeOverview === 'aggressive' ? 1.6 : 1
+    const limit = (this.distant ? exitPixels : enterPixels) * scale
     this.distant = projectedDiameter(this.layout, camera, viewportHeight) <= limit
     if (!this.distant) return false
 
@@ -210,7 +217,7 @@ export class OverviewPropBatches {
     const poses = new Float64Array(this.definitions.length * poseSize)
     let maxDiameter = 0
     for (const prop of this.definitions) {
-      if (prop.modelSeed === undefined || prop.modelAssetId || prop.textureAssetId || prop.sideTextureAssetId
+      if (prop.modelSeed === undefined || prop.modelAssetId || prop.packAssetId || prop.textureAssetId || prop.sideTextureAssetId
         || prop.token || prop.tint || prop.glow) continue
       const node = this.props.get(prop.id)
       if (!node || this.excluded?.has(node) || !isSourceRoot(node, this.root)) continue

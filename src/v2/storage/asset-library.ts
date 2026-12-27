@@ -1,9 +1,9 @@
 import { Dexie } from 'dexie'
 import type { Table } from 'dexie'
-import { strToU8, Unzip, UnzipInflate, unzipSync, zipSync } from 'fflate'
-import type { UnzipFileInfo, Zippable } from 'fflate'
+import { strToU8, zipSync } from 'fflate'
+import type { Zippable } from 'fflate'
 import { z } from 'zod'
-import { dataUrlFromBytes, readBinary, verifyBinaryBytes } from './archive-io.js'
+import { dataUrlFromBytes, isAssetEntry, readBinary, unpackArchive, verifyBinaryBytes } from './archive-io.js'
 import { assertSafeJsonKeys, assetUsageRoleSchema, propSchema, tokenFootprintSchema, type TokenFootprintV2 } from '@sceneweave/core'
 import type {
   AssetUsageRole, EmbeddedAssetV2, Id, OpeningAssetRefV2, PointMm, PropCategory, PropV2, PropVolumeKind, SurfaceAssetRefV2,
@@ -65,17 +65,9 @@ type ArchivedBinary = Omit<PersonalAssetBinaryV2, 'dataUrl'> & { archiveEntry: s
 
 const libraryEntry = 'library.json'
 const maxArchiveBytes = 128 * 1024 * 1024
-const maxBinaryBytes = 20 * 1024 * 1024
-const unzipChunkBytes = 16 * 1024
 const extensions = {
   'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'model/gltf-binary': 'glb',
 } as const satisfies Record<PersonalAssetBinaryV2['mimeType'], string>
-const forbiddenNames = new Set(['__proto__', 'constructor', 'prototype'])
-
-function isAssetEntry(name: string): boolean {
-  const match = /^assets\/([a-z0-9_-]+)\.(?:png|jpg|webp|glb)$/i.exec(name)
-  return match !== null && match[0] === name && !forbiddenNames.has(match[1].toLowerCase())
-}
 
 const pixelDimension = z.number().int().positive().optional()
 const dimensions = { pixelWidth: pixelDimension, pixelHeight: pixelDimension }
@@ -280,58 +272,8 @@ export function exportAssetLibraryZip(items: readonly PersonalAssetItemV2[]): Ui
   return zipSync(entries, { level: 3 })
 }
 
-function unpackLibrary(bytes: Uint8Array): Map<string, Uint8Array> {
-  if (bytes.length < 22) throw new Error('Invalid asset library ZIP archive')
-  const expected = new Map<string, UnzipFileInfo>()
-  let declaredBytes = 0
-  // Returning false for every entry inspects the complete central directory without inflating anything.
-  unzipSync(bytes, { filter: entry => {
-    if (entry.name !== libraryEntry && !isAssetEntry(entry.name)) throw new Error(`Unsafe asset library archive path: ${entry.name}`)
-    if (expected.has(entry.name)) throw new Error(`Duplicate asset library archive entry: ${entry.name}`)
-    if (entry.compression !== 0 && entry.compression !== 8) throw new Error('Unsupported asset library archive compression')
-    if (!Number.isSafeInteger(entry.originalSize) || entry.originalSize < 0) throw new Error('Invalid asset library archive entry size')
-    declaredBytes += entry.originalSize
-    assertArchiveSize(declaredBytes)
-    if (entry.name !== libraryEntry && entry.originalSize > maxBinaryBytes) throw new Error('Asset library media exceeds 20 MiB')
-    expected.set(entry.name, entry)
-    return false
-  } })
-  if (!expected.has(libraryEntry)) throw new Error('Asset library archive is missing library.json')
-
-  const files = new Map<string, Uint8Array>()
-  const unzip = new Unzip(file => {
-    const entry = expected.get(file.name)
-    if (!entry || file.compression !== entry.compression || (file.size !== undefined && file.size !== entry.size)
-      || (file.originalSize !== undefined && file.originalSize !== entry.originalSize)) {
-      throw new Error(`Invalid asset library archive entry: ${file.name}`)
-    }
-    expected.delete(file.name)
-    const contents = new Uint8Array(entry.originalSize)
-    let written = 0
-    file.ondata = (error, chunk, final) => {
-      if (error) throw error
-      if (written + chunk.length > contents.length) throw new Error(`Asset library entry exceeds its declared size: ${file.name}`)
-      contents.set(chunk, written)
-      written += chunk.length
-      if (final) {
-        if (written !== contents.length) throw new Error(`Truncated asset library archive entry: ${file.name}`)
-        files.set(file.name, contents)
-      }
-    }
-    file.start()
-  })
-  unzip.register(UnzipInflate)
-  const entryCount = expected.size
-  for (let offset = 0; offset < bytes.length; offset += unzipChunkBytes) {
-    const end = Math.min(offset + unzipChunkBytes, bytes.length)
-    unzip.push(bytes.subarray(offset, end), end === bytes.length)
-  }
-  if (files.size !== entryCount) throw new Error('Asset library archive contains incomplete entries')
-  return files
-}
-
 export function importAssetLibraryZip(bytes: Uint8Array): PersonalAssetItemV2[] {
-  const files = unpackLibrary(bytes)
+  const files = unpackArchive(bytes, libraryEntry)
   const raw: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(files.get(libraryEntry)))
   assertSafeJsonKeys(raw)
   const manifest = manifestSchema.parse(raw)

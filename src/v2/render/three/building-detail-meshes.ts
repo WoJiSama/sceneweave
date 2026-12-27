@@ -1,9 +1,9 @@
 import {
-  BoxGeometry, Color, CylinderGeometry, DataTexture, ExtrudeGeometry, IcosahedronGeometry, InstancedMesh, LinearFilter,
+  Color, CylinderGeometry, DataTexture, ExtrudeGeometry, IcosahedronGeometry, InstancedMesh, LinearFilter,
   LinearMipmapLinearFilter, MathUtils, Matrix4, Mesh, MeshStandardMaterial, OctahedronGeometry, Quaternion, ShaderChunk, Shape,
   SRGBColorSpace, Vector3, type BufferGeometry, type Group,
 } from 'three'
-import { architecturalBox, architecturalShape, assembleArchitecture, type ArchitecturalPart } from './architectural-parts.js'
+import { architecturalBox, architecturalShape, assembleArchitecture, boxShape, type ArchitecturalPart } from './architectural-parts.js'
 import type { ResourceTracker } from './resource-tracker.js'
 import type { RegisterBuildingDetail } from './building-lod.js'
 
@@ -245,13 +245,13 @@ export class BuildingPieces {
     if (medium) (batch.simpler ??= []).push(medium)
   }
 
-  box(name: string, material: MeshStandardMaterial, size: Point, position: Point, detail = false, tilt = 0) {
+  box(name: string, material: MeshStandardMaterial, size: Point, position: Point, detail = false, tilt = 0, axis: 'x' | 'y' | 'z' = 'x') {
     if (size.some(d => d <= 0)) return
-    const box = architecturalBox(this.tracker, size, position, tilt, 'x')
+    const box = architecturalBox(this.tracker, size, position, tilt, axis)
     const masonry = name === 'facade-stone-arch-jamb' || name === 'roof-chimney-course'
     if (this.register && (masonry || windowTrims.has(name))) {
       const radius = Math.min(masonry ? .018 : .014, ...size.map(size => size * .26))
-      const beveled = architecturalBox(this.tracker, size, position, tilt, 'x', radius)
+      const beveled = architecturalBox(this.tracker, size, position, tilt, axis, radius)
       this.append(name, material, beveled, detail, box)
     } else this.append(name, material, box, detail)
   }
@@ -263,8 +263,8 @@ export class BuildingPieces {
     if (length <= .001) return
     const rotation = new Quaternion().setFromUnitVectors(new Vector3(0, 1, 0), delta.divideScalar(length))
     const center = a.lerp(b, .5)
-    const geometry = new BoxGeometry(breadth, length, depth).applyQuaternion(rotation).translate(center.x, center.y, center.z)
-    this.add(name, material, geometry, detail)
+    const shape = boxShape([breadth, length, depth], new Matrix4().makeRotationFromQuaternion(rotation))
+    this.append(name, material, { shape, at: center.toArray() }, detail)
   }
 
   prism(name: string, material: MeshStandardMaterial, ring: ProfilePoint[], z: number, depth: number) {
@@ -431,10 +431,9 @@ export function addBayWindow(p: BuildingPieces, f: DetailFinishes, x: number, y:
   for (const side of [-1, 1]) {
     const cx = x + side * (front / 2 + wing / 2), cz = z + depth / 2
     const angle = side * Math.atan2(depth, wing)
-    p.add('facade-bay-window-glass', f.glass,
-      new BoxGeometry(run, h, .045).rotateY(angle).translate(cx, y + h / 2, cz))
+    p.box('facade-bay-window-glass', f.glass, [run, h, .045], [cx, y + h / 2, cz], false, angle, 'y')
     for (const dy of [0, h]) {
-      p.add('facade-bay-window-frame', f.trim, new BoxGeometry(run, .06, .055).rotateY(angle).translate(cx, y + dy, cz))
+      p.box('facade-bay-window-frame', f.trim, [run, .06, .055], [cx, y + dy, cz], false, angle, 'y')
     }
     p.box('facade-bay-window-frame', f.trim, [.055, h, .061], [x + side * w / 2, y + h / 2, z + .019])
     p.beam('facade-bay-window-console', f.stone, [x + side * front * .41, y - .23, z + .011],
@@ -565,8 +564,7 @@ export function addBalcony(p: BuildingPieces, f: DetailFinishes, w: number, timb
     const x = -edge + 2 * edge * (i + 1) / (count + 1)
     p.box('facade-balcony-baluster', f.iron, [.029, height, .038], [x, height * .5, depth - .021], true)
     if (i % 2 === 0) {
-      p.add('facade-balcony-baluster', f.iron,
-        new BoxGeometry(.048, .048, .047).rotateZ(Math.PI / 4).translate(x, height * .56, depth - .021), true)
+      p.box('facade-balcony-baluster', f.iron, [.048, .048, .047], [x, height * .56, depth - .021], true, Math.PI / 4, 'z')
     }
   }
 }
@@ -761,9 +759,7 @@ export function addDormer(p: BuildingPieces, f: DetailFinishes, bottom: number, 
   for (const sign of [-1, 1]) {
     const size = Math.hypot(edge, peak - eave)
     const tilt = -sign * Math.atan2(peak - eave, edge)
-    const panel = new BoxGeometry(size, .065, deckDepth).rotateZ(tilt)
-      .translate(edge * sign / 2, (peak + eave) / 2, (front + back) / 2)
-    p.add('roof-dormer-deck', roof, panel)
+    p.box('roof-dormer-deck', roof, [size, .065, deckDepth], [edge * sign / 2, (peak + eave) / 2, (front + back) / 2], false, tilt, 'z')
     p.beam('roof-dormer-bargeboard', f.trim, [0, peak - .021, front + .082], [edge * sign, eave - .026, front + .082], .056)
     p.box('roof-dormer-eave', f.trim, [.067, .069, deckDepth], [edge * sign, eave - .015, (front + back) / 2])
     for (let i = 1; i < 4; i++) {

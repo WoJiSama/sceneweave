@@ -14,11 +14,12 @@ import type { ThreeThemePack } from './architecture.js'
 import { colorBuiltinMaterial } from './builtin-material-color.js'
 import { buildContactGrowth } from './contact-growth.js'
 import { immutablePackImages } from './pack-layers.js'
+import { cloneSurfaceTexture } from './surface-image.js'
 import { makePackResolver } from './pack-context.js'
 import { buildPropRelationModel } from './prop-relation-model.js'
 import { ResourceTracker } from './resource-tracker.js'
 import { attachSurfaceDetail, setSurfaceDetailWater } from './surface-detail.js'
-import type { SurfaceDetailKind } from '@sceneweave/core'
+import type { RenderFeatures, SurfaceDetailKind } from '@sceneweave/core'
 
 export type ThreeQuality = 'high' | 'balanced'
 export interface PropEntity3D {
@@ -42,8 +43,15 @@ type Size = [width: number, height: number, depth: number]
 // Async imports can outlive a single stamp, while their shared view tracker
 // stays alive. A later redo creates its own node, even when the id is reused.
 const retired = new WeakSet<PropNode3D>()
+const propDetails = new WeakMap<PropNode3D, (enabled: boolean) => void>()
+
+export function applyPropRenderFeatures(props: Iterable<PropNode3D>, features: RenderFeatures): void {
+  for (const prop of props) propDetails.get(prop)?.(features.automaticPropModels)
+}
+
 export function retirePropNode(node: PropNode3D): void {
   retired.add(node)
+  propDetails.delete(node)
   node.removeFromParent()
 }
 
@@ -362,6 +370,7 @@ function allowsBuiltinHeroModel(prop: PropV2): boolean {
 export async function preloadBuiltinHeroModels(
   view: WorldViewV2, pack: ThreeThemePack, packs?: ReadonlyMap<string, ThreeThemePack>,
   prepare?: (prototype: THREE.Group) => void,
+  features?: RenderFeatures,
 ): Promise<void> {
   const resolvePack = makePackResolver(pack, packs)
   const items = new Map<string, Map<PropV2['category'], Set<string>>>()
@@ -377,6 +386,7 @@ export async function preloadBuiltinHeroModels(
       else neededPackManifests.add(explicit.packId)
       continue
     }
+    if (features && !features.automaticPropModels) continue
     const effectivePack = resolvePack(prop.packId)
     if (!effectivePack.canUseCachedModel?.(prop)) continue
     const effectivePackId = prop.packId ?? view.packId
@@ -844,10 +854,10 @@ function mountUnsharedGlb(group: PropNode3D, gltf: GLTF, prop: PropV2, authored:
   return model
 }
 
-function cloneResource<T extends { clone(): T }>(source: T, copies: WeakMap<T, T>): T {
+function cloneResource<T extends { clone(): T }>(source: T, copies: WeakMap<T, T>, clone?: (value: T) => T): T {
   const existing = copies.get(source)
   if (existing) return existing
-  const copy = source.clone()
+  const copy = clone ? clone(source) : source.clone()
   copies.set(source, copy)
   return copy
 }
@@ -880,7 +890,7 @@ export function clonePackAssetScene(scene: THREE.Group, tracker: ResourceTracker
       if (!(texture instanceof THREE.Texture)) continue
       // The view owns the texture copy. Its decoded image still belongs to the cached scene.
       tracker.trackSharedTexture(texture)
-      Reflect.set(copy, key, cloneResource(texture, textures))
+      Reflect.set(copy, key, cloneResource(texture, textures, immutablePackImages.has(texture.source) ? cloneSurfaceTexture : undefined))
     }
     materialCopies.set(source, copy)
     return copy
@@ -978,7 +988,8 @@ function mountBuiltinHeroModel(
   addLight: (group: THREE.Object3D, light: BuiltPropLight) => void,
   onReplaced?: (object: THREE.Object3D) => void,
   detailModel?: (object: THREE.Object3D, imported?: boolean) => void,
-): void {
+  upgrade?: { eligible(): boolean; install(model: THREE.Group): void },
+): Promise<void> | undefined {
   const explicit = parsePackAssetId(prop.packAssetId)
   const targetPackId = explicit && explicit.source !== 'builtin' ? explicit.packId : packId
   const packRequest = explicit?.source === 'builtin' ? undefined : getPackAssetManifest(targetPackId)
@@ -987,8 +998,8 @@ function mountBuiltinHeroModel(
     ? `${packAssetsDirectory}${explicit.packId}/${explicit.file}` : undefined
   if (!packRequest && !manifestRequest && !directPackModelUrl) return
   const seed = prop.modelSeed ?? prop.id
-  void Promise.all([packRequest ?? Promise.resolve(null), manifestRequest ?? Promise.resolve(null)]).then(async ([overlay, manifest]) => {
-    if (tracker.isDisposed() || retired.has(group)) return
+  const task = Promise.all([packRequest ?? Promise.resolve(null), manifestRequest ?? Promise.resolve(null)]).then(async ([overlay, manifest]) => {
+    if (tracker.isDisposed() || retired.has(group) || upgrade?.eligible() === false) return
     if (manifestRequest && builtinHeroManifest !== manifestRequest) return
     if (packRequest && packManifestRequests.get(targetPackId) !== packRequest) return
     let url: string | null = null
@@ -1002,13 +1013,17 @@ function mountBuiltinHeroModel(
     }
     if (!url) return
     const scene = await loadBuiltinHeroScene(url)
-    if (!scene || tracker.isDisposed() || retired.has(group)
+    if (!scene || tracker.isDisposed() || retired.has(group) || upgrade?.eligible() === false
       || (manifestRequest && builtinHeroManifest !== manifestRequest)
       || (packRequest && packManifestRequests.get(targetPackId) !== packRequest)
       || (!explicit && pack.canUseCachedModel?.(prop) === false)) return
     const model = buildBuiltinHeroModel(scene, prop, tracker, pack, weatheringLevel, weathering)
     detailModel?.(model, explicit?.source === 'pack-model')
     tracker.trackObject(model)
+    if (upgrade) {
+      upgrade.install(model)
+      return
+    }
     const fallbacks = group.children.filter(child => !(child instanceof THREE.Light))
     let hasLight = group.children.some(child => child instanceof THREE.Light)
     group.add(model)
@@ -1031,6 +1046,64 @@ function mountBuiltinHeroModel(
     group.userData.entity.tier = 'A'
   }).catch(() => {
     // Keep the procedural geometry if the model cannot be installed.
+  })
+  tracker.trackModel(task)
+  return task
+}
+
+/** Keep the authored root and original light parents across detail changes. */
+function managePropDetail(group: PropNode3D, tracker: ResourceTracker, load: (upgrade: {
+  eligible(): boolean
+  install(model: THREE.Group): void
+}) => Promise<void> | undefined) {
+  const fallbacks = group.children.filter(child => !(child instanceof THREE.Light))
+  const animators = group.userData.animators
+  const tier = group.userData.entity.tier
+  const casts = fallbacks.some(fallback => {
+    let casts = false
+    fallback.traverse(node => { casts ||= node instanceof THREE.Mesh && node.castShadow })
+    return casts
+  })
+  let enabled = false
+  let pending = false
+  let model: THREE.Group | undefined
+  const showModel = () => {
+    if (!model) return
+    for (const fallback of fallbacks) fallback.removeFromParent()
+    group.add(model)
+    group.userData.animators = []
+    group.userData.entity.tier = 'A'
+  }
+  propDetails.set(group, next => {
+    if (next === enabled || tracker.isDisposed() || retired.has(group)) return
+    enabled = next
+    if (!enabled) {
+      if (model?.parent === group) {
+        model.removeFromParent()
+        group.add(...fallbacks)
+        group.userData.animators = animators
+        group.userData.entity.tier = tier
+      }
+      return
+    }
+    if (model) return showModel()
+    if (pending) return
+    pending = true
+    const task = load({
+      eligible: () => enabled,
+      install: loaded => {
+        model = loaded
+        for (const fallback of fallbacks) {
+          const lights: THREE.Light[] = []
+          fallback.traverse(node => { if (node instanceof THREE.Light) lights.push(node) })
+          for (const light of lights) group.attach(light)
+        }
+        if (!casts) model.traverse(node => { node.castShadow = false })
+        showModel()
+      },
+    })
+    if (task) void task.finally(() => { pending = false })
+    else pending = false
   })
 }
 
@@ -1118,6 +1191,7 @@ export function buildPropNode(
   onReplaced?: (object: THREE.Object3D) => void,
   resourceScope?: object,
   packs?: ReadonlyMap<string, ThreeThemePack>,
+  features?: RenderFeatures,
 ): PropNode3D {
   const effectivePack = makePackResolver(pack, packs)(prop.packId)
   const effectivePackId = prop.packId ?? view.packId
@@ -1152,14 +1226,16 @@ export function buildPropNode(
   const embedded = embeddedModelAsset(prop.modelAssetId ? view.assets[prop.modelAssetId] : undefined, tracker)
   const loadTexture = () => prop.textureAssetId ? embeddedTexture(view.assets[prop.textureAssetId], tracker) : undefined
   const texture = embedded ? undefined : loadTexture()
-  // A quality change often remounts thousands of already decoded objects. Do not build
-  // and upload a second procedural scene only to replace it on the next microtask.
+  // The interactive fallback survives tier changes. Keep its tessellation
+  // independent of the opening preset. Detached exports use full geometry.
+  const fallbackQuality = features ? 'balanced' : quality
   const explicit = parsePackAssetId(prop.packAssetId)
   const builtinCandidate = !relationModel && allowsBuiltinHeroModel(prop) && !tracker.isDisposed()
   const packAllowsBuiltin = builtinCandidate && (Boolean(explicit) || effectivePack.canUseCachedModel?.(prop))
   const builtin = builtinCandidate && packAllowsBuiltin !== false
+  const managed = !!features && builtin && !prop.packAssetId
   const seed = prop.modelSeed ?? prop.id
-  const readyUrl = builtin && packAllowsBuiltin
+  const readyUrl = !managed && builtin && packAllowsBuiltin
     ? (explicit
       ? resolveExplicitModelUrl(prop, readyPackManifests, readyManifest)
       : ((readyPackManifests.get(effectivePackId) && resolvePackOverlayModelUrl(prop.category, effectivePackId, readyPackManifests.get(effectivePackId)!, seed, prop.modelVariant))
@@ -1169,7 +1245,7 @@ export function buildPropNode(
   const ready = readyUrl && readyModels.get(readyUrl)
   const model = ready && buildBuiltinHeroModel(ready, prop, tracker, effectivePack, weatheringLevel, weathering)
   const built = relationModel ?? (!embedded && !model && allowsPackModel(prop)
-    ? buildPackProp(prop, effectivePack, tracker, quality, weatheringLevel, weathering, texture, resourceScope) : null)
+    ? buildPackProp(prop, effectivePack, tracker, fallbackQuality, weatheringLevel, weathering, texture, resourceScope) : null)
   const tier: PropEntity3D['tier'] = embedded || model || built ? 'A' : 'C'
   const scale = prop.scale ?? 1
   const width = prop.sizeMm.width / 1000
@@ -1188,7 +1264,7 @@ export function buildPropNode(
   group.position.set(prop.positionMm.x / 1000, propGroundY(prop, view.floor, terrainProvider), prop.positionMm.y / 1000)
   group.rotation.y = -THREE.MathUtils.degToRad(prop.rotationDeg)
   group.scale.set(scale, scale, prop.mirrored ? -scale : scale)
-  if (quality === 'balanced' && (prop.isDecoration || prop.layer === 'ground')) {
+  if (!features && quality === 'balanced' && (prop.isDecoration || prop.layer === 'ground')) {
     group.addEventListener('childadded', ({ child }) => child.traverse(node => { node.castShadow = false }))
   }
   const addFallback = (topTexture: THREE.Texture | undefined) => {
@@ -1196,7 +1272,7 @@ export function buildPropNode(
     const fallback = volumeKind === prop.volumeKind ? prop : { ...prop, volumeKind }
     const fallbackTier = volumeKind && volumeKind !== 'flat' ? 'B' : 'C'
     const sideTexture = fallbackTier === 'B' && prop.sideTextureAssetId ? embeddedTexture(view.assets[prop.sideTextureAssetId], tracker) : undefined
-    addFallbackMeshes(group, fallback, [width, height, depth], effectivePack, tracker, quality, weatheringLevel, topTexture, sideTexture)
+    addFallbackMeshes(group, fallback, [width, height, depth], effectivePack, tracker, fallbackQuality, weatheringLevel, topTexture, sideTexture)
     detailModel?.(group, !!topTexture || !!sideTexture)
     group.userData.entity.tier = fallbackTier
   }
@@ -1211,7 +1287,7 @@ export function buildPropNode(
     group.add(mounted)
   } else if (embedded) {
     const removePlaceholder = addGlbPlaceholder(group, prop.sizeMm, tracker)
-    void mountEmbeddedGlb(group, embedded, prop, tracker, cacheKey).then(model => {
+    tracker.trackModel(mountEmbeddedGlb(group, embedded, prop, tracker, cacheKey).then(model => {
       if (tracker.isDisposed()) return
       if (retired.has(group)) return removePlaceholder()
       if (model) {
@@ -1225,7 +1301,7 @@ export function buildPropNode(
       }
     }).catch(() => {
       // Retain the placeholder if the pack's fallback also fails to build.
-    })
+    }))
   } else if (built) {
     detailModel?.(built.object, !!texture)
     built.object.traverse(node => {
@@ -1251,7 +1327,11 @@ export function buildPropNode(
     addLight(group, { x: 0, y: Math.max(0.1 / scale, height * 0.92), z: 0, color: '#ffba66',
       distance: 3.2, intensity: 1.05, flicker: 0.42 })
   }
-  if (builtin && !model) {
+  if (managed && features) {
+    managePropDetail(group, tracker, upgrade => mountBuiltinHeroModel(group, prop, effectivePackId, tracker, effectivePack,
+      weatheringLevel, weathering, addLight, undefined, detailModel, upgrade))
+    applyPropRenderFeatures([group], features)
+  } else if (builtin && !model) {
     mountBuiltinHeroModel(group, prop, effectivePackId, tracker, effectivePack, weatheringLevel, weathering, addLight,
       built?.ownsDrawResources ? onReplaced : undefined, detailModel)
   }

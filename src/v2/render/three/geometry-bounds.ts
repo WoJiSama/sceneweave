@@ -6,19 +6,23 @@ import { Box3, type BufferGeometry, Sphere } from 'three'
 export function setGeometryBounds(geometry: BufferGeometry, positions: Float32Array, box?: Box3) {
   if (!positions.length) return
   if (!box) {
-    box = new Box3()
-    const { min, max } = box
+    let minX = Infinity, minY = Infinity, minZ = Infinity
+    let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity
     for (let i = 0; i < positions.length; i += 3) {
-      min.x = Math.min(min.x, positions[i]); max.x = Math.max(max.x, positions[i])
-      min.y = Math.min(min.y, positions[i + 1]); max.y = Math.max(max.y, positions[i + 1])
-      min.z = Math.min(min.z, positions[i + 2]); max.z = Math.max(max.z, positions[i + 2])
+      const x = positions[i], y = positions[i + 1], z = positions[i + 2]
+      minX = Math.min(minX, x); maxX = Math.max(maxX, x)
+      minY = Math.min(minY, y); maxY = Math.max(maxY, y)
+      minZ = Math.min(minZ, z); maxZ = Math.max(maxZ, z)
     }
+    box = new Box3()
+    box.min.set(minX, minY, minZ)
+    box.max.set(maxX, maxY, maxZ)
   }
   const sphere = new Sphere()
-  const center = box.getCenter(sphere.center)
+  const { x: cx, y: cy, z: cz } = box.getCenter(sphere.center)
   let radiusSq = 0
   for (let i = 0; i < positions.length; i += 3) {
-    const x = center.x - positions[i], y = center.y - positions[i + 1], z = center.z - positions[i + 2]
+    const x = cx - positions[i], y = cy - positions[i + 1], z = cz - positions[i + 2]
     radiusSq = Math.max(radiusSq, x * x + y * y + z * z)
   }
   if (!Number.isFinite(radiusSq)) return // Leave malformed input to Three's diagnostics.

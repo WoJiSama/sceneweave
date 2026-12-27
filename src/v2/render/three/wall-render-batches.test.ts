@@ -80,6 +80,24 @@ function fixture(count: number, openings = true) {
   return { root, scene, tracker, walls, mount }
 }
 
+it('rechecks shared finishes and attribute references on each draw without a version bump', () => {
+  const { walls, mount } = fixture(3)
+  const batches = mount()
+  const material = walls[0].slab.material
+  const current = () => {
+    let masks: number[] = []
+    batches.render(() => { masks = walls.map(({ slab }) => slab.layers.mask) })
+    expect(walls.map(({ slab }) => slab.layers.mask)).toEqual([1, 1, 1])
+    return masks
+  }
+  expect(current()).toEqual([0, 0, 0])
+  material.transparent = true
+  expect(current()).toEqual([1, 1, 1])
+  material.transparent = false
+  walls[1].slab.geometry.setAttribute('normal', walls[1].slab.geometry.attributes.normal.clone())
+  expect(current()).toEqual([0, 1, 0])
+})
+
 function visibleInstances(batches: WallRenderBatches): THREE.InstancedMesh[] {
   return batches.group.children.filter(child => child.visible && child instanceof THREE.InstancedMesh) as THREE.InstancedMesh[]
 }

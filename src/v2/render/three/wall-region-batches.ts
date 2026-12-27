@@ -1,5 +1,6 @@
 import * as THREE from 'three'
 import { canInstance } from './instance-transform.js'
+import { writeTransform } from './packed-vertices.js'
 
 export type WallDrawMesh = THREE.Mesh<THREE.BufferGeometry, THREE.Material[]>
 export const wallVertexLimit = 65_535
@@ -30,29 +31,8 @@ function worldAnchor({ wall, roofCenter }: RegionWall, target: THREE.Vector3): T
 
 /** Write directly into the final wall or region, preserving the source for picking. */
 export function copyWallVertices(source: THREE.BufferGeometry, matrix: THREE.Matrix4, target: THREE.BufferGeometry, firstVertex: number) {
-  // wallPart accepts only packed, unnormalized float3 attributes. Both the
-  // local and regional proxies have that same layout, including on a refit.
-  const m = matrix.elements, n = normalMatrix.getNormalMatrix(matrix).elements
-  const positions = source.getAttribute('position').array
-  const normals = source.getAttribute('normal').array
-  const toPosition = target.getAttribute('position').array
-  const toNormal = target.getAttribute('normal').array
-  for (let i = 0, at = firstVertex * 3; i < positions.length; i += 3, at += 3) {
-    const x = positions[i], y = positions[i + 1], z = positions[i + 2]
-    const w = 1 / (m[3] * x + m[7] * y + m[11] * z + m[15])
-    toPosition[at] = (m[0] * x + m[4] * y + m[8] * z + m[12]) * w
-    toPosition[at + 1] = (m[1] * x + m[5] * y + m[9] * z + m[13]) * w
-    toPosition[at + 2] = (m[2] * x + m[6] * y + m[10] * z + m[14]) * w
-    const a = normals[i], b = normals[i + 1], c = normals[i + 2]
-    const nx = n[0] * a + n[3] * b + n[6] * c
-    const ny = n[1] * a + n[4] * b + n[7] * c
-    const nz = n[2] * a + n[5] * b + n[8] * c
-    const scale = 1 / (Math.sqrt(nx * nx + ny * ny + nz * nz) || 1)
-    toNormal[at] = nx * scale
-    toNormal[at + 1] = ny * scale
-    toNormal[at + 2] = nz * scale
-  }
-  return firstVertex + positions.length / 3
+  writeTransform(target, firstVertex, source, matrix, normalMatrix)
+  return firstVertex + source.attributes.position.count
 }
 
 function transformMember<T extends RegionWall>(

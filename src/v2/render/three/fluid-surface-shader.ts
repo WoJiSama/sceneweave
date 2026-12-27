@@ -56,7 +56,7 @@ vec3 fluidWaves(vec2 path, vec2 dx, vec2 dy, int band) {
   vec4 phase = fluidPhases[band];
   vec2 scale = fluidLiquid > 0.5 && fluidLiquid < 1.5 ? vec2(0.25, 0.29) : vec2(0.355, 0.81);
   vec3 first = textureGrad(fluidNoise, path * scale + phase.xy, dx * scale, dy * scale).rgb * 2.0 - 1.0;
-  #ifndef SCENEWEAVE_FLUID_HIGH
+  #ifndef SW_FLUID_REFRACTION
     if (fluidMirrorStyle.y <= 0.0) return first * 0.86;
   #endif
     mat2 slant = mat2(0.89, 0.13, -0.18, 1.21);
@@ -64,6 +64,7 @@ vec3 fluidWaves(vec2 path, vec2 dx, vec2 dy, int band) {
     return 0.68 * first + (0.46 + fluidMirrorStyle.y * 0.16) * fine.grb;
 }
 
+#ifdef SW_FLUID_REFLECTION
 vec4 fluidMirrorColor(vec2 tilt, float viewHeight) {
   vec4 base = fluidMirrorProject * vec4(vFluidWorld, 1.0);
   vec2 offset = tilt * (0.012 + 0.027 * fluidMirrorStyle.y) * (0.6 + 0.4 * max(base.w, 0.0));
@@ -79,13 +80,16 @@ vec4 fluidMirrorColor(vec2 tilt, float viewHeight) {
   return vec4(texture2D(fluidMirrorMap, clamp(uv, vec2(0.0), vec2(1.0))).rgb, edge * horizon);
 }
 
-#ifdef SCENEWEAVE_FLUID_HIGH
+#endif
+
+#ifdef SW_FLUID_REFRACTION
 vec3 fluidScenePoint(vec2 uv) {
   float depth = textureLod(fluidSceneDepth, uv, 0.0).r;
   vec4 position = fluidToWorld * vec4(uv * 2.0 - 1.0, depth * 2.0 - 1.0, 1.0);
   return position.xyz / position.w;
 }
 
+ #ifdef SW_FLUID_REFLECTION
 // Trace reflections in the same audience-filtered capture as refraction.
 // Screen edges, hidden surfaces, steep views and depth discontinuities fade to sky.
 vec4 shoreImage(vec3 direction) {
@@ -122,6 +126,7 @@ vec4 shoreImage(vec3 direction) {
   }
   return vec4(0.0);
 }
+#endif
 #endif
 `
 
@@ -208,24 +213,28 @@ float fSkyLight = fWater ? 0.46 + 0.54 * fLit : 0.23 + 0.72 * fLit;
 vec3 fSky = mix(fluidSkyHorizon, fluidSkyTop, smoothstep(0.0, 0.82, fReflect.y)) * fSkyLight;
 float fFresnel = 0.032 + 0.82 * pow(1.0 - clamp(dot(fWorldNormal, fView), 0.0, 1.0), fWater ? 3.4 : 4.0);
 vec4 fMirror = vec4(0.0);
+#ifdef SW_FLUID_REFLECTION
 if (fWater && fluidMirrorWeight > 0.0 && fluidDebug < 0.5 && fView.y > 0.0) {
   fMirror = fluidMirrorColor(fTilt, fView.y);
   fMirror.a *= fluidMirrorWeight;
 }
+#endif
 float fTravel = fDepth / max(0.38, fView.y);
 float fOptical = pow(max(0.015, opacity), 1.25);
 vec3 fAbsorb = (fWater ? vec3(4.5, 2.38, 1.98) : vec3(5.4, 3.07, 2.68)) * fOptical;
 vec3 fBedColor = vec3(0.0);
 float fCaptured = 0.0;
-#ifdef SCENEWEAVE_FLUID_HIGH
+#ifdef SW_FLUID_REFRACTION
   if (fluidRefraction > 0.0 && fDepth > 0.001) {
-    if (fluidMirrorStyle.x < 0.0 && fView.y < 0.91 && fReflect.y > 0.0) {
+    #ifdef SW_FLUID_REFLECTION
+    if (fWater && fluidMirrorStyle.x < 0.0 && fView.y < 0.91 && fReflect.y > 0.0) {
       vec3 direction = normalize(mix(reflect(-fView, vec3(0,1,0)), fReflect, 0.38));
       vec4 reflected = shoreImage(direction);
       float coverage = reflected.a * fluidRefraction * (1.0 - smoothstep(0.62,0.91,fView.y));
       fSky = mix(fSky, reflected.rgb, coverage);
       fFresnel = mix(fFresnel, max(fFresnel, 0.38 - fView.y * 0.23), coverage);
     }
+    #endif
     vec2 pixel = vFluidClip.xy / vFluidClip.w * 0.5 + 0.5;
     vec3 terrain = fluidScenePoint(pixel);
     float bedDepth = vFluidWorld.y - terrain.y;

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { createBlankWorld, filterWorldForAudience, hexCellCornersMm, isSimplePolygonMm, layoutBuildingDetails, resolveVisuals, simplifyAndSmoothPolygonMm, simplifyAndSmoothPolylineMm,
+import { createBlankWorld, createNaturalSurface, filterSceneForAudience, filterWorldForAudience, freezeSnapshot, hexCellCornersMm, isSimplePolygonMm, layoutBuildingDetails, resolvePlanViewSlice, resolveVisuals, simplifyAndSmoothPolygonMm, simplifyAndSmoothPolylineMm,
   strokeFootprintMm, WorldStore } from '@sceneweave/core'
 import type { OpeningV2, PathV2, PointMm, PropV2, TerrainHeightfieldV2, WallV2, WorldDocumentV2 } from '@sceneweave/core'
 import { applyTerrainBrush, createEmptyHeightfield, encodeHeightfieldRle, localEnvironment, sampleHeightfieldMm } from '@sceneweave/terrain'
@@ -11,7 +11,8 @@ import type { Canvas2DEditorOptions, CanvasOverlayDrawContextV2, Editor2DCallbac
 import { pointBounds, spatialQuery } from './spatial-index2d.js'
 import { canopyShadeLayer, daylightPainter } from './daylight.js'
 import { spriteBatch } from './sprite-batch.js'
-import { EnvironmentMotion2D } from './environment-motion.js'
+import { EnvironmentMotion2D, PlanLayerCache2D } from './environment-motion.js'
+import { drawNaturalGround2D } from './natural-paint.js'
 import { drawCameraMotion2D, renderWorldPositionPreview2D } from './renderer2d.js'
 import { canvasFluidField, paintFluid } from './fluid-paint.js'
 import { getBuildingDetails2D, previewBuildingPlan2D } from './building-appearance.js'
@@ -793,6 +794,205 @@ it.each([60, 120, 144])('keeps the plan animation at 60 fps on a %i Hz screen an
   expect(frame).toBeUndefined()
 })
 
+it('publishes staged motion directly to the visible canvas with the completed foreground on top', () => {
+  const { ctx: sheet } = recordingContext(), { ctx: live } = recordingContext()
+  const background = { width: 0, height: 0, getContext: () => ({ canvas: background, drawImage: vi.fn() }) }
+  const ownerDocument = { createElement: () => background }
+  Object.assign(sheet, { canvas: { width: 400, height: 320, ownerDocument } })
+  const drawImage = vi.fn()
+  Object.assign(live, { drawImage, resetTransform: vi.fn() })
+  const frames: FrameRequestCallback[] = []
+  const motion = new EnvironmentMotion2D({ document: { hidden: false },
+    requestAnimationFrame: (cb: FrameRequestCallback) => frames.push(cb), cancelAnimationFrame: vi.fn(),
+  } as unknown as Window)
+  const draw = vi.fn()
+  motion.daylight(sheet, { x: 0, y: 0, width: 400, height: 320 }, false, { moving: true, draw })
+  expect(drawImage).not.toHaveBeenCalled()
+  motion.finish(live, sheet.canvas)
+  frames.shift()!(20)
+  expect(draw.mock.calls.map(([, target]) => target)).toEqual([live, live])
+  expect(drawImage.mock.calls.map(([image]) => image)).toEqual([background, sheet.canvas, background, sheet.canvas])
+  motion.cancel()
+})
+
+it('coalesces deferred tiles and discards old background callbacks when the view changes', () => {
+  const tasks: (() => void)[] = []
+  const invalidate = vi.fn()
+  const motion = new EnvironmentMotion2D({
+    performance: { now: () => 0 }, scheduler: { postTask: (cb: () => void) => tasks.push(cb) },
+  } as unknown as Window, invalidate)
+  const visits: number[] = []
+  function* tiles(id: number) { visits.push(id); yield }
+  motion.deferGround!(tiles(0))
+  motion.cancel()
+  motion.deferGround!(tiles(1))
+  motion.deferGround!(tiles(2))
+  expect(tasks).toHaveLength(2)
+  tasks.shift()!()
+  expect(visits).toEqual([])
+  expect(motion.refining).toBe(true)
+  tasks.shift()!()
+  expect(visits).toEqual([1, 2])
+  expect(motion.refining).toBe(false)
+  expect(invalidate).toHaveBeenCalledOnce()
+})
+
+it('reuses natural tiles on remount and resamples both sides of edited seams within one filtered plan', () => {
+  const layers = new PlanLayerCache2D()
+  const doc = createBlankWorld({ widthMm: 6144, heightMm: 6144 })
+  doc.floors[0].nature = createNaturalSurface()
+  const gm = filterWorldForAudience(doc, 'gm')
+  const first = gm.boundsMm
+  const created = vi.fn(() => {
+    const tile = { pixels: new Uint8ClampedArray(0), getContext: () => ({
+      createImageData: (w: number, h: number) => ({ data: new Uint8ClampedArray(w * h * 4) }),
+      putImageData: (image: { data: Uint8ClampedArray<ArrayBuffer> }) => { tile.pixels = image.data },
+    }) }
+    return tile
+  })
+  function draw(view: typeof gm, cache = layers, visible = first) {
+    const tiles: ReturnType<typeof created>[] = []
+    const ctx = { canvas: { ownerDocument: { createElement: created } }, drawImage: (tile: ReturnType<typeof created>) => tiles.push(tile),
+      save() {}, restore() {} } as unknown as CanvasRenderingContext2D
+    for (const _step of drawNaturalGround2D(ctx, view, visible, 30, false, false, undefined, cache.surface)) { /* finish drawing */ }
+    return tiles
+  }
+  const original = draw(gm)
+  expect(original).toHaveLength(4)
+  expect(draw(gm)[3]).toBe(original[3])
+  expect(created).toHaveBeenCalledTimes(4)
+  // The last tile inherits both its left and upper borders. Compare it
+  // against an isolated render which must sample all four edges directly.
+  const corner = { x: 3072, y: 3072, width: 3072, height: 3072 }
+  const independent = draw(gm, new PlanLayerCache2D(), corner)[0].pixels
+  expect(original[3].pixels.every((v, i) => v === independent[i])).toBe(true)
+  doc.floors[0].nature.strokes.push({ kind: 'biome', biome: 'snow', radiusMm: 950, strength: 1, pointsMm: [{ x: 3072, y: 3072 }] })
+  const changed = filterWorldForAudience(doc, 'gm')
+  const repaint = draw(changed)
+  const edited = draw(changed, new PlanLayerCache2D(), corner)[0].pixels
+  expect(repaint[3].pixels.every((v, i) => v === edited[i])).toBe(true)
+  expect(repaint[3].pixels.some((v, i) => v !== original[3].pixels[i])).toBe(true)
+  const player = filterWorldForAudience(doc, 'player')
+  const fresh = draw(player)[0]
+  expect(fresh).not.toBe(repaint[0])
+  const other = { ...player, sourceId: 'other' }
+  const otherTile = draw(other)[0]
+  expect(otherTile).not.toBe(fresh)
+  layers.clear()
+  expect(draw(other)[0]).not.toBe(otherTile)
+})
+
+it.each(['water', 'nature', 'contours', 'shading', 'queued', 'early', 'standalone'])('repaints an opening plan only for late data (%s)', mode => {
+  let now = 10
+  let pause = false
+  const frames: FrameRequestCallback[] = []
+  const fills: (() => void)[] = []
+  const host = Object.assign(new EventTarget(), { performance: { now: () => pause ? now += 5 : now }, devicePixelRatio: 1,
+    scheduler: { postTask: (cb: () => void) => fills.push(cb) },
+    requestAnimationFrame: (cb: FrameRequestCallback) => frames.push(cb), cancelAnimationFrame: vi.fn() })
+  const ownerDocument: EventTarget = Object.assign(new EventTarget(), { defaultView: host, hidden: false, createElement: makeCanvas })
+  function makeCanvas() {
+    const { ctx } = recordingContext()
+    const attributes = new Map<string, string>()
+    const canvas = Object.assign(new EventTarget(), {
+      width: 960, height: 820, ownerDocument, style: { touchAction: '' }, getContext: () => ctx,
+      getBoundingClientRect: () => ({ width: 960, height: 820 }),
+      hasAttribute: (key: string) => attributes.has(key),
+      setAttribute: (key: string, value: string) => attributes.set(key, value),
+      toggleAttribute: (key: string, value: boolean) => value ? attributes.set(key, '') : attributes.delete(key),
+      removeAttribute: (key: string) => attributes.delete(key), attributes,
+    })
+    Object.assign(ctx, { canvas, drawImage: vi.fn(), resetTransform: vi.fn(), putImageData: vi.fn(),
+      createImageData: (w: number, h: number) => ({ data: new Uint8ClampedArray(w * h * 4) }) })
+    return canvas
+  }
+  const canvas = makeCanvas()
+  const doc = createBlankWorld({ widthMm: 32000, heightMm: 24000 })
+  const standalone = mode === 'standalone'
+  if (mode === 'nature' || standalone) doc.floors[0].nature = createNaturalSurface()
+  doc.environment.artStyle2D = 'lineArt'
+  if (!standalone) doc.environment.globalWaterLevelMm = 0
+  const slopes = mode === 'contours' || mode === 'shading'
+  doc.floors[0].heightfield = { originMm: { x: 0, y: 0 }, cellSizeMm: 1000, cols: 64, rows: 64,
+    rleMm: slopes ? [2048, 1500, 2048, 0] : [4096, 0] }
+  const scene = filterSceneForAudience(doc, 'gm')
+  if (standalone) {
+    Object.assign(host, { navigator: { hardwareConcurrency: 8 } })
+    freezeSnapshot(scene)
+  }
+  const posted = vi.fn()
+  let worker!: { onmessage: (event: unknown) => void }
+  vi.stubGlobal('Worker', class {
+    onmessage!: (event: unknown) => void
+    postMessage(data: unknown) { worker = this; posted(data) }
+    terminate() {}
+  })
+  let resize!: () => void
+  const cssSized = mode === 'queued'
+  if (cssSized) vi.stubGlobal('ResizeObserver', class {
+    constructor(callback: () => void) { resize = callback }
+    observe() {}
+    disconnect() {}
+  })
+  const editor = new SceneweaveCanvas2DEditor(canvas as unknown as HTMLCanvasElement, {
+    cssSized, renderOptions: mode === 'shading' ? { terrainAnalysis: 'off' } : undefined,
+  })
+  try {
+    editor.setView(scene.floors[0], undefined, standalone ? undefined : scene)
+    now = 25
+    if (mode === 'early') {
+      pause = true
+      frames.shift()!(now)
+      pause = false
+      expect(canvas.hasAttribute('data-first-plan-ms')).toBe(false)
+      expect(fills).toHaveLength(1)
+      worker.onmessage({ data: { walls: [], ocean: [] } })
+      fills.shift()!()
+      expect(canvas.attributes.get('data-first-plan-ms')).toBeDefined()
+      expect(canvas.attributes.get('data-first-plan-ms')).toBe(canvas.attributes.get('data-complete-plan-ms'))
+      expect(canvas.getContext().drawImage).toHaveBeenCalledOnce()
+      expect(frames).toHaveLength(0)
+      expect(fills).toHaveLength(0)
+      return
+    }
+    if (cssSized) {
+      expect(fills).toHaveLength(0)
+      resize()
+      resize()
+      expect(frames).toHaveLength(0)
+      expect(fills).toHaveLength(1)
+      fills.shift()!()
+    } else frames.shift()!(now)
+    expect(canvas.attributes.get('data-first-plan-ms')).toBe('15.00')
+    expect(canvas.hasAttribute('data-refining')).toBe(true)
+    expect(canvas.hasAttribute('data-complete-plan-ms')).toBe(false)
+    expect(frames).toHaveLength(0)
+    if (standalone) {
+      expect(posted).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ step: expect.any(Number),
+        view: expect.objectContaining({ audience: 'gm', assets: {}, notes: [] }) }))
+    }
+    worker.onmessage({ data: standalone ? null : { walls: [], ocean: [] } })
+    if (mode === 'nature' || standalone || slopes) {
+      expect(frames).toHaveLength(0)
+      expect(fills).toHaveLength(1)
+      expect(canvas.hasAttribute('data-refining')).toBe(true)
+      fills.shift()!()
+    }
+    now = 75
+    frames.shift()!(now)
+    expect(canvas.attributes.get('data-first-plan-ms')).toBe('15.00')
+    expect(canvas.attributes.get('data-complete-plan-ms')).toBe('65.00')
+    expect(canvas.hasAttribute('data-refining')).toBe(false)
+    expect(canvas.getContext().drawImage).toHaveBeenCalledTimes(2)
+    expect(frames).toHaveLength(0)
+  } finally {
+    editor.dispose()
+    vi.unstubAllGlobals()
+  }
+  expect(canvas.hasAttribute('data-first-plan-ms')).toBe(false)
+  expect(canvas.hasAttribute('data-complete-plan-ms')).toBe(false)
+})
+
 it('reuses the board during a short camera gesture and redraws newly exposed areas', () => {
   const { ctx } = recordingContext()
   const { ctx: buffer } = recordingContext()
@@ -878,6 +1078,173 @@ function testEditor(options: Canvas2DEditorOptions, devicePixelRatio?: number, s
   }
   return { editor, canvas, ctx, doc, host, fills, strokes, labels, send, tap, click, key, drag, touch, wheel, capture, resize, rect }
 }
+
+describe('Canvas2D elevation slices', () => {
+  const frame: Viewport2D = { centerMm: { x: 3500, y: 2250 }, zoomPxPerM: 70, widthPx: 800, heightPx: 600 }
+  const skyId = 'sky'
+  function addSky(doc: WorldDocumentV2) {
+    doc.floors.push({ ...doc.floors[0], id: skyId, name: 'Sky', index: 1, elevationMm: 22000, terrainDomain: 'patches' })
+    doc.terrainAreas.push({ id: 'island', floorId: skyId, kind: 'ground', polygonMm: rectangle(-500, -500, 2400, 2600),
+      elevationMm: 22000, priority: 1, material: 'ground-loam', visibility: 'public' })
+    return doc
+  }
+
+  function sliceFor(doc: WorldDocumentV2, id: string, elevationMm: number | 'auto',
+    belowMode: 'depth-fade' | 'none' = 'depth-fade', aboveCue: 'none' | 'outline' = 'none') {
+    return resolvePlanViewSlice(filterSceneForAudience(doc, 'gm'), id, { elevationMm, belowMode, aboveCue })
+  }
+
+  function canvasDocument() {
+    const sheets: ReturnType<typeof recordingContext>[] = []
+    function createElement() {
+      const records = recordingContext()
+      sheets.push(records)
+      const { ctx } = records
+      const canvas = { ownerDocument, width: 800, height: 600, getContext: () => ctx }
+      return Object.assign(ctx, { canvas, drawImage: vi.fn(), resetTransform: () => ctx.setTransform(1, 0, 0, 1, 0, 0),
+        createPattern: vi.fn(() => ({ setTransform: vi.fn() })), createImageData: (w: number, h: number) =>
+          ({ data: new Uint8ClampedArray(w * h * 4) }), putImageData: vi.fn() })
+    }
+    const ownerDocument = { createElement: () => createElement().canvas }
+    return { main: createElement(), sheets }
+  }
+
+  it('keeps the patchy foreground open and reuses a depth-faded lower bitmap after an active-layer edit', () => {
+    const doc = addSky(selectionWorld())
+    const { main, sheets } = canvasDocument()
+    const slice = sliceFor(doc, skyId, 'auto')
+    const view = slice.layers.find(layer => layer.floorId === skyId)!.view
+    const motion = new EnvironmentMotion2D({ performance: { now: () => 10 }, document: { hidden: false } } as unknown as Window)
+    const options = { planSlice: slice, showGrid: false, surfaceTheme: 'dark' as const }
+    renderWorldView2D(main, view, frame, options, undefined, motion, true)
+    expect(sheets).toHaveLength(2)
+    expect(sheets[0].fills.some(fill => fill.color === '#4a4d40')).toBe(false)
+    expect(sheets[1].fills.some(fill => fill.color === '#4a4d40')).toBe(true)
+    expect(sheets[1].fills.some(fill => fill.composite === 'source-atop' && fill.color === '#95aebc')).toBe(true)
+    const count = sheets[1].fills.length
+    renderWorldView2D(main, { ...view, notes: [] }, frame, options, undefined, motion, true)
+    expect(sheets).toHaveLength(2)
+    expect(sheets[1].fills).toHaveLength(count)
+    const isolated = sliceFor(doc, skyId, 'auto', 'none')
+    renderWorldView2D(main, view, frame, { ...options, planSlice: isolated }, undefined, motion, true)
+    expect(sheets[1].fills).toHaveLength(count)
+    expect(sheets[0].fills.some(fill => fill.color === '#4a4d40')).toBe(false)
+  })
+
+  it.each(['vector', 'transparent-overlay'] as const)('uses true footprints for the same restrained outline in %s mode', backdropMode => {
+    const doc = addSky(selectionWorld())
+    const { main, sheets } = canvasDocument()
+    const slice = sliceFor(doc, floorId, 12000, 'depth-fade', 'outline')
+    const view = slice.layers[0].view
+    renderWorldView2D(main, view, frame, { backdropMode, planSlice: slice, showGrid: false, surfaceTheme: 'light' })
+    expect(sheets[0].labels).toContain('↑ Sky · +22 m')
+    expect(sheets[0].strokes).toEqual(expect.arrayContaining([expect.objectContaining({
+      color: 'rgba(39, 62, 80, .92)', path: expect.arrayContaining([[-500, -500], [2400, 2600]]),
+    })]))
+    expect(sheets[1].fills).toContainEqual(expect.objectContaining({ composite: 'destination-in', color: 'rgba(0, 0, 0, .145)' }))
+    expect(hitTestWorldView2D(view, { x: 1000, y: 1000 }, 0, slice)).toEqual(table)
+  })
+
+  it('clips lower overlays to actual upper coverage for a player-safe compositing order', () => {
+    const doc = addSky(selectionWorld())
+    doc.privacyMasks.push({ id: 'hidden-floor', floorId, polygonMm: rectangle(250, 0, 2200, 1800), preservePublicRooms: false })
+    const scene = filterSceneForAudience(doc, 'player')
+    const slice = resolvePlanViewSlice(scene, floorId, { elevationMm: 35000, aboveCue: 'outline', belowMode: 'depth-fade' })
+    const { main, sheets } = canvasDocument()
+    const clips = vi.spyOn(main, 'clip')
+    renderWorldView2D(main, scene.floors[0], frame, { backdropMode: 'transparent-overlay', planSlice: slice, showGrid: false })
+    expect(clips).toHaveBeenCalledWith('evenodd')
+    expect(sheets[0].fills.some(fill => fill.alpha === 1 && fill.rule === 'evenodd')).toBe(true)
+    expect(sheets[0].labels.some(label => label.startsWith('↑'))).toBe(false)
+  })
+
+  it('draws only the ocean and low cloud bands below the observation height', () => {
+    const doc = selectionWorld()
+    doc.environment.globalWaterLevelMm = 6000
+    doc.environment.underwater = { shallowColor: '#11aabb' }
+    doc.environment.sky = { lowClouds: [{ baseElevationMm: 7000, thicknessMm: 1300, scaleMm: 9000 }] }
+    const sea = (height: number) => {
+      const { main, sheets } = canvasDocument()
+      const slice = sliceFor(doc, floorId, height)
+      renderWorldView2D(main, slice.layers[0].view, frame, { planSlice: slice, showGrid: false })
+      return { ocean: sheets[0].fills.some(fill => fill.color === '#11aabb'), clouds: main.createPattern.mock.calls.length }
+    }
+    expect(sea(2999)).toEqual({ ocean: false, clouds: 0 })
+    expect(sea(6000)).toEqual({ ocean: true, clouds: 0 })
+    // At the cloud base no volume lies under the eye yet.
+    expect(sea(7000)).toEqual({ ocean: true, clouds: 0 })
+    expect(sea(7001)).toEqual({ ocean: true, clouds: 1 })
+    expect(sea(8300)).toEqual({ ocean: true, clouds: 1 })
+  })
+
+  it('allows pan and zoom while observing a hidden editing floor and blocks commands', () => {
+    const onSelect = vi.fn(), onCreate = vi.fn(), onContextMenu = vi.fn(), onBatchMove = vi.fn()
+    const { editor, doc, drag, send, tap, wheel } = testEditor({ onSelect, onCreate, onContextMenu, onBatchMove })
+    addSky(doc)
+    const slice = sliceFor(doc, skyId, 10000)
+    const view = slice.layers.find(layer => layer.floorId === skyId)!.view
+    editor.setView(view, undefined, slice.scene, slice)
+    editor.setTool('prop')
+    const point = { x: 1000, y: 1000 }
+    tap(point)
+    send('contextmenu', point)
+    send('pointerdown', point, false, 1, false, true)
+    send('pointermove', { x: 1500, y: 1600 })
+    send('pointerup', { x: 1500, y: 1600 })
+    const beforePan = editor.getViewport()
+    drag(point, { x: 1800, y: 1800 })
+    expect(editor.getViewport().centerMm).not.toEqual(beforePan.centerMm)
+    wheel(-50, { x: 340, y: 220 })
+    expect(editor.getViewport().zoomPxPerM).toBeGreaterThan(beforePan.zoomPxPerM)
+    expect(onSelect).not.toHaveBeenCalled()
+    expect(onContextMenu).not.toHaveBeenCalled()
+    expect(onCreate).not.toHaveBeenCalled()
+    expect(onBatchMove).not.toHaveBeenCalled()
+    editor.dispose()
+  })
+
+  it('blocks covered hits, drawing and context menus and still selects uncovered marquee candidates', () => {
+    const onSelect = vi.fn(), onCreate = vi.fn(), onContextMenu = vi.fn(), onSelectionChange = vi.fn()
+    const { editor, doc, send, tap, drag } = testEditor({ onSelect, onCreate, onContextMenu, onSelectionChange })
+    addSky(doc)
+    const slice = sliceFor(doc, floorId, 35000)
+    editor.setView(slice.layers[0].view, undefined, slice.scene, slice)
+    const covered = { x: 1000, y: 1000 }, visible = { x: 3000, y: 3000 }
+    expect(hitTestWorldView2D(slice.layers[0].view, covered, 0, slice)).toBeNull()
+    tap(covered)
+    send('contextmenu', covered)
+    expect(onSelect).not.toHaveBeenCalled()
+    expect(onContextMenu).not.toHaveBeenCalled()
+    tap(visible)
+    expect(onSelect).toHaveBeenLastCalledWith(memo)
+    send('pointerdown', { x: -650, y: -650 }, false, 1, false, true)
+    send('pointermove', { x: 3500, y: 3500 })
+    send('pointerup', { x: 3500, y: 3500 })
+    expect(onSelectionChange).toHaveBeenLastCalledWith([lamp, memo])
+    editor.setTool('room', { snapMode: 'free' })
+    drag({ x: -700, y: -700 }, { x: 2800, y: 3000 })
+    expect(onCreate).not.toHaveBeenCalled()
+    editor.setTool('note', { snapMode: 'free' })
+    tap(visible)
+    expect(onCreate).toHaveBeenLastCalledWith({ tool: 'note', positionMm: visible })
+    send('contextmenu', visible)
+    expect(onContextMenu).toHaveBeenCalledOnce()
+    editor.dispose()
+  })
+})
+
+it('skips a full redraw while the selection pointer stays over the same entity', () => {
+  const { editor, ctx, send } = testEditor({})
+  const draw = vi.spyOn(ctx, 'setTransform')
+  try {
+    send('pointermove', { x: 1700, y: 1700 })
+    expect(draw).toHaveBeenCalledOnce()
+    send('pointermove', { x: 1701, y: 1701 })
+    expect(draw).toHaveBeenCalledOnce()
+    send('pointermove', { x: 2800, y: 2800 })
+    expect(draw).toHaveBeenCalledTimes(2)
+  } finally { editor.dispose() }
+})
 
 it.each([
   { surfaceTheme: undefined, desk: '#192221' },
@@ -1260,7 +1627,7 @@ describe('Canvas2D viewport partitioning', () => {
     const motion = new EnvironmentMotion2D(host)
     const local = localEnvironment(view, { channel: 'shelter', radiusMm: 450, softness: 0.5, erase: false,
       strength: 1, visibility: 'public', pointsMm: [{ x: 2000, y: 1000 }] })
-    const trees = motion.prepare(ctx, view, view.boundsMm, 30, [], undefined, true, props, settings, local)!
+    const trees = motion.prepare(ctx, view, view.boundsMm, 30, undefined, undefined, true, props, settings, local)!
     expect([...trees.crowns.keys()]).toEqual([props[0], props[2]])
     const light = daylightPainter(ctx, view, props, view.boundsMm, settings, 30, trees.crowns)!
     const translate = vi.spyOn(ctx, 'translate')
@@ -1274,7 +1641,7 @@ describe('Canvas2D viewport partitioning', () => {
     const b = trees.crowns.get(props[0])!(1).x
     expect(a).not.toBeCloseTo(b)
     expect(translate.mock.calls[2][0] - translate.mock.calls[0][0]).toBeCloseTo(b - a)
-    expect(motion.prepare(ctx, view, view.boundsMm, 150, [], undefined, true, props, settings)).toBeUndefined()
+    expect(motion.prepare(ctx, view, view.boundsMm, 150, undefined, undefined, true, props, settings)).toBeUndefined()
     const overview = daylightPainter(ctx, view, props, view.boundsMm, settings, 150)!
     translate.mockClear()
     overview.draw(2)
@@ -1378,16 +1745,23 @@ describe('Canvas2D viewport partitioning', () => {
       const cache = createTextureCache2D(loaded)
       const asset = { id: 'reference', mimeType: 'image/png', dataUrl: 'data:image/png;base64,AQID' } as const
       const pending = cache.preload([asset])
+      expect(cache.pending).toBe(true)
       const staleOnLoad = loads[0].onload!
       cache.clear()
       await pending
       await staleOnLoad()
+      expect(cache.pending).toBe(false)
       expect(loaded).not.toHaveBeenCalled()
       expect(loads[0].removeAttribute).toHaveBeenCalledWith('src')
       expect(cache.get(asset)).toBeUndefined()
       await loads[1].onload!()
       expect(loaded).toHaveBeenCalledOnce()
       expect(cache.get(asset)).toBe(loads[1])
+      cache.getUrl!('missing.webp')
+      expect(cache.pending).toBe(true)
+      loads[2].onerror!()
+      expect(cache.pending).toBe(false)
+      expect(loaded).toHaveBeenCalledTimes(2)
     } finally {
       vi.unstubAllGlobals()
     }

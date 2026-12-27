@@ -1,8 +1,8 @@
 import * as THREE from 'three'
 import { describe, expect, it, vi } from 'vitest'
-import { A4_LOOK_CALIBRATIONS, indirectCaptureUniform } from './a4-contract.js'
+import { A4_LOOK_CALIBRATIONS, indirectCaptureUniform, skyVisibilityUniforms } from './a4-contract.js'
 import { aoTaps, aoWeights, bilateralAO, DualScaleAoPass } from './dual-scale-ao.js'
-import { captureIndirect, indirectResolve, installIndirectCapture } from './indirect-capture.js'
+import { captureIndirect, groundReturnColor, indirectResolve, installIndirectCapture, withGroundReturn } from './indirect-capture.js'
 import { plainLampShader } from './lamp-shadows.js'
 
 describe('half resolution dual-scale obscurance', () => {
@@ -81,7 +81,7 @@ describe('signed indirect capture', () => {
     const m = new THREE.MeshStandardMaterial()
     const before = m.customProgramCacheKey()
     installIndirectCapture(m, scope)
-    expect(m.customProgramCacheKey()).toBe(before)
+    expect(m.customProgramCacheKey()).toBe(before + '/sw-indirect')
     expect(plainLampShader(m)).toBe(true)
     const first = m.onBeforeCompile
     installIndirectCapture(m, scope)
@@ -93,12 +93,11 @@ describe('signed indirect capture', () => {
     }
     batch.customProgramCacheKey = () => 'batch/layer'
     installIndirectCapture(batch, other)
-    expect(batch.customProgramCacheKey()).toBe('batch/layer')
+    expect(batch.customProgramCacheKey()).toBe('batch/layer/sw-indirect')
     const shader = { fragmentShader: THREE.ShaderLib.standard.fragmentShader, uniforms: {} } as Parameters<typeof first>[0]
     batch.onBeforeCompile(shader, {} as THREE.WebGLRenderer)
     expect(shader.uniforms.custom.value).toBe(5)
     const uniform = shader.uniforms.swIndirectCapture
-    expect(uniform).toBe(indirectCaptureUniform(other).swIndirectCapture)
     expect(uniform.value).toBe(0)
     expect(() => captureIndirect(other, true, () => {
       expect(uniform.value).toBe(1)
@@ -124,4 +123,40 @@ describe('signed indirect capture', () => {
       expect(material.onBeforeCompile).toBe(hook)
     }
   })
+})
+
+
+it('keeps ground irradiance across direct and signed captures using one compiled binding', () => {
+  const direct = {}, composed = {}, ground = {}
+  const geometry = new THREE.BoxGeometry()
+  const material = new THREE.MeshStandardMaterial()
+  const mesh = new THREE.Mesh(geometry, material)
+  const original = material.onBeforeCompile = shader => Object.assign(shader.uniforms, skyVisibilityUniforms(ground))
+  const key = material.customProgramCacheKey()
+  const shader = { fragmentShader: THREE.ShaderLib.standard.fragmentShader, uniforms: {} } as Parameters<THREE.Material['onBeforeCompile']>[0]
+  const trackerColor = groundReturnColor(ground).setRGB(.21, .16, .09)
+  try {
+    withGroundReturn(mesh, direct, () => material.onBeforeCompile(shader, {} as THREE.WebGLRenderer))
+    expect(shader.fragmentShader).toContain('irradiance += swGroundReturn')
+    expect(shader.uniforms.swGroundReturn.value).toBe(trackerColor)
+    const binding = shader.uniforms.swIndirectCapture
+    const installed = material.onBeforeCompile
+    expect(material.customProgramCacheKey()).toBe(key + '/sw-indirect')
+    for (let i = 0; i < 8; i++) {
+      installIndirectCapture(material, composed)
+      captureIndirect(composed, true, () => expect(binding.value).toBe(1))
+      expect(binding.value).toBe(0)
+      withGroundReturn(mesh, direct, () => {
+        expect(binding.value).toBe(0)
+        expect(material.onBeforeCompile).toBe(installed)
+      })
+      expect(shader.uniforms.swGroundReturn.value).toBe(trackerColor)
+    }
+    material.dispose()
+    expect(material.onBeforeCompile).toBe(original)
+    expect(material.customProgramCacheKey()).toBe(key)
+  } finally {
+    geometry.dispose()
+    material.dispose()
+  }
 })

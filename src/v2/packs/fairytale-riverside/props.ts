@@ -1,5 +1,5 @@
 import type * as THREE from 'three'
-import { themePlanAppearance, type PropCategory, type PropV2, type ThemePack3D } from '@sceneweave/core'
+import { prepareVertexDeformation, themePlanAppearance, type PropCategory, type PropV2, type ThemePack3D } from '@sceneweave/core'
 
 type Pack = ThemePack3D<typeof THREE, THREE.Object3D, THREE.Texture>
 type Point = [number, number, number]
@@ -18,6 +18,36 @@ const storybookPalettes: readonly LeafPalette[] = [oak, lime, maple, cherry, cyp
 const riversidePalettes = [oak, oak, lime, cypress]
 const boughProfile = [[0, -.39], [.27, -.48], [.47, -.40], [.45, -.28], [.32, -.08], [.19, .16], [.08, .34], [0, .5]]
 const overviewBoughProfile = [[0, -.42], [.49, -.36], [.29, .03], [0, .5]]
+
+// Four immutable CPU templates per library. Every tree still owns all its
+// buffers, so disposal, editing or flattening one cannot affect the others.
+const crowns = new WeakMap<typeof THREE, Map<number, {
+  base: THREE.BufferGeometry; deform: ReturnType<typeof prepareVertexDeformation>
+}>>()
+function crownTemplate(three: typeof THREE, overview: boolean, bough: boolean) {
+  let cache = crowns.get(three)
+  if (!cache) crowns.set(three, cache = new Map())
+  const key = (overview ? 2 : 0) + Number(bough)
+  const hit = cache.get(key)
+  if (hit) return hit
+  const profile = overview ? overviewBoughProfile : boughProfile
+  const base = bough
+    ? new three.LatheGeometry(profile.map(([x, y]) => new three.Vector2(x, y)), overview ? 6 : 20)
+    : new three.IcosahedronGeometry(.5, overview ? 0 : 2)
+  const positions = base.getAttribute('position')
+  if (!bough) {
+    // Even the flat-shaded overview primitive uses the original smooth
+    // radial normals before the crown is deformed.
+    const normals = base.getAttribute('normal'), normal = new three.Vector3()
+    for (let i = 0; i < positions.count; i++) {
+      normal.fromBufferAttribute(positions, i).normalize()
+      normals.setXYZ(i, normal.x, normal.y, normal.z)
+    }
+  }
+  const shape = { base, deform: prepareVertexDeformation(positions.array as Float32Array) }
+  cache.set(key, shape)
+  return shape
+}
 
 function seedFor({ modelSeed, id }: Pick<PropV2, 'modelSeed' | 'id'>): number {
   if (modelSeed !== undefined) return modelSeed
@@ -81,29 +111,23 @@ class Figure {
 
   foliage(name: string, at: Point, size: Point, palette: LeafPalette, phase: number, lift: number, overview: boolean, bough = false) {
     const { three } = this
-    const profile = overview ? overviewBoughProfile : boughProfile
-    const geometry = bough
-      ? new three.LatheGeometry(profile.map(([x, y]) => new three.Vector2(x, y)), overview ? 6 : 20)
-      : new three.IcosahedronGeometry(.5, overview ? 0 : 2)
-    const positions = geometry.getAttribute('position')
-    const normals = geometry.getAttribute('normal')
-    const colors = new Float32Array(positions.count * 3)
+    const { base, deform } = crownTemplate(three, overview, bough)
+    const geometry = new three.BufferGeometry().copy(base)
+    geometry.userData = {}
+    const positions = geometry.getAttribute('position').array as Float32Array
+    const colors = new Float32Array(positions.length)
     const tones = palette.map(color => new three.Color(color))
-    const tint = new three.Color(), normal = new three.Vector3()
-    for (let i = 0; i < positions.count; i++) {
-      const x = positions.getX(i), y = positions.getY(i), z = positions.getZ(i)
+    const tint = new three.Color()
+    deform(positions, colors, (i, x, y, z) => {
       const wave = Math.sin(x * 13 + y * 7 + phase) * Math.cos(z * 12 - y * 4 - phase)
       const ripple = 1 + wave * (bough ? .14 * (.5 - y) : .08)
-      positions.setXYZ(i, x * ripple, bough ? y + wave * .08 * Math.hypot(x, z) : y * ripple, z * ripple)
-      if (!bough) {
-        // The icosahedron duplicates face corners. Use the same smooth normal on both sides.
-        normal.set(x, y, z).normalize()
-        normals.setXYZ(i, normal.x, normal.y, normal.z)
-      }
+      positions[i] = x * ripple
+      positions[i + 1] = bough ? y + wave * .08 * Math.hypot(x, z) : y * ripple
+      positions[i + 2] = z * ripple
       const light = three.MathUtils.clamp(.45 + y * .82 - x * .18 + z * .13 + lift + wave * .044, 0, 1) * 3
       const band = Math.min(2, Math.floor(light))
-      tint.copy(tones[band]).lerp(tones[band + 1], light - band).toArray(colors, i * 3)
-    }
+      tint.copy(tones[band]).lerp(tones[band + 1], light - band).toArray(colors, i)
+    })
     geometry.setAttribute('color', new three.BufferAttribute(colors, 3))
     const material = this.foliageMaterial ??= new three.MeshStandardMaterial({ vertexColors: true, flatShading: false, roughness: .88 })
     const mesh = this.part(geometry, material, ...at)

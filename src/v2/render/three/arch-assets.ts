@@ -42,7 +42,8 @@ export function pendingArchitectureDetail(node: THREE.Object3D) {
   return !!pendingDetails.get(node)?.size
 }
 
-function trackDetail(parent: THREE.Object3D, task: Promise<void>) {
+function trackDetail(parent: THREE.Object3D, tracker: ResourceTracker, task: Promise<void>) {
+  tracker.trackModel(task)
   let pending = pendingDetails.get(parent)
   if (!pending) pendingDetails.set(parent, pending = new Set())
   pending.add(task)
@@ -215,7 +216,7 @@ export function mountArchAsset(
   if (!isPackAssetInstalled(packId) || tracker.isDisposed()) return
   const manifestPromise = getPackAssetManifest(packId)
   if (!manifestPromise) return
-  trackDetail(parent, manifestPromise.then(async manifest => {
+  trackDetail(parent, tracker, manifestPromise.then(async manifest => {
     if (!manifest?.architecture || tracker.isDisposed()) return
     const variants = manifest.architecture[slot]
     if (!variants?.length) return
@@ -251,7 +252,7 @@ export function mountPairedArchAssets(
   if (!isPackAssetInstalled(packId) || tracker.isDisposed()) return
   const manifestPromise = getPackAssetManifest(packId)
   if (!manifestPromise) return
-  trackDetail(parent, manifestPromise.then(async manifest => {
+  trackDetail(parent, tracker, manifestPromise.then(async manifest => {
     if (!manifest?.architecture || tracker.isDisposed()) return
     const primaryList = manifest.architecture[primarySlot]
     if (!primaryList?.length) return
@@ -301,7 +302,7 @@ export function mountExplicitArchFile(
   place: (instance: THREE.Group, bounds: ArchAssetBounds) => void,
 ): void {
   if (!isPackAssetInstalled(packId) || !packModelPath.test(relativeFile) || tracker.isDisposed()) return
-  trackDetail(parent, loadPackAssetScene(`assets/packs/${packId}/${relativeFile}`).then(async proto => {
+  trackDetail(parent, tracker, loadPackAssetScene(`assets/packs/${packId}/${relativeFile}`).then(async proto => {
     if (!proto || tracker.isDisposed()) return
     const bounds = archBounds(proto)
     if (bounds.size.x <= 1e-4 || bounds.size.y <= 1e-4 || bounds.size.z <= 1e-4) return
@@ -390,5 +391,5 @@ export function mountEmbeddedOpeningGlb(
   })().catch(() => {
     // Keep procedural opening geometry if embedded GLB fails to decode.
   })
-  trackDetail(parent, task)
+  trackDetail(parent, tracker, task)
 }

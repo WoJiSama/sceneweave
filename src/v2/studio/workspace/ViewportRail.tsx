@@ -2,9 +2,11 @@ import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import {
   Grid2X2, House, Maximize2, Minus, Mountain, Pause, Play, Plus, RotateCcw, Ruler, SlidersHorizontal, X,
 } from 'lucide-react'
-import type { Audience, CameraViewpointV2, FloorCompositionV2, Id, RoofMode } from '@sceneweave/core'
+import { hasPlanElevation, type Audience, type CameraViewpointV2, type FloorCompositionV2, type Id,
+  type PlanViewSliceConfig, type ResolvedPlanViewSlice, type RoofMode } from '@sceneweave/core'
 import type { StudioViewMode } from '../studio-types.js'
 import { planQualities, type PlanQuality } from '../viewport-preferences.js'
+import { PlanElevationControl } from './PlanElevationControl.js'
 
 export type ActiveViewport = Exclude<StudioViewMode, 'split'>
 
@@ -24,6 +26,9 @@ export interface ViewportRailProps {
   onZoom: (factor: number) => void
   planQuality?: PlanQuality
   onPlanQualityChange?: (quality: PlanQuality) => void
+  planSlice?: ResolvedPlanViewSlice
+  onPlanSliceChange?: (config: PlanViewSliceConfig) => void
+  onPlanFloorChange?: (id: Id) => void
   showGrid: boolean
   onGridChange: (show: boolean) => void
   planRoofs: boolean
@@ -59,6 +64,7 @@ export function ViewportRail(props: ViewportRailProps) {
   const rail = useRef<HTMLElement>(null)
   const toggle = useRef<HTMLButtonElement>(null)
   const controlsId = useId()
+  const { planSlice, onPlanSliceChange } = props
   useEffect(() => {
     if (!expanded) return
     const outside = (event: PointerEvent) => {
@@ -67,6 +73,12 @@ export function ViewportRail(props: ViewportRailProps) {
     window.addEventListener('pointerdown', outside, true)
     return () => window.removeEventListener('pointerdown', outside, true)
   }, [expanded])
+
+  const toggleRail = <button ref={toggle} type="button" className="sw-ws-button sw-ws-rail-toggle" aria-controls={controlsId}
+    aria-expanded={expanded} aria-label={expanded ? '收起视口控制' : '展开视口控制'} onClick={() => setExpanded(!expanded)}>
+    {expanded ? <X size={16} aria-hidden="true" /> : <SlidersHorizontal size={16} aria-hidden="true" />}
+    {viewport === '2d' ? '2D' : '3D'}
+  </button>
 
   return <aside ref={rail} aria-label="视口控制" data-viewport-rail="true" data-viewport={viewport}
     className="sw-ws-rail" data-drawer={props.drawerOpen} data-expanded={expanded}
@@ -77,11 +89,11 @@ export function ViewportRail(props: ViewportRailProps) {
         toggle.current?.focus()
       }
     }}>
-    <button ref={toggle} type="button" className="sw-ws-button sw-ws-rail-toggle" aria-controls={controlsId}
-      aria-expanded={expanded} aria-label={expanded ? '收起视口控制' : '展开视口控制'} onClick={() => setExpanded(!expanded)}>
-      {expanded ? <X size={16} aria-hidden="true" /> : <SlidersHorizontal size={16} aria-hidden="true" />}
-      {viewport === '2d' ? '2D' : '3D'}
-    </button>
+    {viewport === '2d' && planSlice && onPlanSliceChange && hasPlanElevation(planSlice.scene)
+      ? <div className="sw-ws-rail-buttons">
+        <PlanElevationControl slice={planSlice} onChange={onPlanSliceChange} onOpen={() => setExpanded(false)} />
+        {toggleRail}
+      </div> : toggleRail}
     <div className="sw-ws-rail-body" id={controlsId}>
       {viewport === '2d' ? <div className="sw-ws-rail-controls" role="group" aria-label="2D 视口">
         {props.onPlanQualityChange && <select className="sw-ws-story sw-plan-quality" aria-label="2D 画质"
@@ -104,16 +116,11 @@ export function ViewportRail(props: ViewportRailProps) {
           aria-pressed={showGrid} onClick={() => props.onGridChange(!showGrid)}>
           <Grid2X2 size={15} aria-hidden="true" />格线
         </button>
-        {viewMode === '2d' && props.planQuality && props.planQuality !== 'vector' ? <>
+        {viewMode === '2d' && props.planQuality && props.planQuality !== 'vector' ?
           <select className="sw-ws-story" aria-label="俯视屋顶" value={roofMode}
             onChange={event => onRoofModeChange(event.currentTarget.value as RoofMode)}>
             {roofModes.map(([mode, label]) => <option value={mode} key={mode}>{label}</option>)}
-          </select>
-          {props.floorCount > 1 && <select className="sw-ws-story" aria-label="俯视楼层组合" value={props.composition}
-            onChange={event => props.onCompositionChange(event.currentTarget.value as FloorCompositionV2)}>
-            {compositions.map(([mode, label]) => <option value={mode} key={mode}>{label}</option>)}
-          </select>}
-        </> : props.planRoofs && <button type="button" className="sw-ws-button" aria-pressed={roofMode === 'exterior'}
+          </select> : props.planRoofs && <button type="button" className="sw-ws-button" aria-pressed={roofMode === 'exterior'}
           aria-label={roofMode === 'exterior' ? '剖切屋顶' : '显示屋顶'}
           onClick={() => onRoofModeChange(roofMode === 'exterior' ? 'cutaway' : 'exterior')}>
           <House size={15} aria-hidden="true" />屋顶

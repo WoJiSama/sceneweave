@@ -1,7 +1,7 @@
 import clipping from 'polygon-clipping'
 import * as THREE from 'three'
 import { effectiveFluidBridgeProfile, measureFluidBridgeDeckMm, measurePathDeckMm, pointInResolvedMask, pointInWaterPolygon } from '@sceneweave/core'
-import type { BoundsMm, DerivedJunctionV2, MaterialTriple, PathSectionMm, PathV2, TerrainAreaV2, WorldViewV2 } from '@sceneweave/core'
+import type { BoundsMm, DerivedJunctionV2, EnclosureV2, RenderFeatures, MaterialTriple, PathSectionMm, PathV2, TerrainAreaV2, WorldViewV2 } from '@sceneweave/core'
 import { compileColliders, createNaturalField, createTerrainProvider, geologyForView, getFluidSurfaceElevationMm, hasNonZeroHeightfield, hasSpatialGround,
   propContactChanges, terrainGrid as sculptGrid, townPavingMm, usesNaturalSurfaceColor,
   type NaturalSample, type RoofShelter, type TerrainBoundsM, type TerrainProviderV2, type rainField } from '@sceneweave/terrain'
@@ -26,14 +26,15 @@ import { createNaturalGround, type NaturalGround } from './natural-ground.js'
 import { NaturalGrassRendering } from './natural-grass.js'
 import { acrossPath, atDistance, bridgeWidthAt, roundedCenterline, type PathCurve } from './path-profile.js'
 import { batchPathParts, batchPathPartSteps } from './path-batches.js'
-import { nativePathShading } from './surface-detail.js'
+import { nativePathShading, setSurfaceDetailFeatures } from './surface-detail.js'
 import type { ThreeQuality } from './prop-adapter.js'
-import type { ResourceTracker } from './resource-tracker.js'
+import { ResourceTracker } from './resource-tracker.js'
 import { matchRoadLandings, roadEdgeWidth, roadEndStations, roadLandings, type RoadJoin, type RoadJoins } from './road-landings.js'
+import { roadTemplates, type RoadFacet, type RoadMeshCache } from './road-mesh-cache.js'
 import { plannedLithologies, registerRockFinish, rockFinish, rockPaint, surfaceSwatch } from './rock-finish.js'
-import { mountTerrainRocksSteps, rockPlanForView, rockSceneForView, rockSurfaceMesh } from './rock-mass-render.js'
-import { gridCutter, gridInterval, rectangularGround, sampledGroundContact } from './terrain-grid.js'
-import { finishBuild, type BuildSteps } from './build-steps.js'
+import { mountTerrainRocksSteps, rockPlanForView, rockSceneForView, rockSurfaceMesh, TerrainRockDetails } from './rock-mass-render.js'
+import { gridCutter, gridInterval, rectangularGround, sampledGroundContactSteps } from './terrain-grid.js'
+import { cancelBuild, finishBuild, type BuildSteps } from './build-steps.js'
 import { type PackResolver } from './pack-context.js'
 import { updateSurfaceNormals } from './surface-normals.js'
 
@@ -54,6 +55,13 @@ export interface TerrainScene {
   readonly naturalPixels?: NaturalGround['pixels']
   readonly naturalResponse?: THREE.Vector3
   readonly edgeEcology?: EdgeEcologyMountResult
+  readonly pendingDetails?: boolean
+  readonly hasActiveDetailWorker?: boolean
+  readonly pendingFluidDetails?: boolean
+  applyRenderFeatures?(features: RenderFeatures): void
+  advanceDetails?(synchronous?: boolean): boolean
+  prepareGrass?(): void
+  setFluidFeatures?(features: RenderFeatures, allowSampling?: boolean, globalWaterLevelMm?: number, enclosures?: readonly EnclosureV2[]): void
   patchPropContacts(before: WorldViewV2, next: WorldViewV2): BuildSteps<boolean>
   animate(elapsedSec: number, rain?: boolean): void
   setFluidRefraction(target?: THREE.WebGLRenderTarget, weight?: number): void
@@ -226,20 +234,20 @@ interface GroundFacet {
   height: (x: number, z: number) => number
 }
 
-function roadFacet(points: PlanRing, y0: number, y1: number, y2: number): GroundFacet | undefined {
+function roadFacet(points: PlanRing, y0: number, y1: number, y2: number): RoadFacet | undefined {
   const [pa, pb, pc] = points, det = ringArea(points) * 2
   if (det >= 0) return
   const dyB = y1 - y0, dyC = y2 - y0
   const slopeX = (dyB * (pc[1] - pa[1]) - dyC * (pb[1] - pa[1])) / det
   const slopeZ = ((pb[0] - pa[0]) * dyC - (pc[0] - pa[0]) * dyB) / det
-  return { points, height: (x, z) => y0 + (x - pa[0]) * slopeX + (z - pa[1]) * slopeZ }
+  return { points, y0, slopeX, slopeZ, height: (x, z) => y0 + (x - pa[0]) * slopeX + (z - pa[1]) * slopeZ }
 }
 
 // Bilinear samples can lie above or below their rendered triangle, especially around flattened rooms.
 // Index only cells under roads so their contact points follow the actual drawn facets.
 function roadGroundFacets(view: WorldViewV2, grid: TerrainGrid, ground: THREE.BufferGeometry[], terrain: TerrainProviderV2,
   outline: clipping.MultiPolygon, roadJoins: ReadonlyMap<PathV2, RoadJoins>) {
-  const cells = new Map<number, GroundFacet[]>()
+  const cells = new Map<number, RoadFacet[]>()
   const stride = grid.x.length
   for (const road of view.paths) {
     if (road.kind !== 'road' || road.widthMm <= 0) continue
@@ -295,6 +303,7 @@ interface GroundPlan {
 }
 export interface TerrainMeshCache {
   readonly fluid: FluidMeshCache
+  roads?: RoadMeshCache
   readonly editable?: boolean
   ground?: GroundPlan
   rain?: { view: WorldViewV2; field: ReturnType<typeof rainField> }
@@ -602,7 +611,7 @@ function* buildSampledGround(group: THREE.Group, view: WorldViewV2, ground: Terr
   yield
   return {
     road: roadGroundFacets(view, grid, geometries, terrain, outline, roadJoins),
-    grass: needGrassContact ? sampledGroundContact(grid.x, grid.z, geometries) : undefined,
+    grass: needGrassContact ? () => sampledGroundContactSteps(grid.x, grid.z, geometries) : undefined,
     groundContacts,
   }
 }
@@ -1083,7 +1092,9 @@ function roadAtCuts(view: WorldViewV2, path: PathV2) {
 
 function* roadGeometry(curve: PathCurve, width: number, clearance: number, joins: RoadJoins,
   flatHeight: (x: number, z: number) => number, spacing: number, repeat: [number, number] = [1, 1], ground?: RoadGround,
-  feather = false, atCuts?: ReturnType<typeof roadAtCuts>): BuildSteps<THREE.BufferGeometry> {
+  feather = false, atCuts?: ReturnType<typeof roadAtCuts>,
+  template?: ReturnType<NonNullable<ReturnType<typeof roadTemplates>>>): BuildSteps<THREE.BufferGeometry> {
+  if (template?.geometry) return template.geometry
   const positions: number[] = [], uvs: number[] = [], indices: number[] = []
   const edgeDistances = feather ? [] as number[] : undefined
   const vertices = new Map<string, number>()
@@ -1151,7 +1162,9 @@ function* roadGeometry(curve: PathCurve, width: number, clearance: number, joins
     // Project the ribbon and its ends onto the very same triangles as the ground.
     let coveredArea = 0
     for (let z = z0; z <= z1; z++) for (let x = x0; x <= x1; x++) {
-      for (const facet of cells.get(z * grid.x.length + x) ?? []) for (const section of sections) {
+      const cell = z * grid.x.length + x
+      template?.visited?.add(cell)
+      for (const facet of cells.get(cell) ?? []) for (const section of sections) {
         const clipped = clipToGround(section, facet.points)
         const area = Math.abs(ringArea(clipped))
         if (area > 0) {
@@ -1162,13 +1175,17 @@ function* roadGeometry(curve: PathCurve, width: number, clearance: number, joins
     }
     // Water and off-map stretches have no ground facets. Fully draped sections need no polygon boolean.
     const area = sections.reduce((sum, section) => sum + Math.abs(ringArea(section)), 0)
-    if (coveredArea < area - 1e-10) for (const piece of clipping.difference([quad], ground.outline)) {
-      const { points, indices } = triangulate(piece)
-      for (let j = 0; j < indices.length; j += 3) emit([points[indices[j]], points[indices[j + 1]], points[indices[j + 2]]], terrain.getGroundHeightAt)
+    if (coveredArea < area - 1e-10) {
+      template = undefined
+      for (const piece of clipping.difference([quad], ground.outline)) {
+        const { points, indices } = triangulate(piece)
+        for (let j = 0; j < indices.length; j += 3) emit([points[indices[j]], points[indices[j + 1]], points[indices[j + 2]]], terrain.getGroundHeightAt)
+      }
     }
   }
   const geometry = meshGeometry(positions, uvs, indices, true)
   if (edgeDistances) geometry.setAttribute('naturalRoadEdge', new THREE.Float32BufferAttribute(edgeDistances, 3))
+  template?.capture?.(geometry)
   return geometry
 }
 
@@ -1213,7 +1230,7 @@ function buildTownPaving(group: THREE.Group, paving: NonNullable<ReturnType<type
 function* buildRoad(
   group: THREE.Group, path: PathV2, curve: PathCurve, groundHeight: GroundHeight, joins: RoadJoins,
   pack: ThreeThemePack, tracker: ResourceTracker, view: WorldViewV2, surfaceTextureMode: SurfaceTextureMode,
-  groundFacets?: RoadGround, spacing = 0.23, natural?: NaturalGround,
+  groundFacets?: RoadGround, spacing = 0.23, natural?: NaturalGround, templates?: ReturnType<typeof roadTemplates>,
 ): BuildSteps<void> {
   const width = path.widthMm / 1000
   const datum = path.elevationMm / 1000
@@ -1226,7 +1243,8 @@ function* buildRoad(
     : surfaceMaterial(triple, tracker)
   const atCuts = roadAtCuts(view, path)
   const geometry = (span: number, lift: number, feather = false) => roadGeometry(curve, span, lift, joins, groundAt, spacing,
-    triple.repeatMeters, groundFacets, feather, atCuts)
+    triple.repeatMeters, groundFacets, feather, atCuts,
+    templates?.(JSON.stringify([path, span, lift, spacing, joins, triple.repeatMeters, feather])))
   natural?.featherRoad(material, width, !town && path.material === 'path-gravel')
   const deck = yield* geometry(width, 0.016, Boolean(natural))
   // Crossing ribbons need the same texture phase and orientation at a shared world point.
@@ -1839,8 +1857,10 @@ export function* buildTerrainSteps(
   view: WorldViewV2, pack: ThreeThemePack, tracker: ResourceTracker, surfaceTextureMode: SurfaceTextureMode = 'blend-2d',
   includePlinth = true, terrainProvider?: TerrainProviderV2, quality: ThreeQuality = 'balanced',
   meshes?: TerrainMeshCache, previous?: NaturalGround['pixels'], resolvePack?: PackResolver, includeLandscape = includePlinth,
-  options?: { staticExport?: boolean },
+  options?: { staticExport?: boolean; features?: RenderFeatures },
 ): BuildSteps<TerrainScene> {
+  const managed = options?.features && !options.staticExport && !tracker.staticScene
+  const rockDetails = managed ? new TerrainRockDetails() : undefined
   const pickPack = resolvePack ?? (() => pack)
   const group = new THREE.Group()
   group.name = 'terrain'
@@ -1854,14 +1874,16 @@ export function* buildTerrainSteps(
   const datum = view.floor.elevationMm / 1000
   const { x, y, width, height } = view.boundsMm
   const bounds = { minX: x / 1000, minZ: y / 1000, maxX: (x + width) / 1000, maxZ: (y + height) / 1000 }
-  const natural = yield* createNaturalGround(view, bounds, tracker, previous)
+  if (managed && options.features) setSurfaceDetailFeatures(tracker, options.features)
+  const natural = yield* createNaturalGround(view, bounds, tracker, previous, !!managed)
   yield
   const needGrass = (includePlinth || includeLandscape) && view.floor.terrainDomain !== 'none' && Boolean(natural && natural.settings.grass.density > 0)
   const { regions, ground, water } = terrainRegions(view)
   // The clipped land owns its shoreline vertices. Float32 rounding must never assign
   // some of those vertices the water polygon's elevation.
-  const landHeight = sampled && water.length && !spatial ? createTerrainProvider({ ...view, paths: [], derivedRelations: undefined,
-    terrainAreas: ground.map(region => region.area) }).getGroundHeightAt
+  const sampledLand = sampled && water.length && !spatial ? ground.map(region => region.area) : undefined
+  const landHeight = sampledLand ? createTerrainProvider({ ...view, paths: [], derivedRelations: undefined,
+    terrainAreas: sampledLand }).getGroundHeightAt
     : sampled?.getGroundHeightAt
   const patches: GroundPatch[] = []
   const groundHeight: GroundHeight = sampled?.getGroundHeightAt ?? ((x, z) => {
@@ -1883,7 +1905,7 @@ export function* buildTerrainSteps(
     ? (terrainProvider ?? sampled ?? createTerrainProvider(view)).getGroundHeightAt : groundHeight
   const fluid = createFluidRendering(view, effectiveWater ? regions.filter(item => item.area.kind === 'water') : water,
     pack, tracker, quality, (x, z, path) => (usesSharedBridge(path) ? bridgeGround : groundHeight)(x, z), meshes?.fluid,
-    effectiveWater && pickPack, options?.staticExport)
+    effectiveWater && pickPack, options?.staticExport, options?.features)
   yield
   const pierBottom = Math.min(datum - 0.8, fluid.lowestBed)
   const lowestSampleMm = view.floor.heightfield?.rleMm.reduce((low, value, i) => i % 2 ? Math.min(low, value) : low, 0) ?? 0
@@ -1927,11 +1949,12 @@ export function* buildTerrainSteps(
   let finishes: Map<string, EdgeFinish> | undefined
   let edgeEcology: EdgeEcologyMountResult | undefined
   let grassContact: GroundHeight = groundHeight
+  let prepareGrassContact: (() => BuildSteps<GroundHeight>) | undefined
   if (spatial && grid) {
     const geology = geologyForView(view)
     const mounted = yield* mountGeologicalGround(group, view, pickPack, tracker, surfaceTextureMode, quality, natural,
       area => groundMaterial(pickPack(area?.packId), area).triple, tintGround,
-      (x, z, h) => recordStageEdge(grid, Math.fround(x), Math.fround(z), h), surfaceSwatch, undefined, options?.staticExport)
+      (x, z, h) => recordStageEdge(grid, Math.fround(x), Math.fround(z), h), surfaceSwatch, undefined, options?.staticExport, rockDetails)
     finishes = mounted.finishes
     edgeEcology = mounted.edgeEcology
     yield* paintSupportedAreas(group, view, ground, pickPack, tracker, surfaceTextureMode)
@@ -1946,19 +1969,23 @@ export function* buildTerrainSteps(
     const lithologies = plannedLithologies(plan)
     const contact = yield* buildSampledGround(group, view, ground, water, sampled, grid, tracker, surfaceTextureMode, joins, natural, needGrass,
       landHeight ?? sampled.getGroundHeightAt, meshes, pickPack, lithologies)
-    const hostSurfaces: ReturnType<typeof rockSurfaceMesh>[] = []
-    if (plan) for (const [i, node] of group.children.entries()) {
-      if (!(node instanceof THREE.Mesh) || node.name !== 'terrain-ground') continue
-      const hostId = node.userData.terrainId ?? view.floor.id
-      node.updateWorldMatrix(true, false)
-      hostSurfaces.push(rockSurfaceMesh(node.geometry, { id: `${hostId}/sample/${i}`, hostId, hostKind: 'host-cliff' }, node.matrixWorld))
-      yield
+    const groundMeshes = plan ? group.children.filter((node): node is THREE.Mesh =>
+      node instanceof THREE.Mesh && node.name === 'terrain-ground') : []
+    function* captureHosts(surfaces: ReturnType<typeof rockSurfaceMesh>[], local = false) {
+      for (const [i, node] of groundMeshes.entries()) {
+        const hostId = node.userData.terrainId ?? view.floor.id
+        if (local) node.updateMatrix()
+        else node.updateWorldMatrix(true, false)
+        surfaces.push(rockSurfaceMesh(node.geometry, { id: `${hostId}/sample/${i}`, hostId, hostKind: 'host-cliff' },
+          local ? node.matrix : node.matrixWorld))
+        yield
+      }
     }
     edgeEcology = yield* mountTerrainRocksSteps(group, view, scene, pickPack, tracker, quality, surfaceTextureMode, {
-      geology: plan ? geologyForView(view) : undefined, plan, hostSurfaces, groundContacts: contact?.groundContacts, exportStatic: options?.staticExport,
+      geology: plan ? geologyForView(view) : undefined, plan, captureHosts, groundContacts: contact?.groundContacts, exportStatic: options?.staticExport, details: rockDetails,
     })
     roadSurface = contact?.road
-    grassContact = contact?.grass ?? groundHeight
+    prepareGrassContact = contact?.grass
   } else {
     const drawOrder = ground.filter(({ area }) => !paving?.pieces.has(area)).sort((a, b) => a.y - b.y)
     const townPaint = drawOrder.some(({ area }) => area.townSurface && pickPack(area.packId).getTownGroundMaterial)
@@ -2037,7 +2064,8 @@ export function* buildTerrainSteps(
     }
   }
   yield
-  yield* fluid.mount(group, (x, z) => groundHeight(x, z) ?? datum, grid && { ...grid, recordStageEdge: (x, z) => recordStageEdge(grid, x, z) }, landHeight)
+  yield* fluid.mount(group, (x, z) => groundHeight(x, z) ?? datum, grid && { ...grid, recordStageEdge: (x, z) => recordStageEdge(grid, x, z) },
+    landHeight, sampledLand)
   const waterfalls = yield* mountWaterfalls(group, view, pickPack, tracker)
   yield* mountWaterfronts(group, view, pickPack, tracker, fluid.bedHeightAt)
   const fluidAreas = new Map(regions.map(({ area }) => [area.id, area]))
@@ -2077,6 +2105,7 @@ export function* buildTerrainSteps(
   const decksByPath = new Map(decks.map(deck => [deck.path, deck]))
   const bridgeRails = resolveBridgeRailings(decks, view.props)
   if (paving) buildTownPaving(group, paving, pavedGround, datum, pickPack, tracker)
+  const templates = meshes && roadTemplates(meshes, view, roadSurface)
   for (const path of view.paths) {
     yield
     if (path.widthMm <= 0 || paving?.pieces.has(path)) continue
@@ -2091,7 +2120,7 @@ export function* buildTerrainSteps(
     if (deck) yield* buildBridge(group, deck, pierBottom, effectivePack, tracker, pathGround(path, groundHeight), view, surfaceTextureMode, bridgeRails.occupied.get(deck),
       isJettyPath(path), waterAt)
     else yield* buildRoad(group, path, curve, pathGround(path, groundHeight), joins.get(path) ?? [undefined, undefined], effectivePack, tracker, view, surfaceTextureMode, roadSurface,
-      Math.min(0.23, (view.floor.heightfield?.cellSizeMm ?? 1000) / 2000), natural)
+      Math.min(0.23, (view.floor.heightfield?.cellSizeMm ?? 1000) / 2000), natural, templates)
   }
   if (view.derivedRelations?.junctions?.length) {
     for (const junction of view.derivedRelations.junctions) {
@@ -2102,17 +2131,103 @@ export function* buildTerrainSteps(
   }
   tracker.trackObject(group)
   let grass: NaturalGrassRendering | undefined
-  if (natural && needGrass) {
+  let grassOwner: ResourceTracker | undefined
+  let grassContactWork: BuildSteps<GroundHeight> | undefined
+  let surfaceDetailOn = false
+  let surfaceDetailWork: BuildSteps<void> | undefined
+  let grassTier: RenderFeatures['detail']['grass'] = 'off'
+  let currentView = view
+  let currentField = natural?.field
+  const createGrass = (tier: ThreeQuality, owner: ResourceTracker) => {
+    if (!natural || !needGrass || !currentField) return
     const highestSampleMm = view.floor.heightfield?.rleMm.reduce((high, value, i) => i % 2 ? Math.max(high, value) : high, 0) ?? 0
     const lower = Math.min(datum + lowestSampleMm / 1000, ...ground.map(region => region.y), ...view.rooms.map(room => room.elevationMm / 1000))
     const upper = Math.max(datum + highestSampleMm / 1000, ...ground.map(region => region.y), ...view.rooms.map(room => room.elevationMm / 1000))
-    grass = new NaturalGrassRendering(view, natural.settings, natural.field, bounds,
-      [lower - 0.02, upper + natural.settings.grass.heightMm / 1000 * 2.2], grassContact, quality, tracker)
+    return new NaturalGrassRendering(currentView, natural.settings, currentField, bounds,
+      [lower - 0.02, upper + natural.settings.grass.heightMm / 1000 * 2.2], grassContact, tier, owner)
   }
+  const retireGrass = () => {
+    grass?.group.removeFromParent()
+    grass = undefined
+    grassOwner?.disposeAll()
+    grassOwner = undefined
+    if (grassContactWork) cancelBuild(grassContactWork)
+    grassContactWork = undefined
+    if (prepareGrassContact) grassContact = groundHeight
+  }
+  if (managed) tracker.onDispose(() => {
+    retireGrass()
+    if (surfaceDetailWork) cancelBuild(surfaceDetailWork)
+    surfaceDetailWork = undefined
+  })
+  else {
+    if (prepareGrassContact) grassContact = yield* prepareGrassContact()
+    grass = createGrass(quality, tracker)
+  }
+  const applyRenderFeatures = (features: RenderFeatures) => {
+    setSurfaceDetailFeatures(tracker, features)
+    if (natural && surfaceDetailOn !== features.detail.surfaceShader) {
+      surfaceDetailOn = features.detail.surfaceShader
+      if (surfaceDetailWork) cancelBuild(surfaceDetailWork)
+      surfaceDetailWork = surfaceDetailOn ? natural.prepareDetail() : undefined
+      if (!surfaceDetailOn) natural.releaseDetail()
+    }
+    const tier = features.detail.grass
+    if (tier !== grassTier) {
+      grassTier = tier
+      if (tier === 'off') retireGrass()
+      else grass?.setQuality(tier === 'full' ? 'high' : 'balanced')
+    }
+    rockDetails?.apply?.(features.detail)
+  }
+  const pendingGrass = () => needGrass && grassTier !== 'off' && !grass
+  const advanceGrassDetails = (synchronous: boolean) => {
+    if (!tracker.isDisposed() && pendingGrass()) {
+      grassContactWork ??= prepareGrassContact?.()
+      if (grassContactWork) {
+        const deadline = performance.now() + 2
+        let step
+        do { step = grassContactWork.next(synchronous) } while (!step.done && (synchronous || performance.now() < deadline))
+        if (step.done) {
+          grassContact = step.value
+          grassContactWork = undefined
+        }
+      }
+      if (!grassContactWork) {
+        grassOwner = new ResourceTracker()
+        grass = createGrass(grassTier === 'full' ? 'high' : 'balanced', grassOwner)
+        if (grass) {
+          grass.setSpatialShelter(currentView)
+          group.add(grass.group)
+        }
+      }
+    }
+  }
+  const advanceDetails = (synchronous = false) => {
+    if (tracker.isDisposed()) return false
+    advanceGrassDetails(synchronous)
+    if (surfaceDetailWork) {
+      const deadline = performance.now() + 2
+      let step
+      do { step = surfaceDetailWork.next(synchronous) } while (!step.done && (synchronous || performance.now() < deadline))
+      if (step.done) surfaceDetailWork = undefined
+    }
+    const pendingRocks = rockDetails?.advance(synchronous)
+    return !!grassContactWork || !!surfaceDetailWork || !!pendingRocks
+  }
+  if (managed && options.features) applyRenderFeatures(options.features)
   let fluidDebug: FluidDebugView = 'surface'
   const batch = view.relations?.spatialVersion !== undefined && options?.staticExport === false
   return {
-    group, sampled: !!grid, plinth, grass, naturalPixels: natural?.pixels, naturalResponse: natural?.surfaceResponse, edgeEcology, bridgeRailPoses: bridgeRails.poses,
+    group, sampled: !!grid, plinth, get grass() { return grass },
+    naturalPixels: natural?.pixels, naturalResponse: natural?.surfaceResponse,
+    get edgeEcology() { return managed ? rockDetails?.ecology : edgeEcology },
+    bridgeRailPoses: bridgeRails.poses,
+    get hasActiveDetailWorker() { return !!rockDetails?.activeWorker },
+    get pendingDetails() { return !!managed && !tracker.isDisposed() && (pendingGrass() || !!surfaceDetailWork || !!rockDetails?.work) },
+    applyRenderFeatures: managed ? applyRenderFeatures : undefined,
+    advanceDetails: managed ? advanceDetails : undefined,
+    prepareGrass: managed ? () => advanceGrassDetails(true) : undefined,
     batchPaths: batch ? () => batchPathParts(group, tracker) : undefined,
     batchPathSteps: batch ? () => batchPathPartSteps(group, tracker) : undefined,
     animate(elapsedSec, rain) {
@@ -2126,12 +2241,18 @@ export function* buildTerrainSteps(
         const field = createNaturalField(next)
         yield
         yield* natural.patch(next, field, changes)
+        currentView = next
+        currentField = field
         grass?.updateContacts(next, field, changes)
       }
       return true
     },
-    fluidSurfaces: fluid.surfaces, fluidEffects: waterfalls.meshes, hasFluidRefraction: fluid.hasRefraction, setFluidRefraction: fluid.setRefraction,
-    get allowFluidReflection() { return fluidDebug === 'surface' && !view.privacyMasks.length },
+    fluidSurfaces: fluid.surfaces, fluidEffects: waterfalls.meshes,
+    get hasFluidRefraction() { return fluid.hasRefraction },
+    get pendingFluidDetails() { return fluid.pendingDetails },
+    setFluidRefraction: fluid.setRefraction,
+    setFluidFeatures: fluid.setFeatures,
+    get allowFluidReflection() { return fluidDebug === 'surface' && !view.privacyMasks.length && fluid.allowReflection },
     setFluidSky: fluid.setSky,
     setFluidDebug(debug) {
       fluidDebug = debug

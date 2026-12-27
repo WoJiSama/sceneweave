@@ -26,6 +26,19 @@ function compile(material: THREE.Material) {
 }
 
 describe('local direct lights', () => {
+  it('changes the live light budget without replacing the shader buffers or leaving stale rows', () => {
+    const lights = new LocalLights(32), camera = cameraAt(15)
+    const lamps = Array.from({ length: 32 }, (_, i) => source(String(i), .03 * i, 1))
+    const positions = lights.uniforms.swLocalPositionRange.value
+    for (const cap of [32, 16, 32] as const) {
+      lights.setCapacity(cap)
+      lights.update(camera, lamps)
+      expect(lights.count).toBe(cap)
+      expect(lights.uniforms.swLocalPositionRange.value).toBe(positions)
+      expect(positions.subarray(cap * 4).every(value => value === 0)).toBe(true)
+    }
+  })
+
   it('invalidates stationary lighting only when an active shader row changes', () => {
     const camera = cameraAt(15), lights = new LocalLights(32)
     const lamps = Array.from({ length: 32 }, (_, i) => source(String(i), .03 * i, 1, 2.1))

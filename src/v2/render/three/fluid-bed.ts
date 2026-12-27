@@ -1,8 +1,9 @@
 import * as THREE from 'three'
-import type { FluidContactBankV2 } from '@sceneweave/core'
+import type { FluidContactBankV2, TerrainAreaV2, WorldViewV2 } from '@sceneweave/core'
 import type { FluidBoundarySegment, FluidHeightSampler, FluidProfile, FluidSample } from '@sceneweave/terrain'
 import { addMesh, meshGeometry, ringArea, surfaceMaterial, triangulate } from './architecture.js'
 import type { PlanPoint, PlanRing, ThreeThemePack } from './architecture.js'
+import { setGeometryBounds } from './geometry-bounds.js'
 import type { ThreeQuality } from './prop-adapter.js'
 import type { ResourceTracker } from './resource-tracker.js'
 import { gridCutter, gridInterval } from './terrain-grid.js'
@@ -13,6 +14,27 @@ export interface FluidGroundGrid {
   boundaryPoints: PlanRing
   recordStageEdge(x: number, z: number): void
 }
+
+/** Only for the uncentred, non-spatial land sampler built by terrain.ts.
+ * Outside a room's 500 mm foundation blend, that sampler depends solely on
+ * datum, heightfield and ordered ground polygons. Custom providers and large
+ * inputs keep checking the actual elevation of each recorded support. */
+export function shoreInputs(view: WorldViewV2, land: TerrainAreaV2[], profile: FluidProfile) {
+  const { heightfield, elevationMm } = view.floor
+  if ((heightfield?.rleMm.length ?? 0) > 8192 || land.length > 128 || view.rooms.length > 2048 ||
+      land.reduce((n, area) => n + area.polygonMm.length, 0) > 2048) return
+  const { x, y, width, height } = profile.boundsMm
+  const left = x - 1000, right = x + width + 1000, top = y - 1000, bottom = y + height + 1000
+  for (const { polygonMm: ring } of view.rooms) {
+    if (!ring.every(p => p.x < left - 500) && !ring.every(p => p.x > right + 500) &&
+        !ring.every(p => p.y < top - 500) && !ring.every(p => p.y > bottom + 500)) return
+  }
+  const key = JSON.stringify([elevationMm, heightfield, land.map(a => [a.priority, a.elevationMm, a.polygonMm])])
+  if (key.length > 64_000) return
+  return { key, covers: (x: number, z: number) =>
+    x * 1000 >= left && x * 1000 <= right && z * 1000 >= top && z * 1000 <= bottom }
+}
+export type ShoreInputs = ReturnType<typeof shoreInputs>
 
 type Bank = FluidContactBankV2 | 'open'
 const { clamp, lerp, smoothstep } = THREE.MathUtils
@@ -121,46 +143,89 @@ export function fluidTessellation(profile: FluidProfile, polygons: PlanRing[][],
 
 type FluidTessellation = ReturnType<typeof fluidTessellation>
 
+/** Only CPU data survives a mount. Always give the next mesh its own
+ * attributes, so disposal, transfer and detail changes cannot edit the cache. */
+export interface FluidGeometryData {
+  indices?: Uint16Array | Uint32Array
+  attributes: { name: string; size: number; data: Float32Array }[]
+}
+
+export function captureFluidGeometry(geometry: THREE.BufferGeometry): FluidGeometryData | undefined {
+  const indices = geometry.index?.array
+  if (indices && (!(indices instanceof Uint16Array || indices instanceof Uint32Array) ||
+      indices.length > geometry.attributes.position.count * 12)) return
+  const attributes = Object.entries(geometry.attributes).map(([name, a]) =>
+    ({ name, size: a.itemSize, data: new Float32Array(a.array) }))
+  return { indices: indices?.slice(), attributes }
+}
+
+export function restoreFluidGeometry(snapshot: FluidGeometryData, withBounds = false) {
+  const geometry = new THREE.BufferGeometry()
+  for (const { name, size, data } of snapshot.attributes) {
+    const values = data.slice()
+    geometry.setAttribute(name, new THREE.BufferAttribute(values, size))
+    if (withBounds && name === 'position') setGeometryBounds(geometry, values)
+  }
+  if (snapshot.indices) geometry.setIndex(new THREE.BufferAttribute(snapshot.indices.slice(), 1))
+  return geometry
+}
+
 /** Only valid for the exact tessellation and sample field that own this cache. */
 export interface FluidBedCache {
-  vertices?: { erosion: number; liquid: string; ground: Float64Array; height: number[]; color: Float32Array }
+  vertices?: {
+    erosion: number; liquid: string; ground: Float64Array; height: number[]; color: Float32Array
+    shoreKey?: string
+    mesh?: { data: FluidGeometryData; repeatX: number; repeatZ: number; bank?: number[] }
+  }
+  cliffs?: {
+    key: string
+    grid?: Pick<FluidGroundGrid, 'x' | 'z' | 'boundaryPoints'>
+    edges: PlanRing
+    walls: Map<Bank, CliffBuilder>
+    outer: CliffBuilder
+  }
 }
 
 export function addFluidBed(
   group: THREE.Group, profile: FluidProfile, tessellation: FluidTessellation, samples: readonly FluidSample[],
-  heights: FluidHeightSampler, pack: ThreeThemePack, tracker: ResourceTracker, cache?: FluidBedCache,
+  heights: FluidHeightSampler, pack: ThreeThemePack, tracker: ResourceTracker, cache?: FluidBedCache, shore?: ShoreInputs,
 ): number[] {
   const triple = pack.getSurfaceMaterial(THREE, profile.settings.bedMaterial)
   const material = surfaceMaterial(triple, tracker)
   material.vertexColors = true
   material.side = THREE.DoubleSide
   const [repeatX, repeatZ] = triple.repeatMeters ?? [1, 1]
-  const positions: number[] = [], uvs: number[] = []
   const { liquid, erosion } = profile.settings
   const previous = cache?.vertices
   const reuse = previous && previous.liquid === liquid && previous.erosion === erosion
+  let matching = reuse && previous.mesh?.repeatX === repeatX && previous.mesh.repeatZ === repeatZ ? previous.mesh : undefined
+  // A projected bank may belong to an adjoining river, well outside this
+  // tessellation. Only a previous build that covered every probe can skip it.
+  const sameShore = !!shore && reuse && previous.shoreKey === shore.key
   // A build can yield while assembling the water above this bed.
   const bedY: number[] = reuse ? previous.height.slice() : []
-  const colors = reuse ? previous.color : new Float32Array(3 * samples.length)
+  const colors = reuse ? previous.color.slice() : new Float32Array(3 * samples.length)
   // Both sides of a join read the same projected bank point. Deep vertices
   // never read ground height. Remember the exact input, including that case.
-  const ground = reuse ? previous.ground : cache && new Float64Array(samples.length).fill(NaN)
+  const ground = reuse ? previous.ground.slice() : cache && new Float64Array(samples.length).fill(NaN)
   let i = 0
-  const support = ground && ((x: number, z: number) => ground[i] = heights.groundHeight(x, z))
-  for (; i < tessellation.points.length; i++) {
-    const [x, z] = tessellation.points[i], sample = samples[i]
-    uvs.push(x / repeatX, z / repeatZ)
+  let covered = shore
+  const support = ground && ((x: number, z: number) => {
+    if (covered && !covered.covers(x, z)) covered = undefined
+    return ground[i] = heights.groundHeight(x, z)
+  })
+  for (; !sameShore && i < tessellation.points.length; i++) {
+    const sample = samples[i]
     if (reuse) {
       const point = sample.bankPointMm
-      if (Number.isNaN(previous.ground[i]) || (point && heights.groundHeight(point.x / 1000, point.y / 1000) === previous.ground[i])) {
-        positions.push(x, bedY[i], z)
-        continue
-      }
+      if (Number.isNaN(previous.ground[i])) continue
+      if (point && support!(point.x / 1000, point.y / 1000) === previous.ground[i]) continue
     }
+    matching = undefined
+    const [x, z] = tessellation.points[i]
     const join = heights.transitionAt(x, z, sample)
     const y = heights.bedHeight(x, z, sample, join, support)
     bedY[i] = y
-    positions.push(x, y, z)
     const base = bankTint(profile, sample, x, y, z)
     if (join) {
       const a = bankTint(profile, heights.bedSample(sample, join.a), x, y, z)
@@ -169,26 +234,48 @@ export function addFluidBed(
     }
     colors.set(base, 3 * i)
   }
-  if (cache && ground) cache.vertices = { erosion, liquid, ground, height: bedY, color: colors }
+  if (matching) {
+    if (cache && previous) previous.shoreKey = covered?.key
+    install(restoreFluidGeometry(matching.data), matching.bank)
+    return bedY
+  }
+  const positions = new Float32Array(samples.length * 3), uvs = new Float32Array(samples.length * 2)
+  for (let i = 0; i < samples.length; i++) {
+    const [x, z] = tessellation.points[i]
+    positions[3 * i] = x
+    positions[3 * i + 1] = bedY[i]
+    positions[3 * i + 2] = z
+    uvs[2 * i] = x / repeatX
+    uvs[2 * i + 1] = z / repeatZ
+  }
   const geometry = meshGeometry(positions, uvs, tessellation.indices, true)
   const indices = geometry.index!
   const bank: number[] = [], bed: number[] = []
-  const shore = samples.map(sample => Number(!sample.bankHard && sample.distanceToBankMm < sample.bankWidthMm * 1.1))
+  const nearBank = samples.map(sample => Number(!sample.bankHard && sample.distanceToBankMm < sample.bankWidthMm * 1.1))
   for (let i = 0; i < indices.count; i += 3) {
     const a = indices.getX(i), b = indices.getX(i + 1), c = indices.getX(i + 2)
-    const bucket = shore[a] + shore[b] + shore[c] >= 2 ? bank : bed
+    const bucket = nearBank[a] + nearBank[b] + nearBank[c] >= 2 ? bank : bed
     bucket.push(a, b, c)
   }
-  geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3))
   geometry.setIndex(bed.length ? bed : bank)
-  if (geometry.index!.count) addMesh(group, 'riverbed-floor', geometry, material).castShadow = false
-  if (bank.length && bed.length) {
+  const slope = bank.length && bed.length ? bank : undefined
+  if (cache && ground) {
+    const data = indices.count <= samples.length * 12 ? captureFluidGeometry(geometry) : undefined
+    cache.vertices = { erosion, liquid, ground, height: bedY, color: colors, shoreKey: covered?.key,
+      mesh: data && { data, repeatX, repeatZ, bank: slope } }
+  }
+  install(geometry, slope)
+  return bedY
+
+  function install(geometry: THREE.BufferGeometry, slope?: number[]) {
+    geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3))
+    if (geometry.index!.count) addMesh(group, 'riverbed-floor', geometry, material).castShadow = false
+    if (!slope) return
     const bankGeometry = new THREE.BufferGeometry()
     for (const [name, data] of Object.entries(geometry.attributes)) bankGeometry.setAttribute(name, data)
-    bankGeometry.setIndex(bank)
+    bankGeometry.setIndex(slope)
     addMesh(group, 'sloped-riverbank', bankGeometry, material).castShadow = false
   }
-  return bedY
 }
 
 // A floor can have thousands of room and area corners. Share a sorted
@@ -243,16 +330,41 @@ function segmentStations(segment: FluidBoundarySegment, tessellation: FluidTesse
   return points
 }
 
+function sameGrid(saved: Pick<FluidGroundGrid, 'x' | 'z' | 'boundaryPoints'> | undefined, b?: FluidGroundGrid) {
+  if (!saved || !b) return !saved && !b
+  return saved.x.length === b.x.length && saved.z.length === b.z.length &&
+    saved.boundaryPoints.length === b.boundaryPoints.length &&
+    saved.x.every((v, i) => v === b.x[i]) && saved.z.every((v, i) => v === b.z[i]) &&
+    saved.boundaryPoints.every(([x, z], i) => x === b.boundaryPoints[i][0] && z === b.boundaryPoints[i][1])
+}
+
 export function addFluidCliffs(
   group: THREE.Group, profile: FluidProfile, tessellation: FluidTessellation, surface: FluidHeightSampler,
   groundHeight: (x: number, z: number) => number, pack: ThreeThemePack, tracker: ResourceTracker, grid?: FluidGroundGrid,
-  shoreHeight = groundHeight,
+  shoreHeight = groundHeight, cache?: FluidBedCache, shore?: ShoreInputs,
 ): void {
+  // Only an isolated basin can prove that every projected support stays
+  // on its own shore. Interfaces can read arbitrary ground providers.
+  const key = cache && shore && (!grid || grid.boundaryPoints.length + grid.x.length + grid.z.length <= 8192) &&
+    !profile.boundaries.some(s => s.kind === 'interface' || s.kind === 'seam')
+    ? JSON.stringify([shore.key, profile.settings.liquid, profile.settings.erosion]) : undefined
+  const previous = cache?.cliffs
+  if (previous && previous.key === key && sameGrid(previous.grid, grid)) {
+    if (grid) for (const [x, z] of previous.edges) grid.recordStageEdge(x, z)
+    addCliff('riverbank-outer-face', 'soil', previous.outer)
+    for (const [bank, wall] of previous.walls) addCliff('fluid-retaining-wall', bank, wall)
+    return
+  }
+  let edges: PlanRing | undefined = key ? [] : undefined
   const walls = new Map<Bank, CliffBuilder>(), outer = cliffBuilder()
   const level = surface.level
   for (const segment of profile.boundaries) {
     if (!segment.visible || segment.kind === 'seam') continue
     const stations = segmentStations(segment, tessellation, grid)
+    if (edges && shore) {
+      if (edges.length + stations.length > 4096 || stations.some(([x, z]) => !shore.covers(x, z))) edges = undefined
+      else for (const point of stations) edges.push(point)
+    }
     if (segment.kind === 'open' || stations.length < 2) continue
     if (segment.hard) {
       if (!walls.has(segment.bank)) walls.set(segment.bank, cliffBuilder())
@@ -310,8 +422,9 @@ export function addFluidCliffs(
   function addCliff(name: string, bank: Bank, { positions, uvs, colors, indices }: CliffBuilder) {
     if (!indices.length) return
     const { material, repeat } = bankMaterial(bank, pack, tracker)
-    for (let i = 0; i < uvs.length; i++) uvs[i] /= repeat[i % 2]
-    const geometry = meshGeometry(positions, uvs, indices)
+    const mapped = new Float32Array(uvs.length)
+    for (let i = 0; i < uvs.length; i++) mapped[i] = uvs[i] / repeat[i % 2]
+    const geometry = meshGeometry(positions, mapped, indices)
     if (!geometry.index!.count) {
       geometry.dispose()
       return
@@ -323,6 +436,8 @@ export function addFluidCliffs(
   }
   addCliff('riverbank-outer-face', 'soil', outer)
   for (const [bank, wall] of walls) addCliff('fluid-retaining-wall', bank, wall)
+  if (cache && key && edges) cache.cliffs = { key, walls, outer, edges,
+    grid: grid && { x: grid.x.slice(), z: grid.z.slice(), boundaryPoints: grid.boundaryPoints.map(([x, z]) => [x, z]) } }
 }
 
 export function sampleFluidOpening(profile: FluidProfile, surface: FluidHeightSampler) {

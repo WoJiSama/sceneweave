@@ -95,6 +95,25 @@ it('frames the actual woodland showcase and coolant hub in landscape and portrai
   }
 })
 
+it('samples terrain along an eye-to-target line once across lifts and pans', () => {
+  const view = filterWorldForAudience(createCyberpunkHubStarter(), 'player')
+  const camera = new THREE.PerspectiveCamera(40, 1.55, 0.05, 600)
+  const terrain = createTerrainProvider(view)
+  let calls = 0
+  const samples = new Set<string>()
+  const result = frameWaterside(view, camera, { ...terrain, getGroundHeightAt(x, z) {
+    calls++
+    samples.add(`${x},${z}`)
+    return terrain.getGroundHeightAt(x, z)
+  } })
+  expect(result).toBeDefined()
+  expect(result).toEqual(frameWaterside(view, camera))
+  // Deck and obstacle samples can coincide with a sight line. Repeating
+  // each ray for the ten camera candidates would greatly exceed this.
+  expect(samples.size).toBeGreaterThan(50)
+  expect(calls).toBeLessThan(samples.size * 2)
+})
+
 it('keeps a clear view of the riverside town bridge between the terraced houses', () => {
   const archive = new URL('terraced.sceneweave2.zip', showcase)
   const town = importProjectArchiveV2(readFileSync(archive))

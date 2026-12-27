@@ -12,6 +12,7 @@
 | 已经实现什么、从哪里用 | [已完成功能](completed.md) |
 | 当前优先与已知缺口 | [剩余事项](roadmap.md) |
 | 四层微内核架构、防火墙边界、隐私与存储 | [当前架构](architecture.md) |
+| 渲染管线解耦、低配兼容与可开关画质设计 | [渲染架构与可开关画质管线](render-architecture.md) |
 | 怎样选择和执行检查 | [检查方法](testing.md) |
 | 素材、3D 模型与许可证约定 | [素材说明](assets.md) |
 | 本地安装、命令与贡献流程 | [CONTRIBUTING](../CONTRIBUTING.md) |

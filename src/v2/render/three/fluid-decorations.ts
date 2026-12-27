@@ -2,13 +2,32 @@ import * as THREE from 'three'
 import type { FluidBoundarySegment, FluidProfile, FluidSample } from '@sceneweave/terrain'
 import type { PlanRing, ThreeThemePack } from './architecture.js'
 import type { FluidHeightSampler } from '@sceneweave/terrain'
+import { captureFluidGeometry, restoreFluidGeometry, type FluidGeometryData, type ShoreInputs } from './fluid-bed.js'
 import type { ThreeQuality } from './prop-adapter.js'
 
 interface ExposedStone { x: number; z: number; radius: number }
 interface DecorationTransform { matrix: THREE.Matrix4; color: THREE.Color }
+interface InstanceData {
+  matrices: Float32Array
+  colors: Float32Array
+  sphere: [number, number, number, number]
+}
+interface PlacementData {
+  key: string
+  tint: string
+  shoreKey?: string
+  shore: Float64Array
+  ground: Float64Array
+  pebbles?: InstanceData
+  stones?: InstanceData
+  grasses?: InstanceData
+  blocks: readonly ExposedStone[]
+}
 type DecorationFlow = readonly [blocked: number, wake: number, acrossShift: number]
-export interface DecorationFlowCache {
+/** Scoped to an exact mesh, quality, budget and sampled water field. */
+export interface FluidDecorationCache {
   previous?: { stones: readonly ExposedStone[]; values: Float32Array }
+  placement?: PlacementData
 }
 
 const { lerp, smoothstep } = THREE.MathUtils
@@ -63,24 +82,74 @@ function tuftGeometry(high: boolean) {
   return geometry
 }
 
-function addInstances(group: THREE.Group, name: string, instances: DecorationTransform[], geometry: () => THREE.BufferGeometry, castShadow: boolean) {
-  if (!instances.length) return
+type Instances = DecorationTransform[] | InstanceData | undefined
+
+// Four deterministic, non-indexed shapes. Each batch owns its own mutable
+// buffers and draw range, even when neighbouring banks use the same shape.
+type Shape = 'stone' | 'pebble' | 'reeds' | 'fine-reeds'
+const shapes = new Map<Shape, FluidGeometryData>()
+function instanceGeometry(shape: Shape) {
+  const previous = shapes.get(shape)
+  if (previous) return restoreFluidGeometry(previous)
+  const geometry = shape === 'stone' || shape === 'pebble' ? stoneGeometry(shape === 'stone' ? 1 : 0) : tuftGeometry(shape === 'fine-reeds')
+  const snapshot = captureFluidGeometry(geometry)
+  if (snapshot) shapes.set(shape, snapshot)
+  return geometry
+}
+
+function addInstances(group: THREE.Group, name: string, instances: Instances, shape: Shape, castShadow: boolean) {
+  if (!instances) return
+  const count = Array.isArray(instances) ? instances.length : instances.matrices.length / 16
+  if (!count) return
   const material = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.88, side: name === 'bank-reeds' ? THREE.DoubleSide : THREE.FrontSide })
-  const mesh = new THREE.InstancedMesh(geometry(), material, instances.length)
+  const mesh = new THREE.InstancedMesh(instanceGeometry(shape), material, count)
   mesh.name = name
   mesh.userData.ignorePlacement = true
   mesh.castShadow = castShadow
   mesh.receiveShadow = true
-  for (const [i, { matrix, color }] of instances.entries()) {
-    mesh.setMatrixAt(i, matrix)
-    mesh.setColorAt(i, color)
+  if (Array.isArray(instances)) {
+    for (const [i, { matrix, color }] of instances.entries()) {
+      mesh.setMatrixAt(i, matrix)
+      mesh.setColorAt(i, color)
+    }
+    mesh.computeBoundingSphere()
+  } else {
+    mesh.instanceMatrix.array.set(instances.matrices)
+    mesh.instanceColor = new THREE.InstancedBufferAttribute(instances.colors.slice(), 3)
+    const [x, y, z, radius] = instances.sphere
+    mesh.boundingSphere = new THREE.Sphere(new THREE.Vector3(x, y, z), radius)
   }
-  mesh.computeBoundingSphere()
   group.add(mesh)
   return mesh
 }
 
-function decorationFlow(stones: readonly ExposedStone[], points: PlanRing, samples: readonly FluidSample[], cache?: DecorationFlowCache) {
+function snapshot(mesh?: THREE.InstancedMesh): InstanceData | undefined {
+  if (!mesh?.boundingSphere || !mesh.instanceColor) return
+  const { center, radius } = mesh.boundingSphere
+  return { matrices: new Float32Array(mesh.instanceMatrix.array), colors: new Float32Array(mesh.instanceColor.array),
+    sphere: [center.x, center.y, center.z, radius] }
+}
+
+type Elevation = (x: number, z: number) => number
+const probeLimit = 8192 * 3
+
+function recordElevation(source: Elevation, values: number[]): Elevation {
+  return (x, z) => {
+    const value = source(x, z)
+    if (values.length <= probeLimit) values.push(x, z, value)
+    return value
+  }
+}
+
+function* unchanged(values: Float64Array, source: Elevation) {
+  for (let i = 0; i < values.length; i += 3) {
+    if (i && i % (512 * 3) === 0) yield
+    if (!Object.is(values[i + 2], source(values[i], values[i + 1]))) return false
+  }
+  return true
+}
+
+function decorationFlow(stones: readonly ExposedStone[], points: PlanRing, samples: readonly FluidSample[], cache?: FluidDecorationCache) {
   // Ground edits can lift a stone out of the water even with identical flow
   // samples. Compare the actual exposed stones after all contact checks.
   const previous = cache?.previous
@@ -137,8 +206,9 @@ function decorationFlow(stones: readonly ExposedStone[], points: PlanRing, sampl
 }
 
 export function* addFluidDecorations(
-  parent: THREE.Group, profile: FluidProfile, height: FluidHeightSampler, groundHeight: (x: number, z: number) => number,
-  pack: ThreeThemePack, quality: ThreeQuality, budgetFactor: number, sampleAt = profile.sample,
+  parent: THREE.Group, profile: FluidProfile, height: FluidHeightSampler, groundHeight: Elevation,
+  pack: ThreeThemePack, quality: ThreeQuality, budgetFactor: number, sampleAt = profile.sample, cache?: FluidDecorationCache,
+  land?: ShoreInputs,
 ) {
   const group = new THREE.Group()
   group.name = 'fluid-bank-decorations'
@@ -151,6 +221,22 @@ export function* addFluidDecorations(
   const plants = pack.fluidStyle?.foliage?.length ? pack.fluidStyle.foliage : foliageColors
   const palette = rocks.map(color => new THREE.Color(color))
   const foliage = plants.map(color => new THREE.Color(color))
+  // Accepted exterior candidates lie at most 220 mm from a bank. The
+  // largest clearance radius is 342 mm. Include both beyond the field.
+  const key = cache && JSON.stringify([quality, budgetFactor, profile.decorationKey(600)])
+  const tint = JSON.stringify([palette.map(c => c.toArray()), foliage.map(c => c.toArray())])
+  const previous = cache?.placement
+  // Record all support inputs, including rejected candidates. Their heights
+  // can change how many random draws are consumed by every later stone.
+  if (previous && previous.key === key && previous.tint === tint &&
+      (land && previous.shoreKey === land.key || (yield* unchanged(previous.shore, height.groundHeight))) &&
+      (yield* unchanged(previous.ground, groundHeight))) {
+    return install(previous.pebbles, previous.stones, previous.grasses, previous.blocks)
+  }
+  const shore: number[] = [], ground: number[] = []
+  const record = !!key && key.length <= 64_000
+  const support = record ? recordElevation(height.groundHeight, shore) : height.groundHeight
+  const exterior = record ? recordElevation(groundHeight, ground) : groundHeight
   const object = new THREE.Object3D()
   const occupied = new Set<string>()
   const spots = profile.boundaries.filter(segment => segment.visible && segment.kind === 'shore' && segment.decorationDensity > 0)
@@ -166,7 +252,7 @@ export function* addFluidDecorations(
   function spotAt(x: number, z: number, radius: number, exteriorLimit: number, sample = sampleAt(x * 1000, z * 1000)) {
     if ((!sample.inside && sample.distanceToBankMm > exteriorLimit * 1000) || (sample.inside && !sample.visible)
       || !profile.canDecorate(x * 1000, z * 1000, radius * 1000)) return
-    const y = sample.inside ? height.heightAt(x, z, sample) : groundHeight(x, z)
+    const y = sample.inside ? height.bedHeight(x, z, sample, height.transitionAt(x, z, sample), support) : exterior(x, z)
     if (y > height.level + 1.6) return
     return { sample, y }
   }
@@ -242,16 +328,25 @@ export function* addFluidDecorations(
   }
   // Keep the largest pebbles first so changing the visible count never moves any stones.
   if (high) pebbles.sort((a, b) => b.radius - a.radius)
-  const gravel = addInstances(group, 'riverbed-pebbles', pebbles, () => stoneGeometry(0), false)
-  addInstances(group, 'bank-stones', stones, () => stoneGeometry(high ? 1 : 0), true)
-  const reeds = addInstances(group, 'bank-reeds', grasses, () => tuftGeometry(high), false)
-  if (group.children.length) parent.add(group)
-  const count = gravel?.count ?? 0
-  const blades = (reeds?.geometry.getAttribute('position').count ?? 0) / 9
-  function setDetail(fraction: number) {
-    if (gravel) gravel.count = Math.round(count * lerp(0.1, 1, fraction))
-    if (reeds) reeds.geometry.setDrawRange(0, fraction === 1 ? Infinity : 9 * Math.round(lerp(12, blades, fraction)))
+  return install(pebbles, stones, grasses, blocks, record)
+
+  function install(small: Instances, large: Instances, plants: Instances, exposed: readonly ExposedStone[], save = false) {
+    const gravel = addInstances(group, 'riverbed-pebbles', small, 'pebble', false)
+    const rocks = addInstances(group, 'bank-stones', large, high ? 'stone' : 'pebble', true)
+    const reeds = addInstances(group, 'bank-reeds', plants, high ? 'fine-reeds' : 'reeds', false)
+    if (group.children.length) parent.add(group)
+    if (save && cache && key && shore.length + ground.length <= probeLimit) {
+      const shoreKey = land && shore.every((x, i) => i % 3 !== 0 || land.covers(x, shore[i + 1])) ? land.key : undefined
+      cache.placement = { key, tint, shoreKey, shore: new Float64Array(shore), ground: new Float64Array(ground),
+        pebbles: snapshot(gravel), stones: snapshot(rocks), grasses: snapshot(reeds), blocks: exposed }
+    }
+    const count = gravel?.count ?? 0
+    const blades = (reeds?.geometry.getAttribute('position').count ?? 0) / 9
+    function setDetail(fraction: number) {
+      if (gravel) gravel.count = Math.round(count * lerp(0.1, 1, fraction))
+      if (reeds) reeds.geometry.setDrawRange(0, fraction === 1 ? Infinity : 9 * Math.min(blades, Math.round(lerp(12, blades, fraction))))
+    }
+    return { group, flow: (points: PlanRing, samples: readonly FluidSample[]) =>
+      decorationFlow(exposed, points, samples, cache), setDetail }
   }
-  return { group, flow: (points: PlanRing, samples: readonly FluidSample[], cache?: DecorationFlowCache) =>
-    decorationFlow(blocks, points, samples, cache), setDetail }
 }

@@ -1,5 +1,6 @@
 import * as THREE from 'three'
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
+import { architecturalBox, assembleArchitecture } from './architectural-parts.js'
 import { resolveBuildingProfile, TERRACE_GARDEN_MM, type FrontageV2, type RoomV2, type TownFrontageStyle3D, type WallV2, type WorldViewV2 } from '@sceneweave/core'
 import type { PlanPoint, PlanRing, RegisterExteriorLight } from './architecture.js'
 import { isPackAssetInstalled, mountArchAsset, mountPairedArchAssets } from './arch-assets.js'
@@ -151,15 +152,24 @@ export function townOutline(plan: TownRoomPlan, overhang = 0): PlanRing {
   })
 }
 
+type TownBox = { dimensions: [number, number, number]; point: [number, number, number]; angle: number }
+type TownPiece = THREE.BufferGeometry | TownBox
+
+function townGeometry(part: TownPiece) {
+  return part instanceof THREE.BufferGeometry ? part : new THREE.BoxGeometry(...part.dimensions).rotateY(part.angle).translate(...part.point)
+}
+
 class TownPieces {
-  private parts = new Map<string, { material: Material; geometry: THREE.BufferGeometry[]; casts: boolean }>()
+  private parts = new Map<string, { material: Material; geometry: TownPiece[]; casts: boolean }>()
+
+  constructor(private readonly tracker?: ResourceTracker) {}
 
   box(name: string, material: Material, dimensions: [number, number, number], point: [number, number, number], angle: number, casts = true): void {
     if (dimensions.some(size => size <= 0.000001)) return
-    this.add(name, material, new THREE.BoxGeometry(...dimensions).rotateY(angle).translate(...point), casts)
+    this.add(name, material, { dimensions, point, angle }, casts)
   }
 
-  add(name: string, material: Material, geometry: THREE.BufferGeometry, casts = true): void {
+  add(name: string, material: Material, geometry: TownPiece, casts = true): void {
     const key = `${name}/${material.id}/${Number(casts)}`
     const batch = this.parts.get(key)
     if (batch) batch.geometry.push(geometry)
@@ -168,8 +178,17 @@ class TownPieces {
 
   mount(group: THREE.Group): void {
     for (const [key, { material, geometry, casts }] of this.parts) {
-      const combined = geometry.length === 1 ? geometry[0] : mergeGeometries(geometry)
-      if (geometry.length > 1) for (const piece of geometry) piece.dispose()
+      let combined: THREE.BufferGeometry | null | undefined
+      const tracker = this.tracker
+      if (geometry.length === 1) combined = townGeometry(geometry[0])
+      else if (tracker && geometry.every((piece): piece is TownBox => !(piece instanceof THREE.BufferGeometry))) {
+        combined = assembleArchitecture(geometry.map(({ dimensions, point, angle }) =>
+          architecturalBox(tracker, dimensions, point, angle, 'y')))
+      } else {
+        const parts = geometry.map(townGeometry)
+        combined = mergeGeometries(parts)
+        for (const piece of parts) piece.dispose()
+      }
       if (!combined) continue
       const mesh = new THREE.Mesh(combined, material)
       mesh.name = key.split('/')[0]
@@ -362,7 +381,7 @@ export function addTownStoreys(group: THREE.Group, plan: TownRoomPlan, palette: 
   const outline = townOutline(plan, jetty)
   const useArchGlb = Boolean(arch && style?.windowStyle === 'medieval-mullion' && isPackAssetInstalled(arch.packId))
   const baseSeed = plan.frontage.facadeSeed ?? 0
-  const pieces = new TownPieces()
+  const pieces = new TownPieces(arch?.tracker)
   const glass = townWindowGlass(style, useArchGlb)
   const glazing = arch ? windowGlazing(arch.tracker, palette.glass, style?.windowStyle === 'medieval-mullion' ? 'hearth' : 'modern-panel')
     : palette.glass
@@ -485,7 +504,7 @@ export function addTownGables(
   const jetty = plan.frontage.storeys > 1 && style?.upperJettyMm ? style.upperJettyMm / 1000 : 0
   const outline = townOutline(plan, jetty)
   const useArchGlb = Boolean(arch && style?.windowStyle === 'medieval-mullion' && isPackAssetInstalled(arch.packId))
-  const pieces = new TownPieces()
+  const pieces = new TownPieces(arch?.tracker)
   for (const [i, edge] of plan.edges.entries()) {
     const frame = faceFrame(outline[i], outline[(i + 1) % outline.length], edge.normal)
     if (frame.length < 2.25 || edge.partyWalls.length > 1) continue
@@ -654,7 +673,7 @@ function addTerraceAccent(pieces: TownPieces, plan: TownRoomPlan, palette: TownP
 export function addTownTerrace(group: THREE.Group, plan: TownRoomPlan, palette: TownPalette, outline: PlanRing, y: number,
   style?: TownFrontageStyle3D, arch?: TownArchContext): void {
   const useArchBalcony = Boolean(arch && style?.terraceRailing === 'timber-post-rail' && isPackAssetInstalled(arch.packId))
-  const pieces = new TownPieces()
+  const pieces = new TownPieces(arch?.tracker)
   for (const [i, edge] of plan.edges.entries()) {
     const frame = faceFrame(outline[i], outline[(i + 1) % outline.length], edge.normal)
     if (frame.length < 0.5) continue

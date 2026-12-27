@@ -1,13 +1,16 @@
 import { Copy, Download } from 'lucide-react'
 import { useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { collectMapLabels, getTacticalGrid, measureGridBounds, type Audience, type BoundsMm, type MapLabelMode, type WorldDocumentV2, type WorldViewV2 } from '@sceneweave/core'
+import { getTacticalGrid, measureGridBounds, type Audience, type BoundsMm, type MapLabelMode,
+  type ResolvedPlanViewSlice, type RoofMode, type WorldDocumentV2, type WorldViewV2 } from '@sceneweave/core'
 import { getPlayerEntrances2D, renderWorldView2DToCanvas } from '@sceneweave/render-canvas2d'
-import type { RasterRenderer } from './ortho-export.js'
+import { isPlanPointOccluded } from '@sceneweave/terrain'
+import type { RasterExportOptions, RasterRenderer } from './ortho-export.js'
 import { downloadBlob } from './download-blob.js'
 import { ExportCrop } from './ExportCrop.js'
 import { formatSize } from './MapUnits.js'
 import { hasPlanRoofs } from './scene-effects.js'
 import { composeMapImage, encodeMapImage } from './map-image-layout.js'
+import { planImageLabels } from './plan-image-export.js'
 import './player-image.css'
 
 type ImageScope = 'floor' | 'viewport' | 'crop' | 'region'
@@ -17,12 +20,13 @@ export interface ImageOptions {
   longEdgePx: number
   engine?: 'vector' | 'ortho'
   world?: boolean
+  onlyCurrentFloor?: boolean
   transparentBackground: boolean
   pad: boolean
 }
 
-export function RasterExportSettings({ options, onChange, canPad }: {
-  options: ImageOptions; onChange: (options: ImageOptions) => void; canPad: boolean
+export function RasterExportSettings({ options, onChange, canPad, hasPlanSlice }: {
+  options: ImageOptions; onChange: (options: ImageOptions) => void; canPad: boolean; hasPlanSlice?: boolean
 }) {
   return <>
     <label className="sw-field"><span>渲染引擎</span>
@@ -40,7 +44,7 @@ export function RasterExportSettings({ options, onChange, canPad }: {
     <div className="sw-export-checks">
       <label><input type="checkbox" checked={options.transparentBackground}
         onChange={event => onChange({ ...options, transparentBackground: event.currentTarget.checked })} />
-        {options.engine === 'ortho' ? '透明地图外缘' : '透明背景'}</label>
+        {options.engine === 'ortho' && !hasPlanSlice ? '透明地图外缘' : '透明背景'}</label>
       {canPad && <label><input type="checkbox" checked={options.pad}
         onChange={event => onChange({ ...options, pad: event.currentTarget.checked })} />仅导出时补齐整格</label>}
     </div>
@@ -53,6 +57,8 @@ interface ImagePanelProps {
   audience: Audience
   view: WorldViewV2 | null
   initialCutaway?: boolean
+  initialRoofMode?: RoofMode
+  planSlice?: ResolvedPlanViewSlice
   initialBounds?: BoundsMm
   viewportBounds?: BoundsMm
   regions?: WorldDocumentV2['regions']
@@ -62,7 +68,7 @@ interface ImagePanelProps {
   onOptionsChange: (options: ImageOptions) => void
 }
 
-export default function PlayerImagePanel({ active, canShowWorld, audience, view, initialCutaway, initialBounds, viewportBounds, regions,
+export default function PlayerImagePanel({ active, canShowWorld, audience, view, initialCutaway, initialRoofMode, planSlice, initialBounds, viewportBounds, regions,
   filename, options, orthoRenderer, onOptionsChange }: ImagePanelProps) {
   const [style, setStyle] = useState<'map' | 'lineArt' | 'tactical'>('map')
   const [showGrid, setShowGrid] = useState(true)
@@ -89,13 +95,18 @@ export default function PlayerImagePanel({ active, canShowWorld, audience, view,
     setEntranceOpeningId('')
     setTitle('')
   }
-  const entranceList = useMemo(() => view ? getPlayerEntrances2D(view) : [], [view])
+  const displayView = planSlice ? planSlice.layers.find(layer => layer.floorId === planSlice.displayFloorId)?.view : view
+  const entranceList = useMemo(() => displayView ? getPlayerEntrances2D(displayView)
+    .filter(entry => !isPlanPointOccluded(planSlice, entry.positionMm)) : [], [displayView, planSlice])
   const grid = useMemo(() => getTacticalGrid(view ?? {}), [view])
   const secret = audience === 'gm' ? '（含秘密）' : ''
-  const defaultRoofs = useMemo(() => !!view && hasPlanRoofs(view), [view])
+  const defaultRoofs = useMemo(() => !!view && hasPlanRoofs(view, planSlice), [view, planSlice])
   const ortho = options.engine === 'ortho' && !!orthoRenderer
   const vectorStyle = ortho ? 'map' : style
-  const showBuildingRoofs = vectorStyle !== 'tactical' && (showRoofs ?? (ortho ? !initialCutaway : defaultRoofs))
+  const defaultExterior = initialRoofMode ? initialRoofMode === 'exterior' && (ortho || defaultRoofs)
+    : ortho ? !initialCutaway : defaultRoofs
+  const showBuildingRoofs = vectorStyle !== 'tactical' && (showRoofs ?? defaultExterior)
+  const roofMode: RoofMode = showBuildingRoofs ? 'exterior' : initialRoofMode === 'floor' ? 'floor' : 'cutaway'
   const currentRegion = scope === 'region' && regions?.find(region => region.id === regionId)
   const activeScope = scope === 'region' && !currentRegion ? 'floor' : scope
   const bounds = (activeScope === 'crop' ? crop : activeScope === 'viewport' ? viewportBounds
@@ -104,7 +115,7 @@ export default function PlayerImagePanel({ active, canShowWorld, audience, view,
     ? measureGridBounds(bounds, grid) : null, [bounds, grid, options.pad])
   const frame = padding ? padding.paddedBoundsMm : bounds
   const renderRaster = ortho ? orthoRenderer : renderWorldView2DToCanvas
-  const request = useMemo(() => active && !draft && view && frame && bounds ? {
+  const request = useMemo(() => active && !draft && view && displayView && frame && bounds ? {
     source: bounds === view.boundsMm && vectorStyle !== 'lineArt' ? view : {
       ...view,
       // The map is clipped to the selection before padding. Surrounding content stays outside the raster.
@@ -121,18 +132,21 @@ export default function PlayerImagePanel({ active, canShowWorld, audience, view,
       labelMode,
       entranceOpeningId: labelMode !== 'none' && entranceList.some(entry => entry.id === entranceOpeningId) ? entranceOpeningId : undefined,
       showBuildingRoofs,
-      surfaceTheme: 'light' as const,
-    },
+      roofMode,
+      planSlice,
+      surfaceTheme: 'light',
+    } satisfies RasterExportOptions,
     layout: {
       frame: decoratedFrame, title: title.trim(), north, scale,
-      legend: legend && labelMode !== 'none' ? Array.from(new Set(collectMapLabels(view, bounds)
+      legend: legend && labelMode !== 'none' ? Array.from(new Set(planImageLabels(view, bounds, planSlice)
         .filter(entry => labelMode === 'full' || entry.name)
         .sort((a, b) => Number(b.landmark) - Number(a.landmark) || Number(!!b.name) - Number(!!a.name)
           || legendOrder.compare(a.name || a.address, b.name || b.address))
         .map(entry => [entry.name, entry.address].filter(Boolean).join(' · ')))) : [],
     },
-  } : null, [active, draft, view, frame, bounds, vectorStyle, options.longEdgePx, options.transparentBackground, showGrid,
-    grid.kind, labelMode, entranceList, entranceOpeningId, showBuildingRoofs, decoratedFrame, title, legend, north, scale, renderRaster])
+  } : null, [active, draft, view, displayView, frame, bounds, vectorStyle, options.longEdgePx, options.transparentBackground, showGrid,
+    grid.kind, labelMode, entranceList, entranceOpeningId, showBuildingRoofs, roofMode, planSlice,
+    decoratedFrame, title, legend, north, scale, renderRaster])
   const [output, setOutput] = useState<{ request: typeof request; image?: {
     url: string; blob: Blob; canvas: HTMLCanvasElement
   }; error?: string } | null>(null)
@@ -199,8 +213,9 @@ export default function PlayerImagePanel({ active, canShowWorld, audience, view,
   if (!active || !view || !bounds) return null
   return <div className="sw-export-image-layout">
     <div className="sw-export-preview-column">
-      {draft ? <>
-        <ExportCrop view={view} bounds={draft} regionEditor onChange={box => setDraft(box ?? view.boundsMm)} />
+      {draft && displayView ? <>
+        <ExportCrop view={displayView === view ? view : { ...displayView, boundsMm: view.boundsMm }}
+          bounds={draft} regionEditor onChange={box => setDraft(box ?? view.boundsMm)} />
         <div className="sw-modal-actions">
           <button type="button" className="sw-button" onClick={() => setDraft(null)}>取消框选</button>
           <button type="button" className="sw-button sw-button-primary" onClick={() => {
@@ -212,7 +227,8 @@ export default function PlayerImagePanel({ active, canShowWorld, audience, view,
       </> : <>
         <div className="sw-player-image">
           {rendered ? <img src={rendered.url} alt={secret ? `主持人版地图${secret}` : '玩家版地图'} />
-            : !frame ? <p role="alert">输出超出有效尺寸，请取消补边。</p>
+            : !displayView ? <p role="status">此俯视高度下没有可见楼层。可将俯视范围切换为仅当前层。</p>
+              : !frame ? <p role="alert">输出超出有效尺寸，请取消补边。</p>
               : result?.error ? <p role="alert">{result.error}</p> : <p role="status">正在生成图片{secret}…</p>}
         </div>
         {frame && <p className="sw-export-metric">图片范围 {formatSize(frame.width, frame.height, grid, 'm')}
@@ -235,7 +251,7 @@ export default function PlayerImagePanel({ active, canShowWorld, audience, view,
       <fieldset disabled={!!draft}>
         <legend>范围</legend>
         <label className="sw-field"><span>图片范围</span>
-          <select value={activeScope} onChange={event => {
+          <select value={activeScope} disabled={!displayView} onChange={event => {
             const next = event.currentTarget.value as ImageScope
             if (next === 'crop') setDraft(crop ?? bounds)
             else {
@@ -249,7 +265,7 @@ export default function PlayerImagePanel({ active, canShowWorld, audience, view,
             {!!regions?.length && <option value="region">已存区域</option>}
           </select>
         </label>
-        <button type="button" className="sw-button" onClick={() => setDraft(bounds)}>
+        <button type="button" className="sw-button" disabled={!displayView} onClick={() => setDraft(bounds)}>
           {activeScope === 'crop' ? '调整选区' : '框选局部图片'}
         </button>
         {!!regions?.length && <label className="sw-field"><span>已存区域</span>
@@ -264,8 +280,15 @@ export default function PlayerImagePanel({ active, canShowWorld, audience, view,
       </fieldset>
       <fieldset disabled={!!draft}>
         <legend>画面</legend>
-        <RasterExportSettings options={options} onChange={onOptionsChange} canPad={grid.kind === 'square'} />
-        {ortho && canShowWorld && <label className="sw-check"><input type="checkbox" checked={!!options.world}
+        <RasterExportSettings options={options} onChange={onOptionsChange} canPad={grid.kind === 'square'} hasPlanSlice={!!planSlice} />
+        {planSlice && <label className="sw-field"><span>俯视范围</span>
+          <select value={options.onlyCurrentFloor ? 'floor' : 'slice'}
+            onChange={event => onOptionsChange({ ...options, onlyCurrentFloor: event.currentTarget.value === 'floor' })}>
+            <option value="slice">跟随当前俯视</option>
+            <option value="floor">仅当前层</option>
+          </select>
+        </label>}
+        {!planSlice && ortho && canShowWorld && <label className="sw-check"><input type="checkbox" checked={!!options.world}
           onChange={event => onOptionsChange({ ...options, world: event.currentTarget.checked })} />整景俯视（受众可见楼层，标注取当前层）</label>}
         <label className="sw-field"><span>标注</span>
           <select value={labelMode} onChange={event => setLabelMode(event.currentTarget.value as MapLabelMode)}>

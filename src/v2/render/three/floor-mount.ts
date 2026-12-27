@@ -1,3 +1,4 @@
+import type { RenderFeatures } from '@sceneweave/core'
 import * as THREE from 'three'
 import { resolveVisuals, type EnvironmentV2, type SpatialQueryV2, type WorldViewV2 } from '@sceneweave/core'
 import { createTerrainProvider, groundRain, hasNonZeroHeightfield, hasSpatialGround, isWindTree,
@@ -7,12 +8,15 @@ import { onArchitectureDetail } from './architecture-details.js'
 import { cancelBuild, type BuildSteps } from './build-steps.js'
 import type { SurfaceTextureMode } from './engine.js'
 import { collectFloorLights, createProp, type LightSource } from './floor-lights.js'
-import type { LampShadows } from './lamp-shadows.js'
+import { requiresResolvedAlpha } from './indirect-capture.js'
+import { plainLampShader, type LampShadows } from './lamp-shadows.js'
 import { OverviewPropBatches } from './overview-prop-batches.js'
 import { makePackResolver, type PackResolver } from './pack-context.js'
+import { waitingForPackLayers } from './pack-layers.js'
 import type { PropNode3D, ThreeQuality } from './prop-adapter.js'
 import { ResourceTracker } from './resource-tracker.js'
 import { StaticPropBatches } from './static-prop-batches.js'
+import { isInstancedSurfaceDetailMaterial, setSurfaceDetailFeatures } from './surface-detail.js'
 import { surfaceVisualSteps, type surfaceVisuals } from './surface-visuals.js'
 import { buildTerrainSteps, setFluidShelterSteps, type TerrainMeshCache, type TerrainScene } from './terrain.js'
 import { TreeShadowDepth } from './tree-shadow.js'
@@ -55,10 +59,20 @@ export interface ResidentFloor {
   propShadowBounds?: THREE.Box3
 }
 
+/** Roots can be siblings in the scene because the draw batches are scoped. */
+export function floorRenderRoots({ group, surfaces, batches, overview }: ResidentFloor): THREE.Object3D[] {
+  const nodes = [group, batches.group, surfaces.wallBatches.group]
+  if (overview) nodes.push(overview.group)
+  const grass = surfaces.terrain.grass?.group
+  if (grass && grass.parent !== surfaces.terrain.group) nodes.push(grass)
+  return nodes
+}
+
 export function* mountArchitecture(view: WorldViewV2, pack: ThreeThemePack, mode: SurfaceTextureMode, terrainProvider?: TerrainProviderV2,
-  resolvePack?: PackResolver, structureTracker = new ResourceTracker()): BuildSteps<MountedArchitecture> {
+  resolvePack?: PackResolver, structureTracker = new ResourceTracker(), features?: RenderFeatures): BuildSteps<MountedArchitecture> {
   let complete = false
   try {
+    if (features) setSurfaceDetailFeatures(structureTracker, features)
     const architecture = yield* buildArchitectureSteps(view, pack, structureTracker, mode, terrainProvider, resolvePack)
     yield
     const applyArchitecture = yield* surfaceVisualSteps(undefined, architecture.group, view, structureTracker, undefined, { pack, resolvePack })
@@ -78,15 +92,16 @@ export function disposeArchitecture(surfaces: MountedArchitecture) {
 
 export function* mountSurfaces(view: WorldViewV2, pack: ThreeThemePack, mode: SurfaceTextureMode, quality: ThreeQuality, meshes: TerrainMeshCache | undefined,
   previous?: TerrainScene['naturalPixels'], reuse?: MountedArchitecture, packs?: ReadonlyMap<string, ThreeThemePack>,
-  staticExport = false, sharedMasks = false): BuildSteps<MountedSurfaces> {
+  staticExport = false, sharedMasks = false, features?: RenderFeatures): BuildSteps<MountedSurfaces> {
   const resolvePack = makePackResolver(pack, packs)
   const tracker = new ResourceTracker()
   let structure = reuse
   let installed = false
   try {
+    if (features && !staticExport) setSurfaceDetailFeatures(tracker, features)
     const terrainProvider = hasSpatialGround(view) || hasNonZeroHeightfield(view.floor.heightfield) ? createTerrainProvider(view) : undefined
-    const ground = buildTerrainSteps(view, pack, tracker, mode, !!meshes, terrainProvider, quality, meshes, previous, resolvePack, true, { staticExport })
-    const architecture = !structure && mountArchitecture(sharedMasks ? { ...view, privacyVolumes: [] } : view, pack, mode, terrainProvider, resolvePack)
+    const ground = buildTerrainSteps(view, pack, tracker, mode, !!meshes, terrainProvider, quality, meshes, previous, resolvePack, true, { staticExport, features })
+    const architecture = !structure && mountArchitecture(sharedMasks ? { ...view, privacyVolumes: [] } : view, pack, mode, terrainProvider, resolvePack, undefined, staticExport ? undefined : features)
     let terrain: TerrainScene
     try {
       // Spend time waiting for numeric work on independent architecture.
@@ -144,14 +159,17 @@ function propBox(cache: StaticBounds, node: THREE.Object3D) {
 }
 
 export function playableBounds(view: WorldViewV2, group: THREE.Group, terrain: TerrainScene, cache?: StaticBounds,
-  unbatched?: ReadonlySet<THREE.Object3D>): THREE.Box3 {
+  unbatched?: ReadonlySet<THREE.Object3D>, exclude?: (object: THREE.Object3D) => boolean): THREE.Box3 {
   const { x, y, width, height } = view.boundsMm
   const datum = view.floor.elevationMm / 1000
   const bounds = new THREE.Box3(new THREE.Vector3(x / 1000, datum, y / 1000), new THREE.Vector3((x + width) / 1000, datum, (y + height) / 1000))
   for (const child of group.children) {
+    if (exclude?.(child)) continue
     if (cache && child.userData.entity?.kind === 'prop' && !child.userData.animators?.length && !unbatched?.has(child)) bounds.union(propBox(cache, child))
     else if (child !== terrain.group) bounds.expandByObject(child)
-    else for (const surface of child.children) if (surface.name !== 'distant-landscape' && !surface.userData.hideInStaticExport) bounds.expandByObject(surface)
+    else for (const surface of child.children) {
+      if (surface.name !== 'distant-landscape' && !surface.userData.hideInStaticExport && !exclude?.(surface)) bounds.expandByObject(surface)
+    }
   }
   return bounds
 }
@@ -182,6 +200,8 @@ interface FloorBuild {
   query?: SpatialQueryV2
   lampShadows?: LampShadows
   queuePrograms?: (samples: THREE.Group) => void
+  features?: RenderFeatures
+  queueRockMaps?: (tracker: ResourceTracker, terrain?: THREE.Group) => void
   modelsPending?: () => boolean
 }
 
@@ -189,12 +209,14 @@ export function* mountFloor(view: WorldViewV2, pack: ThreeThemePack, quality: Th
   lights: LightSource[], args: FloorBuild): BuildSteps<ResidentFloor> {
   const { tracker = new ResourceTracker(), interactive = false, meshes, lampShadows, query, queuePrograms, modelsPending, packs } = args
   const resolvePack = makePackResolver(pack, packs)
+  if (args.features) setSurfaceDetailFeatures(tracker, args.features)
   let surfaces: MountedSurfaces | undefined
   let batches: StaticPropBatches | undefined
   let overview: OverviewPropBatches | undefined
   let installed = false
   try {
-    surfaces = yield* mountSurfaces(view, pack, mode, quality, meshes, args.previous, undefined, packs, args.staticExport, args.sharedMasks)
+    surfaces = yield* mountSurfaces(view, pack, mode, quality, meshes, args.previous, undefined, packs, args.staticExport, args.sharedMasks, args.features)
+    args.queueRockMaps?.(surfaces.tracker, surfaces.terrain.group)
     if (queuePrograms) {
       const { terrain } = surfaces
       lampShadows?.attach(terrain.group)
@@ -264,7 +286,7 @@ export function* mountFloor(view: WorldViewV2, pack: ThreeThemePack, quality: Th
     }
     for (const prop of view.props) {
       yield
-      const node = createProp(prop, view, pack, tracker, quality, surfaces, lights, onReplaced, resourceScope, packs)
+      const node = createProp(prop, view, pack, tracker, quality, surfaces, lights, onReplaced, resourceScope, packs, args.features)
       if (knowsPropBounds && (prop.modelAssetId || node.userData.animators.length)) knowsPropBounds = false
       if (knowsPropBounds) {
         // Built-in GLBs can arrive after mount. Fitting keeps them inside the authored size.
@@ -297,6 +319,10 @@ export function* mountFloor(view: WorldViewV2, pack: ThreeThemePack, quality: Th
       yield
       yield* batches.prepare()
     }
+    if (interactive && queuePrograms && lampShadows) {
+      // Wall proxies stay hidden until the camera-dependent draw scope.
+      yield* primeFloorPrograms([batches.group, surfaces.architecture.group], queuePrograms)
+    }
     installed = true
     return { group, tracker, view, surfaces, props, trees, treeShadow, batches, overview, resourceScope, replacedProps,
       staticBounds, grassPositions: undefined, propShadowBounds: knowsPropBounds ? propShadowBounds : undefined }
@@ -310,6 +336,38 @@ export function* mountFloor(view: WorldViewV2, pack: ThreeThemePack, quality: Th
       }
       tracker.disposeAll()
     }
+  }
+}
+
+/** Submit a few actual floor variants while the other storeys and the
+ * camera-dependent batches are built. The final pass still checks them all.
+ * Avoid unknown hooks and materials waiting on a viewport-wide texture array. */
+export function* primeFloorPrograms(roots: THREE.Group[], queue: (samples: THREE.Group) => void): BuildSteps<void> {
+  const seen = new Set<THREE.Material>()
+  let samples = new THREE.Group()
+  const stack: THREE.Object3D[] = roots.slice().reverse()
+  for (let count = 0; stack.length && count < 512 && seen.size < 24; count++) {
+    const node = stack.pop()!
+    if (!node.visible) continue
+    if (node.children.length) {
+      for (let i = Math.min(node.children.length, 512) - 1; i >= 0; i--) stack.push(node.children[i])
+      continue
+    }
+    if (!(node instanceof THREE.Mesh) || node instanceof THREE.SkinnedMesh || node instanceof THREE.BatchedMesh) continue
+    const m = node.material
+    if (!(m instanceof THREE.MeshStandardMaterial) || !m.visible || requiresResolvedAlpha(m) || seen.has(m) ||
+      waitingForPackLayers(m) || !plainLampShader(m) && !isInstancedSurfaceDetailMaterial(m)) continue
+    seen.add(m)
+    samples.children.push(node)
+    if (samples.children.length === 4) {
+      queue(samples)
+      samples = new THREE.Group()
+      yield
+    }
+  }
+  if (samples.children.length) {
+    queue(samples)
+    yield
   }
 }
 

@@ -1,13 +1,14 @@
 import { Dexie } from 'dexie'
 import type { Table } from 'dexie'
-import { Inflate, strFromU8, strToU8, zipSync } from 'fflate'
+import { strToU8, zipSync } from 'fflate'
 import type { Zippable } from 'fflate'
 import { z } from 'zod'
 import {
-  assertSafeJsonKeys, clampOpeningOnWall, crc32, createWorldIdAllocator, DEFAULT_WALL_HEIGHT_MM,
+  ARCHIVE_LIMITS, assertSafeJsonKeys, clampOpeningOnWall, createWorldIdAllocator, DEFAULT_WALL_HEIGHT_MM,
   DEFAULT_WALL_STYLE, DEFAULT_WALL_THICKNESS_MM, distancePointToSegmentMm, inspectImageBytes, pointInPolygonMm,
   frontageSchema, propSchema, roofSchema, sha256Bytes, wallLengthMm, worldEntityIds, WorldStore,
 } from '@sceneweave/core'
+import { isAssetEntry, preflightZip, readZipEntry } from './archive-entries.js'
 import type {
   BatchEntityRef, EmbeddedAssetV2, Id, ImageHeader, LightV2, NoteV2, OpeningV2, PointMm, PropV2, RoofSpecV2,
   RoomV2, WallV2, WorldDocumentV2,
@@ -53,12 +54,6 @@ const archiveChunkBytes = 16 * 1024
 const mimeExtensions = {
   'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'model/gltf-binary': 'glb',
 } as const satisfies Record<EmbeddedAssetV2['mimeType'], string>
-const forbiddenNames = new Set(['__proto__', 'constructor', 'prototype'])
-
-function isAssetEntry(name: string): boolean {
-  const match = /^assets\/([a-z0-9_-]+)\.(?:png|jpg|webp|glb)$/i.exec(name)
-  return match !== null && match[0] === name && !forbiddenNames.has(match[1].toLowerCase())
-}
 
 const idSchema = propSchema.shape.id
 const nameSchema = z.string().min(1)
@@ -628,106 +623,9 @@ export function exportTemplateLibraryZip(items: readonly TemplateItemV2[]): Uint
   return zipSync(entries, { level: 3 })
 }
 
-interface ZipEntry {
-  name: string
-  start: number
-  dataStart: number
-  dataEnd: number
-  end: number
-  size: number
-  method: 0 | 8
-  checksum: number
-}
-
-function invalidZip(): never {
-  throw new Error('Invalid template library ZIP archive')
-}
-
-function preflightZip(bytes: Uint8Array): ZipEntry[] {
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-  const u16 = (offset: number) => view.getUint16(offset, true)
-  const u32 = (offset: number) => view.getUint32(offset, true)
-  const earliestEnd = Math.max(0, bytes.length - 22 - 0xffff)
-  let end = bytes.length - 22
-  while (end >= earliestEnd && (u32(end) !== 0x06054b50 || end + 22 + u16(end + 20) !== bytes.length)) end--
-  if (end < earliestEnd || u16(end + 4) || u16(end + 6) || u16(end + 8) !== u16(end + 10)) invalidZip()
-  const entryCount = u16(end + 10)
-  const centralStart = u32(end + 16)
-  if (centralStart + u32(end + 12) !== end) invalidZip()
-
-  const entries: ZipEntry[] = []
-  const names = new Set<string>()
-  let declaredBytes = 0
-  let cursor = centralStart
-  for (let i = 0; i < entryCount; i++) {
-    if (cursor + 46 > end || u32(cursor) !== 0x02014b50 || u16(cursor + 34)) invalidZip()
-    const nameEnd = cursor + 46 + u16(cursor + 28)
-    const next = nameEnd + u16(cursor + 30) + u16(cursor + 32)
-    if (next > end) invalidZip()
-    const name = strFromU8(bytes.subarray(cursor + 46, nameEnd), true)
-    if (name !== manifestEntry && !isAssetEntry(name)) throw new Error(`Unsafe template archive path: ${name}`)
-    if (names.has(name)) throw new Error(`Duplicate template archive entry: ${name}`)
-    names.add(name)
-    const method = u16(cursor + 10)
-    if (method !== 0 && method !== 8) throw new Error('Unsupported template archive compression')
-    const flags = u16(cursor + 8)
-    if (flags & ~0x080e) throw new Error('Unsupported template archive entry flags')
-    const checksum = u32(cursor + 16)
-    const compressedSize = u32(cursor + 20)
-    const size = u32(cursor + 24)
-    declaredBytes += size
-    assertArchiveSize(declaredBytes)
-    const start = u32(cursor + 42)
-    if (start + 30 > centralStart || u32(start) !== 0x04034b50 || u16(start + 6) !== flags || u16(start + 8) !== method) invalidZip()
-    const localNameEnd = start + 30 + u16(start + 26)
-    const dataStart = localNameEnd + u16(start + 28)
-    const dataEnd = dataStart + compressedSize
-    if (dataEnd > centralStart || strFromU8(bytes.subarray(start + 30, localNameEnd), true) !== name) invalidZip()
-    let localEnd = dataEnd
-    const hasDescriptor = Boolean(flags & 8)
-    if (hasDescriptor && localEnd + 4 <= centralStart && u32(localEnd) === 0x08074b50) localEnd += 4
-    const sizes = hasDescriptor ? localEnd : start + 14
-    if ((hasDescriptor && sizes + 12 > centralStart) || u32(sizes) !== checksum
-      || u32(sizes + 4) !== compressedSize || u32(sizes + 8) !== size) invalidZip()
-    if ((method === 0 && compressedSize !== size) || (method === 8 && !compressedSize)) invalidZip()
-    entries.push({ name, start, dataStart, dataEnd, end: hasDescriptor ? localEnd + 12 : localEnd, size, method, checksum })
-    cursor = next
-  }
-  if (cursor !== end) invalidZip()
-  if (!names.has(manifestEntry)) throw new Error('Template library archive is missing templates.json')
-  let nextStart = 0
-  for (const entry of entries.sort((a, b) => a.start - b.start)) {
-    if (entry.start !== nextStart) invalidZip()
-    nextStart = entry.end
-  }
-  if (nextStart !== centralStart) invalidZip()
-  return entries
-}
-
-function readZipEntry(bytes: Uint8Array, entry: ZipEntry): Uint8Array {
-  const packed = bytes.subarray(entry.dataStart, entry.dataEnd)
-  let contents = packed
-  if (entry.method === 8) {
-    contents = new Uint8Array(entry.size)
-    let written = 0
-    const inflate = new Inflate(chunk => {
-      if (written + chunk.length > contents.length) throw new Error(`Template archive entry exceeds its declared size: ${entry.name}`)
-      contents.set(chunk, written)
-      written += chunk.length
-    })
-    // Bound temporary inflation even if a deflate stream expands beyond its declaration.
-    for (let offset = 0; offset < packed.length; offset += archiveChunkBytes) {
-      const end = Math.min(offset + archiveChunkBytes, packed.length)
-      inflate.push(packed.subarray(offset, end), end === packed.length)
-    }
-    if (written !== contents.length) throw new Error(`Truncated template archive entry: ${entry.name}`)
-  }
-  if (crc32(contents) !== entry.checksum) throw new Error(`Invalid template archive entry checksum: ${entry.name}`)
-  return contents
-}
-
 export function importTemplateLibraryZip(bytes: Uint8Array): TemplateItemV2[] {
-  const entries = new Map(preflightZip(bytes).map(entry => [entry.name, entry]))
+  const files = preflightZip(bytes, ARCHIVE_LIMITS.compressedBytes, manifestEntry, { entries: 0xffff, media: maxArchiveBytes })
+  const entries = new Map(files.map(entry => [entry.name, entry]))
   const manifestBytes = readZipEntry(bytes, entries.get(manifestEntry)!)
   const raw: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(manifestBytes))
   assertSafeJsonKeys(raw)

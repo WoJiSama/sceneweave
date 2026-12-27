@@ -93,6 +93,15 @@ export function mirrorWaterCamera(source: RenderCamera, mirror: RenderCamera, y:
 }
 
 type MirrorMaterial = NonNullable<ReturnType<typeof fluidMirror>>
+type ShadowLight = THREE.DirectionalLight | THREE.SpotLight | THREE.PointLight
+
+/** In r187 the null sampler for PCF is a 1x1 depth texture with
+ * AlwaysCompare. A mirror without valid depth can therefore use the main
+ * shader and the same light count without binding any outgoing depth. */
+export function sharesMirrorShadowPrograms(renderer: THREE.WebGLRenderer) {
+  return renderer.shadowMap.type === THREE.PCFShadowMap
+}
+
 type Body = { mirror: MirrorMaterial; weight: number }
 type Plane = { y: number; area: number; bodies: Body[]; bounds: THREE.Box2; window: THREE.Vector4 }
 type MirrorFrame = {
@@ -128,6 +137,9 @@ function visibleTo(node: THREE.Object3D, camera: THREE.Camera) {
 
 export class ReflectionPass {
   private readonly reflections = new Map<number, Reflection>()
+  private readonly coverageBySurface = new WeakMap<THREE.Mesh, {
+    outlines: PlanRing[][]; elevation: number; projection: THREE.Matrix4; extent: THREE.Box2; area: number
+  }>()
   private readonly perspectiveMirror = new THREE.PerspectiveCamera()
   private readonly orthoMirror = new THREE.OrthographicCamera()
   private readonly sourceProjection = new THREE.Matrix4()
@@ -179,13 +191,30 @@ export class ReflectionPass {
     }
     this.localProjection.multiplyMatrices(this.sourceProjection, surface.matrixWorld)
     const elevation = (bounds.min.y + bounds.max.y) * .5
+    // Shoreline edits install new resolved rings. Waves and moving objects
+    // can require a fresh mirror image without changing the clipped outline.
+    const cached = this.coverageBySurface.get(surface)
+    if (cached && cached.outlines === outlines && cached.elevation === elevation && cached.projection.equals(this.localProjection)) {
+      this.extent.copy(cached.extent)
+      return cached.area
+    }
     let area = 0
     for (const rings of outlines) {
       for (let i = 0; i < rings.length; i++) {
         area += (i ? -1 : 1) * projectedArea(rings[i], elevation, this.localProjection, i ? undefined : this.extent)
       }
     }
-    return Math.max(0, Math.min(1, area))
+    area = Math.max(0, Math.min(1, area))
+    if (cached) {
+      cached.outlines = outlines
+      cached.elevation = elevation
+      cached.projection.copy(this.localProjection)
+      cached.extent.copy(this.extent)
+      cached.area = area
+    } else this.coverageBySurface.set(surface, {
+      outlines, elevation, area, projection: this.localProjection.clone(), extent: this.extent.clone(),
+    })
+    return area
   }
 
   private planes(surfaces: readonly THREE.Mesh[], camera: RenderCamera, pixels: number) {
@@ -195,7 +224,7 @@ export class ReflectionPass {
     this.sourceProjection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse)
     for (const surface of surfaces) {
       const mirror = fluidMirror(surface.material)
-      if (!mirror || mirror.style.x <= 0 || !visibleTo(surface, camera)) continue
+      if (!mirror?.enabled || mirror.style.x <= 0 || !visibleTo(surface, camera)) continue
       if (!surface.geometry.boundingBox) surface.geometry.computeBoundingBox()
       const bounds = surface.geometry.boundingBox
       if (!bounds || bounds.isEmpty()) continue
@@ -321,7 +350,7 @@ export class ReflectionPass {
           const frame = this.target(level, Math.round(width * w), Math.round(height * h), renderer, plane.y)
           frame.generation = undefined
           const excluded = new Set([...helpers, ...surfaces])
-          const pending: THREE.Light[] = []
+          const pending: ShadowLight[] = []
           for (const other of siblings ?? []) {
             excluded.add(other.grass?.group)
             for (const effect of other.fluidEffects) excluded.add(effect)
@@ -338,8 +367,15 @@ export class ReflectionPass {
           captureScene(renderer, frame.target, excluded, () => {
             const sky = scene.getObjectByName('sky-dome')
             const skyPosition = sky && visibleTo(sky, mirror) ? sky.position.clone() : undefined
+            const masks = pending.length && sharesMirrorShadowPrograms(renderer)
+              ? pending.map(({ shadow }) => ({ shadow, map: shadow.map, intensity: shadow.intensity })) : undefined
             try {
-              for (const light of pending) light.castShadow = false
+              if (masks) {
+                for (const { shadow } of masks) {
+                  shadow.map = null
+                  shadow.intensity = 0
+                }
+              } else for (const light of pending) light.castShadow = false
               if (sky && skyPosition) {
                 // The small dome must enclose the reflected eye so the horizon fills the target.
                 sky.position.copy(mirror.position)
@@ -348,7 +384,12 @@ export class ReflectionPass {
               }
               renderer.render(scene, mirror)
             } finally {
-              for (const light of pending) light.castShadow = true
+              if (masks) {
+                for (const { shadow, map, intensity } of masks) {
+                  shadow.map = map
+                  shadow.intensity = intensity
+                }
+              } else for (const light of pending) light.castShadow = true
               if (sky && skyPosition) {
                 sky.position.copy(skyPosition)
                 sky.updateWorldMatrix(false, false)

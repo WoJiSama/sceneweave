@@ -2,16 +2,18 @@ import { Box, Camera, Copy, Download, FileArchive, FileCode, LoaderCircle, Map, 
 import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { FormEvent, KeyboardEvent, ReactNode } from 'react'
 import { projectForExport } from './spatial-scene.js'
-import { getTacticalGrid, parseWorldBlueprint, serializeWorldBlueprint, visibleAudienceFloors, type Audience, type WorldDocumentV2 } from '@sceneweave/core'
+import { getTacticalGrid, parseWorldBlueprint, serializeWorldBlueprint, visibleAudienceFloors, type Audience,
+  type Id, type PlanViewSliceConfig, type RoofMode, type WorldDocumentV2 } from '@sceneweave/core'
 import { buildEchoisBlueprint, buildScene3DBundle } from '@sceneweave/exporters'
 import { prepareUvtt, UvttProof } from './UvttProof.js'
 import PlayerImagePanel, { RasterExportSettings, type ImageOptions } from './PlayerImageDialog.js'
 import { validateProjectMedia } from '@sceneweave/storage'
-import type { StudioBlueprintModalProps, StudioExportModalProps } from './studio-types.js'
+import type { StudioBlueprintModalProps, StudioExportModalProps as BaseExportModalProps } from './studio-types.js'
 import { gridLabel } from './MapUnits.js'
 import { CREATION_THEME_LABELS } from './pack-registry.js'
 import type { StudioExtensionHost } from './extension-host.js'
 import type { RasterRenderer } from './ortho-export.js'
+import { resolvePlanImageSlice } from './plan-image-export.js'
 import { downloadBlob } from './download-blob.js'
 
 export { downloadBlob }
@@ -21,6 +23,11 @@ const ECHOIS_BUDGET = 1950
 const byteFormatter = new Intl.NumberFormat('zh-CN')
 
 type Notice = { kind: 'status' | 'error'; text: string }
+type StudioExportModalProps = BaseExportModalProps & {
+  initialRoofMode?: RoofMode
+  planSliceConfig?: PlanViewSliceConfig
+  planSpaceId?: Id | null
+}
 
 function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
@@ -119,7 +126,7 @@ export function ExportExtensionStatus({ readiness, retry }: ReturnType<typeof us
 }
 
 function ExportDialog({ doc, extensionHost, activeFloorId, defaultAudience, capture3DReady, defaultImageEngine, initialBounds, viewportBounds,
-  initialCutaway, initialWorld, onClose, onCapture3DPng, onExportGlb, onExportFloor }: StudioExportModalProps) {
+  initialCutaway, initialWorld, initialRoofMode, planSliceConfig, planSpaceId, onClose, onCapture3DPng, onExportGlb, onExportFloor }: StudioExportModalProps) {
   const [audience, setAudience] = useState<Audience>('player')
   const [playerName] = useState(newPlayerExportName)
   const [tab, setTab] = useState<'image' | 'other'>('image')
@@ -140,24 +147,28 @@ function ExportDialog({ doc, extensionHost, activeFloorId, defaultAudience, capt
   const { readiness, registryRevision } = extensions
   const [wholeWorld, setWholeWorld] = useState(false)
   const [compactGlb, setCompactGlb] = useState(false)
-  const canShowWorld = useMemo(() => {
-    const floors = visibleAudienceFloors(doc, audience)
-    return floors.length > 1 && floors.some(f => f.id === activeFloorId)
-  }, [doc, audience, activeFloorId])
+  const visibleFloors = useMemo(() => visibleAudienceFloors(doc, audience), [doc, audience])
+  const activeFloorVisible = visibleFloors.some(f => f.id === activeFloorId)
+  const canShowWorld = visibleFloors.length > 1 && activeFloorVisible
+  const followsPlan = tab === 'image' && !!planSliceConfig
   // UVTT geometry and its raster must always describe the same single floor.
-  const imageWorld = tab === 'image' && imageOptions.engine === 'ortho' && canShowWorld && !!imageOptions.world
+  const imageWorld = tab === 'image' && !followsPlan && imageOptions.engine === 'ortho' && canShowWorld && !!imageOptions.world
   const world = imageWorld || tab === 'other' && format === 'glb' && wholeWorld
+  const wholeScene = world || followsPlan && activeFloorVisible
   const { view, scene, issue } = useMemo(() => {
     if (defaultAudience === 'player' && audience === 'gm') {
       return { view: null, scene: undefined, issue: '请先在工作区切换到主持人视角，再打开导出。' }
     }
     if (readiness !== 'ready') return { view: null, scene: undefined, issue: null }
     try {
-      return { ...projectForExport(doc, audience, activeFloorId, world), issue: null }
+      return { ...projectForExport(doc, audience, activeFloorId, wholeScene, followsPlan ? planSpaceId : undefined), issue: null }
     } catch (error) {
       return { view: null, scene: undefined, issue: `无法准备当前楼层的导出视图。${messageOf(error)}` }
     }
-  }, [doc, audience, defaultAudience, activeFloorId, readiness, registryRevision, world])
+  }, [doc, audience, defaultAudience, activeFloorId, readiness, registryRevision, wholeScene, followsPlan, planSpaceId])
+  const planSlice = useMemo(() => followsPlan && planSliceConfig && view && scene
+    ? resolvePlanImageSlice(view, scene, planSliceConfig, planSpaceId, imageOptions.onlyCurrentFloor) : undefined,
+  [followsPlan, planSliceConfig, planSpaceId, view, scene, imageOptions.onlyCurrentFloor])
   const echois = useMemo(() => view && tab === 'other' && format === 'echois' ? buildEchoisBlueprint(view) : null, [view, tab, format])
   const visibleOpenings = view?.walls.reduce((total, wall) => total + wall.openings.length, 0) ?? 0
   const isBusy = pending !== null
@@ -305,8 +316,9 @@ function ExportDialog({ doc, extensionHost, activeFloorId, defaultAudience, capt
       {pending && <p className="sw-busy" role="status"><LoaderCircle size={16} aria-hidden="true" /> 正在{pending}…</p>}
       <ModalNotice notice={notice} />
 
-      {view && <PlayerImagePanel active={tab === 'image'} canShowWorld={canShowWorld} audience={audience} view={view} initialBounds={initialBounds} viewportBounds={viewportBounds}
-        initialCutaway={initialCutaway} regions={regions} filename={name} orthoRenderer={orthoRenderer} options={imageOptions} onOptionsChange={setImageOptions} />}
+      {view && <PlayerImagePanel active={tab === 'image'} canShowWorld={canShowWorld} audience={audience} view={view} initialBounds={initialBounds}
+        viewportBounds={viewportBounds} initialCutaway={initialCutaway} initialRoofMode={initialRoofMode} planSlice={planSlice} regions={regions}
+        filename={name} orthoRenderer={orthoRenderer} options={imageOptions} onOptionsChange={setImageOptions} />}
 
       {tab === 'other' && <section className="sw-export-other" aria-label="其他导出格式">
         <label className="sw-field"><span>格式</span>

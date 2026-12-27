@@ -329,7 +329,8 @@ export class SceneAirEffects {
     const time = view.environment.timeOfDay
     const darkness = input.darkness ?? (time === 'night' ? 1 : time === 'dusk' ? .76 : time === 'dawn' ? .48 : .09)
     this.uniforms.fireflyLight.value = THREE.MathUtils.smoothstep(darkness, .36, .90)
-    const density = frame.purpose === 'capture' ? 1 : (frame.quality === 'high' ? 1 : .58) * (frame.detailScale ?? 1)
+    const full = !frame.features || frame.features.motion === 'off' ? frame.quality === 'high' : frame.features.motion === 'full'
+    const density = frame.purpose === 'capture' ? 1 : (full ? 1 : .58) * (frame.detailScale ?? 1)
     let visibilityChanged = false
     for (const source of this.sources) {
       const shown = !source.node || visibleAnchor(source.node)

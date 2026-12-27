@@ -1,4 +1,5 @@
 import * as THREE from 'three'
+import type { ResourceTracker } from './resource-tracker.js'
 
 // Shadow draws sample the ordinary albedo. Only the linear surface
 // channels can share an array without retaining duplicate GPU images.
@@ -20,6 +21,7 @@ function eligible(t: Texture | null): t is Texture {
   if (t.userData.staticSurface === true) {
     if (!(t instanceof THREE.DataTexture && 'data' in image && image.data instanceof Uint8Array && !t.flipY)
       && !(typeof HTMLImageElement !== 'undefined' && image instanceof HTMLImageElement && image.complete)
+      && !(typeof ImageBitmap !== 'undefined' && image instanceof ImageBitmap && !t.flipY)
       && !(typeof HTMLCanvasElement !== 'undefined' && image instanceof HTMLCanvasElement)) return false
   } else if (!(immutablePackImages.has(t.source) && typeof ImageBitmap !== 'undefined' && image instanceof ImageBitmap && !t.flipY)) return false
   return image.width > 0 && image.height > 0 && image.width <= 512 && image.height <= 512 &&
@@ -27,6 +29,11 @@ function eligible(t: Texture | null): t is Texture {
     !t.internalFormat && t.format === THREE.RGBAFormat && t.type === THREE.UnsignedByteType &&
     t.mapping === THREE.UVMapping && t.magFilter === THREE.LinearFilter && t.minFilter === THREE.LinearMipmapLinearFilter &&
     t.wrapS === THREE.RepeatWrapping && t.wrapT === THREE.RepeatWrapping && !t.mipmaps.length
+}
+
+function layerShape(t: Texture) {
+  const { width, height } = t.image as LayerImage
+  return [width, height, t.anisotropy, +t.flipY].join('/')
 }
 
 export function packBinding(m: THREE.MeshStandardMaterial, owner: Texture) {
@@ -57,14 +64,53 @@ const chunks = {
   normalMap: 'normal_fragment_maps', roughnessMap: 'roughnessmap_fragment',
   metalnessMap: 'metalnessmap_fragment', aoMap: 'aomap_fragment', bumpMap: 'bumpmap_pars_fragment',
 } as const
+
+export function packLayerKey(channels?: readonly Slot[]) {
+  return channels?.length ? '/array/' + channels.join('/') : ''
+}
+
+// Restrict speculative channels to the detached shader passed to compile.
+// Never publish a partial array or let Three cache dummy sampler uniforms
+// on the floor's actual material.
+const programChannels = new WeakMap<Shader, Slot[]>()
+
+export function packProgramSample(renderer: THREE.WebGLRenderer, node: THREE.Mesh, owner: ResourceTracker) {
+  const m = node.material
+  if (!(m instanceof THREE.MeshStandardMaterial) || Object.getPrototypeOf(m) !== THREE.MeshStandardMaterial.prototype ||
+    !waitingForPackLayers(m) || m.transparent || node instanceof THREE.SkinnedMesh || node instanceof THREE.BatchedMesh) return
+  const channels = slots.filter(k => eligible(m[k]) && !renderer.properties?.has?.(m[k]))
+  if (channels.length < 2) return
+  const maps = channels.map(k => m[k]!)
+  const shape = layerShape(maps[0])
+  if (maps.every(t => t.source === maps[0].source) || maps.some(t => layerShape(t) !== shape)) return
+  const sample = owner.trackMaterial(m.clone(), true)
+  sample.defines = { ...m.defines }
+  const key = m.customProgramCacheKey() + packLayerKey(channels)
+  const previous = m.onBeforeCompile
+  sample.customProgramCacheKey = () => key
+  sample.onBeforeCompile = (shader, context) => {
+    programChannels.set(shader, channels)
+    try { previous.call(m, shader, context) }
+    finally { programChannels.delete(shader) }
+  }
+  if (!(node instanceof THREE.InstancedMesh)) return new THREE.Mesh(node.geometry, sample)
+  const instances = new THREE.InstancedMesh(node.geometry, sample, 1)
+  if (node.instanceColor) instances.setColorAt(0, new THREE.Color())
+  owner.trackInstance(instances)
+  return instances
+}
+
 export function applyPackLayers(binding: Binding, m: THREE.MeshStandardMaterial, shader: Shader) {
-  for (const name of binding.slots) {
+  const preview = programChannels.get(shader)
+  for (const name of preview ?? binding.slots) {
     const map = m[name]
     const layer = map && binding.scope.layers.get(map.source)
-    if (!layer) continue
+    if (!layer && !preview) continue
     const sampler = 'swAtlas_' + name, index = 'swIndex_' + name
-    shader.uniforms[sampler] = { value: layer.array }
-    shader.uniforms[index] = { value: layer.index }
+    if (layer) {
+      shader.uniforms[sampler] = { value: layer.array }
+      shader.uniforms[index] = { value: layer.index }
+    }
     const chunk = chunks[name]
     const code = THREE.ShaderChunk[chunk].replace(new RegExp('texture2D\\( ' + name + ', ([^)]+) \\)', 'g'),
       'texture(' + sampler + ', vec3($1, ' + index + '))')
@@ -113,12 +159,21 @@ function makeArray(renderer: THREE.WebGLRenderer, scope: Scope, sources: Texture
   sources.forEach((t, index) => scope.layers.set(t.source, { array, index }))
 }
 
-export function stagePackLayers(renderer: THREE.WebGLRenderer, materials: ReadonlySet<THREE.Material>, textures: Set<Texture>) {
+/** A room preview can reuse the live floor's arrays. It does not own the
+ * complete floor material set, so it must never finalize a new array. */
+export function stagePackLayers(renderer: THREE.WebGLRenderer, materials: ReadonlySet<THREE.Material>,
+  textures: Set<Texture>, existingOnly = false) {
   if (!(renderer instanceof THREE.WebGLRenderer)) return
   const requests = new Map<Scope, THREE.MeshStandardMaterial[]>()
+  let hasLayers = false
   for (const material of materials) {
     const binding = bindings.get(material)
     if (!binding || !(material instanceof THREE.MeshStandardMaterial)) continue
+    if (binding.scope.ready) {
+      if (binding.scope.layers.size) hasLayers = true
+      continue
+    }
+    if (existingOnly) continue
     const list = requests.get(binding.scope)
     if (list) list.push(material)
     else requests.set(binding.scope, [material])
@@ -129,8 +184,7 @@ export function stagePackLayers(renderer: THREE.WebGLRenderer, materials: Readon
       for (const material of materials) for (const name of slots) {
         const t = material[name]
         if (!eligible(t) || renderer.properties.has(t)) continue
-        const image = t.image as LayerImage
-        const key = [image.width, image.height, t.anisotropy, +t.flipY].join('/')
+        const key = layerShape(t)
         const group = groups.get(key) ?? new Map()
         group.set(t.source, t)
         groups.set(key, group)
@@ -141,26 +195,32 @@ export function stagePackLayers(renderer: THREE.WebGLRenderer, materials: Readon
         for (let i = 0; i + 1 < sources.length; i += 16) makeArray(renderer, scope, sources.slice(i, i + 16))
       }
       scope.ready = true
+      if (scope.layers.size) hasLayers = true
       for (const m of materials) {
         const binding = bindings.get(m)!
         if (binding.slots.length) m.needsUpdate = true
       }
     }
   }
-  const layers = new Set<Texture>(), ordinary = new Set<Texture>()
+  if (!hasLayers) return
+  const packed = new Set<Texture>(), ordinary = new Set<Texture>()
   for (const material of materials) {
-    if (!(material instanceof THREE.MeshStandardMaterial)) continue
+    // A linear channel can also be used by a non-array sampler, for
+    // example alphaMap on a cutout. Keep the original upload in that case.
+    const surface = material as THREE.MeshStandardMaterial
+    for (const t of [surface.map, surface.alphaMap, surface.emissiveMap, surface.displacementMap]) {
+      if (t) ordinary.add(t)
+    }
     const binding = bindings.get(material)
     for (const name of slots) {
-      const t = material[name]
+      const t = surface[name]
       if (!t) continue
       const layer = binding?.slots.includes(name) && binding.scope.layers.get(t.source)
       if (layer) {
-        layers.add(layer.array)
-        textures.delete(t)
-      } else if (textures.has(t) || t.image && t.version && !t.isRenderTargetTexture) ordinary.add(t)
+        textures.add(layer.array)
+        packed.add(t)
+      } else ordinary.add(t)
     }
   }
-  for (const t of ordinary) textures.add(t)
-  for (const t of layers) textures.add(t)
+  for (const t of packed) if (!ordinary.has(t)) textures.delete(t)
 }

@@ -1,5 +1,5 @@
 import * as THREE from 'three'
-import type { FluidLiquidV2, PackRenderRecipe } from '@sceneweave/core'
+import type { EnclosureV2, FluidLiquidV2, PackRenderRecipe, RenderFeatures } from '@sceneweave/core'
 import type { FluidProfile } from '@sceneweave/terrain'
 import type { ThreeThemePack } from './architecture.js'
 import {
@@ -7,6 +7,7 @@ import {
 } from './fluid-surface-shader.js'
 import type { ThreeQuality } from './prop-adapter.js'
 import type { ResourceTracker } from './resource-tracker.js'
+import { enclosureShader, enclosureUniforms, setEnclosureUniforms } from './enclosure-uniforms.js'
 import { detailSamples } from './natural-samples.js'
 
 export type FluidDebugView = 'surface' | 'depth' | 'flow' | 'speed' | 'obstacles' | 'normal'
@@ -15,7 +16,10 @@ const noiseTextures = new WeakMap<ResourceTracker, THREE.DataTexture>()
 const mirrorMaterials = new WeakMap<THREE.Material, FluidMirror>()
 let noiseData: Uint8Array | undefined
 
+const fluidOceanShader = enclosureShader.replace(/\bsw/g, 'swFluid').replace(/\bSW_/g, 'SW_FLUID_')
+
 interface FluidMirror {
+  enabled: boolean
   readonly water: boolean
   readonly style: THREE.Vector2
   readonly texture: THREE.IUniform<THREE.Texture | null>
@@ -26,6 +30,11 @@ interface FluidMirror {
 
 export function fluidMirror(material: THREE.Material | THREE.Material[]) {
   return Array.isArray(material) ? undefined : mirrorMaterials.get(material)
+}
+
+export function shareFluidMirror(source: THREE.Material, variant: THREE.Material) {
+  const mirror = mirrorMaterials.get(source)
+  if (mirror) mirrorMaterials.set(variant, mirror)
 }
 
 export function configureFluidReflection(mesh: THREE.Mesh, recipe?: PackRenderRecipe['water']) {
@@ -101,6 +110,11 @@ function waveTexture(tracker: ResourceTracker): THREE.DataTexture {
 }
 
 export function createFluidRenderState() {
+  const ocean = enclosureUniforms()
+  let oceanEnclosures: readonly EnclosureV2[] | undefined
+  let oceanLevel: number | undefined
+  const oceanUniforms = Object.fromEntries(Object.entries(ocean).map(([name, uniform]) =>
+    [name.replace(/^sw/, 'swFluid'), uniform]))
   const phaseSets = new Map<number, Map<boolean, { value: THREE.Vector4[] }>>()
   const uniforms = {
     fluidToWorld: { value: new THREE.Matrix4() },
@@ -120,7 +134,14 @@ export function createFluidRenderState() {
     fluidRipplePhase: { value: 0 },
   }
   return {
-    uniforms,
+    uniforms, oceanUniforms,
+    setOcean(items?: readonly EnclosureV2[], levelMm?: number) {
+      const enclosures = levelMm === undefined || !items?.length ? undefined : items
+      if (oceanEnclosures === enclosures && oceanLevel === levelMm) return
+      oceanEnclosures = enclosures
+      oceanLevel = levelMm
+      setEnclosureUniforms(ocean, enclosures, levelMm)
+    },
     phasesFor(scale: number, coolant: boolean) {
       if (!phaseSets.has(scale)) phaseSets.set(scale, new Map())
       const variants = phaseSets.get(scale)!
@@ -169,20 +190,22 @@ export type FluidRenderState = ReturnType<typeof createFluidRenderState>
 export function setUpFluidSurface(
   mesh: THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>, profile: FluidProfile, palette: FluidPalette,
   quality: ThreeQuality, tracker: ResourceTracker, renderState: FluidRenderState,
-): boolean {
+) {
   const { liquid, opacity, ripple, glint, foam, speedMmPerSec } = profile.settings
   const material = mesh.material
-  const high = quality === 'high'
-  const refractive = high && liquid !== 'lava' && opacity < 0.995
+  const canRefract = liquid !== 'lava' && opacity < 0.995
+  let refractive = false
+  let reflect = false
   const velocity = profile.hasReliableFlow ? Math.max(0.001, speedMmPerSec / 950) : 1
   const mirror: FluidMirror = {
-    water: liquid === 'water', style: new THREE.Vector2(-1, 0),
+    enabled: false, water: liquid === 'water', style: new THREE.Vector2(-1, 0),
     texture: { value: null }, projection: { value: new THREE.Matrix4() }, weight: { value: 0 },
     viewport: { value: new THREE.Vector4(0, 0, 1, 1) },
   }
   mirrorMaterials.set(material, mirror)
   const uniforms = {
     ...renderState.uniforms,
+    ...renderState.oceanUniforms,
     fluidPhases: renderState.phasesFor(velocity, liquid === 'coolant'),
     fluidBandScale: { value: velocity },
     fluidNoise: { value: waveTexture(tracker) },
@@ -198,25 +221,40 @@ export function setUpFluidSurface(
     fluidMirrorWeight: mirror.weight,
   }
   const vertexCode = '#include <common>' + '\n' + fluidVertexInputs
-  const fragmentCode = (high ? '#define SCENEWEAVE_FLUID_HIGH\n' : '') + '#include <common>\n' + fluidFragmentInputs
-  material.customProgramCacheKey = () => 'sceneweave-fluid-' + quality
+  material.customProgramCacheKey = () => `sceneweave-fluid-${+refractive}-${+reflect}-${+water}`
+  const water = liquid === 'water'
+  let optics: RenderFeatures['waterOptics'] | undefined
+  function setOptics(mode: RenderFeatures['waterOptics']) {
+    if (optics === mode) return
+    optics = mode
+    refractive = mode !== 'flat' && canRefract
+    mirror.enabled = reflect = mode === 'full' && water
+    if (!reflect) {
+      mirror.texture.value = null
+      mirror.weight.value = 0
+    }
+    mesh.userData.refractive = refractive
+    material.needsUpdate = true
+  }
+  setOptics(quality === 'high' ? 'full' : 'flat')
   material.onBeforeCompile = shader => {
+    const fragmentCode = (refractive ? '#define SW_FLUID_REFRACTION\n' : '') +
+      (reflect ? '#define SW_FLUID_REFLECTION\n' : '') + '#include <common>\n' + fluidFragmentInputs +
+      (water ? fluidOceanShader : '')
     Object.assign(shader.uniforms, uniforms)
-    // Lava and deliberately opaque materials must ignore a capture made for another body of water.
-    if (!refractive) shader.uniforms.fluidRefraction = { value: 0 }
     shader.vertexShader = shader.vertexShader.replace('#include <common>', vertexCode)
       .replace('#include <project_vertex>', '#include <project_vertex>\n' + fluidVertexSetup)
     shader.fragmentShader = shader.fragmentShader.replace('#include <common>', fragmentCode)
-      .replace('#include <normal_fragment_maps>', '#include <normal_fragment_maps>\n' + fluidFragmentNormal)
+      .replace('#include <normal_fragment_maps>', '#include <normal_fragment_maps>\n' +
+        (water ? 'if (swFluidOcean.x > .5 && vFluidWorld.y < swFluidOcean.y + .001 && !swFluidSheltered(vFluidWorld)) discard;' : '') +
+        fluidFragmentNormal)
       .replace('#include <opaque_fragment>', fluidFragmentColor + '\n#include <opaque_fragment>')
   }
-  if (refractive) {
-    mesh.onBeforeRender = (_renderer, _scene, camera) => {
-      if (uniforms.fluidRefraction.value) {
-        uniforms.fluidToWorld.value.multiplyMatrices(camera.matrixWorld, camera.projectionMatrixInverse)
-        uniforms.fluidProject.value.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse)
-      }
+  mesh.onBeforeRender = (_renderer, _scene, camera) => {
+    if (refractive && uniforms.fluidRefraction.value) {
+      uniforms.fluidToWorld.value.multiplyMatrices(camera.matrixWorld, camera.projectionMatrixInverse)
+      uniforms.fluidProject.value.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse)
     }
   }
-  return refractive
+  return { setOptics, get refractive() { return refractive }, get reflect() { return reflect } }
 }

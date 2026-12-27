@@ -36,6 +36,20 @@ function fixture(meshes: RockSurfaceMeshV3[]): EdgeEcologyInputV3 {
 }
 
 describe('selected-LOD rock drape', () => {
+  it('keeps exact grid-edge ledges through narrower retries and a second sweep in the same solver', () => {
+    const ledge = brow([[960, 10], [1120, 1740], [1280, 10]], 200, 400)
+    const wall = brow([[0, 0], [8000, 0]])
+    const behind = brow([[960, -220], [1120, -160], [1280, -220]], -600, 600)
+    const source = fixture([ledge, wall])
+    const expected = edgeSurfaces(source, geologyForView(source.view)).drape(frame, branch)!
+    expect(Math.max(...expected.stations.map(s => radius(s.positionMm)))).toBeGreaterThan(1740)
+    const crowded = fixture([wall, behind, ledge])
+    const solver = edgeSurfaces(crowded, geologyForView(crowded.view))
+    expect(solver.drape(frame, branch)).toEqual(expected)
+    solver.drape(frame, { ...branch, spread: -1440, halfWidthMm: 1250 })
+    expect(solver.drape(frame, branch)).toEqual(expected)
+  })
+
   it.each([824, 1419, 2261])('clears the full swept cross-section on a rotated %i mm brow across a tile boundary', projection => {
     const profile = [[0, 0], [265, 220], [1049, projection], [1073, projection], [1815, 120], [2300, -350], [8000, -610]]
     const input = fixture([brow(profile)])

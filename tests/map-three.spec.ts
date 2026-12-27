@@ -261,6 +261,8 @@ test('switching to 3D keeps the editing centre of a manually zoomed and panned p
     await page.keyboard.up('Alt')
     await page.keyboard.press('Shift+3')
     await expect(canvas).toBeVisible()
+    // The first visible surface must accept a stamp when a tool is armed.
+    expect(await canvas.evaluate(el => el.closest<HTMLElement>('.sw-viewport-3d')?.dataset.preparing)).toBe('false')
     await page.getByLabel('3D 放置面').selectOption('ground')
     const frame = (await canvas.boundingBox())!
     await page.mouse.click(frame.x + frame.width / 2, frame.y + frame.height / 2)

@@ -1,4 +1,5 @@
 import { NATURAL_BIOMES, type BoundsMm, type NaturalBiomeV2, type WorldViewV2 } from '@sceneweave/core'
+import { finishBuild } from './build-steps.js'
 import type { NaturalField, NaturalSample, TerrainBoundsM } from '@sceneweave/terrain'
 
 export function terrainRandom(x: number, z: number, seed: number): number {
@@ -66,7 +67,7 @@ export function* samplePixels(field: NaturalField, bounds: TerrainBoundsM, seed:
   const colors = source?.colors.slice() ?? new Uint8Array(width * height * 4)
   const biomes = source?.biomes.slice() ?? new Uint8Array(colors.length)
   const controls = source?.controls.slice() ?? new Uint8Array(colors.length)
-  let sampled: NaturalSample | undefined
+  let css: NaturalSample | undefined, packed: NaturalSample<number> | undefined
   let count = 0
   // Restrict the scan to changed rows and columns. Half a pixel plus the
   // rounding of world millimetres can put a sample on either side of an edge.
@@ -81,9 +82,9 @@ export function* samplePixels(field: NaturalField, bounds: TerrainBoundsM, seed:
     const xM = bounds.minX + (x + 0.5) * spanX / width
     const zM = bounds.minZ + (z + 0.5) * spanZ / height
     const px = Math.round(xM * 1000), py = Math.round(zM * 1000)
-    sampled = field.sample(px, py, sampled)
+    const sampled = field.samplePacked ? packed = field.samplePacked(px, py, packed) : css = field.sample(px, py, css)
     const i = (z * width + x) * 4
-    const hex = Number.parseInt(sampled.color.slice(1), 16)
+    const hex = typeof sampled.color === 'number' ? sampled.color : Number.parseInt(sampled.color.slice(1), 16)
     const grain = terrainNoise(xM * 1.3, zM * 1.3, seed + 451)
     const flecks = terrainNoise(xM * 3.2, zM * 3.2, seed + 651)
     const tone = 0.90 + 0.13 * grain + 0.047 * flecks
@@ -168,7 +169,9 @@ function detailPoint(biome: NaturalBiomeV2, u: number, v: number, grain: number)
 }
 
 export const detailSize = 128
-export function sampleDetails() {
+export function sampleDetails() { return finishBuild(sampleDetailSteps()) }
+
+export function* sampleDetailSteps() {
   const area = detailSize ** 2
   const detailPixels = new Uint8Array(area * NATURAL_BIOMES.length * 4)
   const heights = new Float32Array(area)
@@ -176,6 +179,7 @@ export function sampleDetails() {
   for (const [layer, biome] of NATURAL_BIOMES.entries()) {
     const base = layer * area * 4
     for (let z = 0; z < detailSize; z++) for (let x = 0; x < detailSize; x++) {
+      if (x === 0 && (z & 7) === 0) yield
       const i = z * detailSize + x
       const point = detailPoint(biome, x / detailSize, z / detailSize, terrainRandom(x, z, layer + 611))
       heights[i] = point.height
@@ -184,6 +188,7 @@ export function sampleDetails() {
     }
     const heightAt = (x: number, z: number) => heights[wrap(z, detailSize) * detailSize + wrap(x, detailSize)]
     for (let z = 0; z < detailSize; z++) for (let x = 0; x < detailSize; x++) {
+      if (x === 0 && (z & 7) === 0) yield
       const i = base + (z * detailSize + x) * 4
       const scale = relief[biome]
       detailPixels[i + 1] = byte(0.5 + (heightAt(x + 1, z) - heightAt(x - 1, z)) * scale)

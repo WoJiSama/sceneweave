@@ -2,7 +2,7 @@ import type { RenderCamera } from './render-camera.js'
 import clipping from 'polygon-clipping'
 import * as THREE from 'three'
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
-import type { PackRenderRecipe, RoofMaterialKind } from '@sceneweave/core'
+import type { PackRenderRecipe, RenderFeatures, RoofMaterialKind } from '@sceneweave/core'
 import {
   classifyTileAgainstNeighbours, clipRoofGeometryAgainstNeighbours, containsProjectedPoint, isRoofDeckStyle,
   planeHeight, prepareRoofFootprintClip, roofHidesPoint, sampleRoofSurface,
@@ -364,8 +364,8 @@ function matrixBox(box: THREE.Box3) {
 
 const lodByRoot = new WeakMap<THREE.Group, RoofTileLod>()
 
-export function prepareRoofTilePrograms(root: THREE.Group) {
-  return lodByRoot.get(root)?.prepareWarmup()
+export function prepareRoofTilePrograms(root: THREE.Group, features?: RenderFeatures) {
+  return lodByRoot.get(root)?.prepareWarmup(features?.detail.roofTiles)
 }
 
 export function* primeRoofTileSteps(root: THREE.Group, camera: RenderCamera, frame: EffectFrame): BuildSteps<void> {
@@ -435,17 +435,17 @@ export class RoofTileLod {
 
   /** Use the same material factory as real tiles, with one tile per draw.
    * No footprint clipping or camera-dependent courses are needed here. */
-  prepareWarmup() {
-    if (!this.active || this.tracker.isDisposed()) return
+  prepareWarmup(quality?: RenderFeatures['detail']['roofTiles']) {
+    if (quality === 'off' || !this.active || this.tracker.isDisposed()) return
     const group = new THREE.Group()
-    const geometry = makeRoofTileGeometry('clay', true)
-    const clipped = geometry.toNonIndexed()
+    const geometry = makeRoofTileGeometry('clay', quality !== 'reduced')
+    const clipped = quality === 'reduced' ? undefined : geometry.toNonIndexed()
     const seen = new Map<THREE.Material, Set<string>>()
     const dispose = () => {
       group.traverse(node => { if (node instanceof THREE.InstancedMesh) node.dispose() })
       group.clear()
       geometry.dispose()
-      clipped.dispose()
+      clipped?.dispose()
     }
     try {
       for (const { source } of this.entries) {
@@ -460,10 +460,16 @@ export class RoofTileLod {
         const tile = new THREE.InstancedMesh(geometry, material, 1)
         tile.name = source.envelope.cone ? 'tower-fish-scale-tiles' : 'roof-tile-instances'
         tile.setColorAt(0, new THREE.Color(1, 1, 1))
-        const cut = new THREE.Mesh(clipped, material)
-        cut.name = 'roof-tiles-cut'
-        tile.castShadow = tile.receiveShadow = cut.castShadow = cut.receiveShadow = true
-        group.add(sample.add(tile, cut))
+        tile.castShadow = quality !== 'reduced'
+        tile.receiveShadow = true
+        sample.add(tile)
+        if (clipped) {
+          const cut = new THREE.Mesh(clipped, material)
+          cut.name = 'roof-tiles-cut'
+          cut.castShadow = cut.receiveShadow = true
+          sample.add(cut)
+        }
+        group.add(sample)
       }
       return { group, dispose }
     } catch (error) {
@@ -497,8 +503,12 @@ export class RoofTileLod {
     const key = `${source.recipe.profile ?? 'clay'}/${Number(scale)}`
     let shape = this.shapes.get(key)
     if (!shape) {
-      shape = { near: makeRoofTileGeometry(source.recipe.profile, true, scale),
-        medium: makeRoofTileGeometry(source.recipe.profile, false, scale) }
+      let near: THREE.BufferGeometry | undefined
+      let medium: THREE.BufferGeometry | undefined
+      shape = {
+        get near() { return near ??= makeRoofTileGeometry(source.recipe.profile, true, scale) },
+        get medium() { return medium ??= makeRoofTileGeometry(source.recipe.profile, false, scale) },
+      }
       this.shapes.set(key, shape)
     }
     return shape
@@ -513,6 +523,7 @@ export class RoofTileLod {
     const focal = frame.heightPx * camera.projectionMatrix.elements[5] * .5
     const exportAll = frame.purpose === 'export'
     const viewport = frame.purpose === 'viewport'
+    const quality = viewport ? frame.features?.detail.roofTiles : undefined
     const { tiles, detail } = passBudget(viewport ? frame.detailScale : 1)
     const eligible: TileRoof[] = []
     for (const roof of this.entries) {
@@ -523,7 +534,8 @@ export class RoofTileLod {
       const visible = (!unused || root.visible) && (exportAll || this.frustum.intersectsSphere(this.sphere))
       const pixels = focal * detail * roof.widthM / (camera instanceof THREE.OrthographicCamera ? 1 : Math.max(camera.near, distance - this.sphere.radius * .38))
       const hi = frame.quality === 'high' ? 15 : 20
-      const tier: Lod = !visible || (viewport && (frame.fast || !tiles)) ? 0 : !viewport || pixels >= hi - (roof.lod === 2 ? 2 : 0) ? 2
+      const tier: Lod = !visible || (viewport && (frame.fast || !tiles || quality === 'off')) ? 0
+        : !viewport || (quality !== 'reduced' && pixels >= hi - (roof.lod === 2 ? 2 : 0)) ? 2
         : pixels >= (roof.lod >= 1 ? 5 : 6.5) ? 1 : 0
       if (tier) {
         if (unused) roof.lastUsed = this.tick
@@ -555,6 +567,17 @@ export class RoofTileLod {
 
   update(camera: RenderCamera, frame: EffectFrame): ArchitectureDetailMetrics {
     if (this.tracker.isDisposed()) return { tileInstances: 0, clippedTiles: 0, nearBuildings: 0, pending: false, revision: this.revision }
+    if (frame.purpose === 'viewport' && frame.features?.detail.roofTiles === 'off') {
+      const detached: THREE.Group[] = []
+      for (const roof of this.entries) {
+        if (roof.setTier(0)) this.revision++
+        const layer = roof.release()
+        if (layer) detached.push(layer)
+      }
+      this.tracker.disposeDetached(detached, this.root)
+      this.courses.clear()
+      return { tileInstances: 0, clippedTiles: 0, nearBuildings: 0, pending: false, revision: this.revision }
+    }
     this.tick++
     const unused: TileRoof[] = []
     const { eligible, tiles, detail, viewport } = this.rank(camera, frame, unused)
@@ -647,7 +670,7 @@ class TileRoof {
   private setChunkTier(chunk: RoofChunk) {
     if (chunk.tiles) {
       const shape = this.shape()
-      chunk.tiles.geometry = this.lod === 2 ? shape.near : shape.medium
+      if (this.lod) chunk.tiles.geometry = this.lod === 2 ? shape.near : shape.medium
       this.tracker.trackGeometry(chunk.tiles.geometry)
       chunk.tiles.castShadow = this.lod === 2
     }
@@ -797,7 +820,8 @@ class TileRoof {
     const chunk: RoofChunk = { group, clipped }
     if (matrices.length) {
       const shape = this.shape()
-      const mesh = new THREE.InstancedMesh(shape.near, this.material(shape.near.hasAttribute('color')), matrices.length / 16)
+      const geometry = this.lod === 2 ? shape.near : shape.medium
+      const mesh = new THREE.InstancedMesh(geometry, this.material(geometry.hasAttribute('color')), matrices.length / 16)
       mesh.name = this.source.envelope.cone ? 'tower-fish-scale-tiles' : 'roof-tile-instances'
       mesh.instanceMatrix = new THREE.InstancedBufferAttribute(matrices, 16)
       mesh.instanceColor = new THREE.InstancedBufferAttribute(colors, 3)

@@ -149,6 +149,7 @@ class PropBlock {
   remove(prop: PropNode3D) {
     this.props.delete(prop)
     this.moved.delete(prop)
+    this.excluded.delete(prop)
     prop.removeEventListener('childadded', this.invalidate)
     prop.removeEventListener('childremoved', this.invalidate)
     this.invalidate()

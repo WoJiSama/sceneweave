@@ -1,9 +1,9 @@
 import { readFileSync } from 'node:fs'
 import { strFromU8, unzipSync } from 'fflate'
 import * as THREE from 'three'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { createBlankWorld, filterSceneForAudience, parseWorldBlueprint, type WallV2, type WorldDocumentV2 } from '@sceneweave/core'
-import { A4_PORTAL_USERDATA_KEY, compileGeology, extractExcavationApertures, prepareSpatialScene,
+import { A4_PORTAL_USERDATA_KEY, compileGeology, compileSpatialQuery, extractExcavationApertures, prepareSpatialScene,
   type PortalApertureV3 } from '@sceneweave/terrain'
 import { A4_LOOK_CALIBRATIONS } from './a4-contract.js'
 import { PortalScattering, portalShader } from './portal-scattering.js'
@@ -158,6 +158,21 @@ describe('published excavation scattering', () => {
 })
 
 describe('excavation geometry and camera response', () => {
+  it('measures only illuminated mouths and stops on two agreeing saturated clearance probes', () => {
+    const { world, lamp, root } = cave(4000, 4000, 14000)
+    for (const eligible of [false, true]) {
+      lamp.positionMm = { x: 20000, y: eligible ? 18400 : 7200 }
+      const scene = prepareSpatialScene(filterSceneForAudience(world, 'player'))
+      const trace = vi.spyOn(compileSpatialQuery(scene), 'traceSegment')
+      const pass = new PortalScattering()
+      try {
+        pass.project(scene.floors[0], { spatial: { scene, composition: 'world' } }, root)
+        expect(trace).toHaveBeenCalledTimes(eligible ? 2 : 0)
+        expect(pass['clusters']).toHaveLength(eligible ? 1 : 0)
+      } finally { trace.mockRestore() }
+    }
+  })
+
   it('uses local aperture distances for rotated and uniformly scaled caves', () => {
     for (const scale of [.5, 1, 2]) {
       const size = 4000 * scale

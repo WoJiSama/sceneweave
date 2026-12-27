@@ -1,7 +1,7 @@
 import * as THREE from 'three'
 import { createNaturalField, treeRootShade, type TerrainBoundsM } from '@sceneweave/terrain'
 import type { WorldViewV2 } from '@sceneweave/core'
-import { createNaturalDetailTexture, createNaturalGroundTextures } from './natural-textures.js'
+import { createNaturalDetailTexture, createNaturalDetailTextureSteps, createNaturalGroundTextures } from './natural-textures.js'
 import { terrainRandom, type NaturalPixels } from './natural-samples.js'
 import type { ResourceTracker } from './resource-tracker.js'
 import type { BuildResult } from './build-steps.js'
@@ -32,12 +32,14 @@ uniform highp sampler2DArray naturalLayers;
 #endif
 uniform vec3 surfaceResponse;
 uniform highp sampler2DArray naturalDetail;
+uniform vec2 naturalMicro;
 uniform vec2 naturalOffset;
 #ifdef SCENEWEAVE_NATURAL_SHOULDER
   varying float vNaturalShoulder;
 #endif
 
 vec4 groundDetail(vec2 coordinates, vec2 dx, vec2 dy, float scale, float layer) {
+  if (naturalMicro.x == 0.) return vec4(.5294118, .5, .5, naturalMicro.y);
   return textureGrad(naturalDetail, vec3(coordinates * scale, layer), dx * scale, dy * scale);
 }
 `
@@ -49,7 +51,9 @@ vec4 response = texture(naturalLayers, vec3(vMapUv,1.));
 // Direction comes from the floor plane. Derivatives are uniform across neighbouring fragments.
 vec2 p = mat2(0.92, 0.39, -0.39, 0.92) * vNaturalPosition + naturalOffset;
 vec2 dx = dFdx(p), dy = dFdy(p);
-vec4 details = vec4(0.0);
+vec4 details = vec4(.5294118, .5, .5, naturalMicro.y);
+if (naturalMicro.x > 0.) {
+details = vec4(0.0);
 if (weights.r > 0.005) details += weights.r * groundDetail(p, dx, dy, 0.48, 0.0);
 if (weights.g > 0.005) {
   mat2 bendAxes = mat2(0.66, 0.83, 0.35, -0.27);
@@ -75,6 +79,7 @@ if (rockWeight > 0.005) {
   float ledges = 0.19 + 0.81 * smoothstep(0.22, 0.87, rockWeight);
   rock.rgb = mix(vec3(0.51, 0.5, 0.5), rock.rgb, ledges);
   details += rockWeight * rock;
+}
 }
 float wear = response.r * mix(0.72, 1.20, response.a);
 float wet = response.g * mix(0.80, 1.13, response.a);
@@ -113,6 +118,7 @@ varying vec3 vNaturalRoadEdge;
 varying vec2 vNaturalRoadPosition;
 uniform float naturalRoadFade;
 uniform highp sampler2DArray naturalDetail;
+uniform vec2 naturalMicro;
 uniform sampler2D naturalGroundColor;
 uniform vec2 naturalInverseSpan;
 `
@@ -138,11 +144,11 @@ const roadFade = /* glsl */ `
 vec2 edge = vNaturalRoadPosition;
 #ifdef SCENEWEAVE_GRAVEL
   // Different rotations keep repeated noise off the road axes in a grazing view.
-  float gravel = texture(naturalDetail, vec3(mat2(1.17, 0.57, -0.57, 1.17) * edge, 3.0)).r;
-  float erosion = texture(naturalDetail, vec3(mat2(0.25, -0.18, 0.18, 0.25) * edge + vec2(1.38, -0.89), 4.0)).r;
+  float gravel = naturalMicro.x > 0. ? texture(naturalDetail, vec3(mat2(1.17, 0.57, -0.57, 1.17) * edge, 3.0)).r : .5;
+  float erosion = naturalMicro.x > 0. ? texture(naturalDetail, vec3(mat2(0.25, -0.18, 0.18, 0.25) * edge + vec2(1.38, -0.89), 4.0)).r : .52;
 #else
-  float gravel = texture(naturalDetail, vec3(edge * 1.3, 3.0)).r;
-  float erosion = texture(naturalDetail, vec3(edge * 0.31 + vec2(1.38, -0.89), 4.0)).r;
+  float gravel = naturalMicro.x > 0. ? texture(naturalDetail, vec3(edge * 1.3, 3.0)).r : .5;
+  float erosion = naturalMicro.x > 0. ? texture(naturalDetail, vec3(edge * 0.31 + vec2(1.38, -0.89), 4.0)).r : .52;
 #endif
 float width = min(vNaturalRoadEdge.y - abs(vNaturalRoadEdge.x), vNaturalRoadEdge.z) / naturalRoadFade;
 float cover = smoothstep(0.04, 1.0, width + (erosion - 0.52) * 0.70 + (gravel - 0.5) * 0.52);
@@ -156,7 +162,7 @@ diffuseColor.a *= cover * smoothstep(0.0, 0.16, width);
 
 export type NaturalGround = NonNullable<BuildResult<ReturnType<typeof createNaturalGround>>>
 
-export function* createNaturalGround(view: WorldViewV2, bounds: TerrainBoundsM, tracker: ResourceTracker, previous?: NaturalPixels) {
+export function* createNaturalGround(view: WorldViewV2, bounds: TerrainBoundsM, tracker: ResourceTracker, previous?: NaturalPixels, deferDetail = false) {
   const nature = view.floor.nature
   if (!nature || nature.enabled === false) return
   const field = createNaturalField(view)
@@ -197,16 +203,17 @@ export function* createNaturalGround(view: WorldViewV2, bounds: TerrainBoundsM, 
     roots.needsUpdate = true
   }
   const spanX = Math.max(0.001, bounds.maxX - bounds.minX), spanZ = Math.max(0.001, bounds.maxZ - bounds.minZ)
+  const roughness = { meadow: 0.85, sand: 0.94, snow: 0.83, mud: 0.61, rock: 0.77 }[nature.biome]
   const uniforms = {
     naturalOrigin: { value: new THREE.Vector2(bounds.minX, bounds.minZ) },
     naturalOffset: { value: new THREE.Vector2(terrainRandom(3, 19, nature.seed) * 4, terrainRandom(6, 2, nature.seed) * 4) },
-    naturalDetail: { value: tracker.trackTexture(createNaturalDetailTexture(previous?.detail)) },
+    naturalDetail: { value: deferDetail ? null : tracker.trackTexture(createNaturalDetailTexture(previous?.detail)) },
+    naturalMicro: { value: new THREE.Vector2(deferDetail ? 0 : 1, roughness) },
     naturalLayers: { value: layers },
     naturalRoots: { value: roots ?? null },
     surfaceResponse: { value: new THREE.Vector3(1, 1, 0) },
   }
   tracker.trackTexture(albedo)
-  const roughness = { meadow: 0.85, sand: 0.94, snow: 0.83, mud: 0.61, rock: 0.77 }[nature.biome]
   const materials = new Map<boolean, THREE.MeshStandardMaterial>()
   function material(shoulder: boolean) {
     const existing = materials.get(shoulder)
@@ -262,6 +269,7 @@ export function* createNaturalGround(view: WorldViewV2, bounds: TerrainBoundsM, 
     if (gravel) material.defines = { ...material.defines, SCENEWEAVE_GRAVEL: 1 }
     material.onBeforeCompile = shader => {
       shader.uniforms.naturalDetail = uniforms.naturalDetail
+      shader.uniforms.naturalMicro = uniforms.naturalMicro
       shader.uniforms.naturalOrigin = uniforms.naturalOrigin
       shader.uniforms.naturalRoadFade = { value: Math.min(0.32, width * 0.29) }
       shader.uniforms.naturalGroundColor = { value: albedo }
@@ -277,5 +285,23 @@ export function* createNaturalGround(view: WorldViewV2, bounds: TerrainBoundsM, 
     }
   }
 
-  return { apply, featherRoad, pixels, patch, field, settings: nature, surfaceResponse: uniforms.surfaceResponse.value }
+  function* prepareDetail() {
+    if (uniforms.naturalDetail.value || tracker.isDisposed()) return
+    const texture = yield* createNaturalDetailTextureSteps(previous?.detail)
+    if (tracker.isDisposed()) texture.dispose()
+    else {
+      uniforms.naturalDetail.value = tracker.trackTexture(texture)
+      uniforms.naturalMicro.value.x = 1
+    }
+  }
+
+  function releaseDetail() {
+    const texture = uniforms.naturalDetail.value
+    if (texture) tracker.disposeTexture(texture)
+    uniforms.naturalDetail.value = null
+    uniforms.naturalMicro.value.x = 0
+  }
+
+  return { apply, featherRoad, pixels, patch, field, prepareDetail, releaseDetail,
+    settings: nature, surfaceResponse: uniforms.surfaceResponse.value }
 }

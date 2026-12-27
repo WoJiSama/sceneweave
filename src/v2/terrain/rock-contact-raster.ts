@@ -1,4 +1,4 @@
-import type { BoundsMm, NaturalBiomeV2, PointMm, WorldViewV2 } from '@sceneweave/core'
+import { pointInPolygonMm, type BoundsMm, type NaturalBiomeV2, type PointMm, type WorldViewV2 } from '@sceneweave/core'
 import { clamp01, mix } from './fluid-geometry.js'
 import type { RockContactFieldV3, RockContactOptionsV3 } from './rock-contacts.js'
 import { naturalNoise } from './natural-noise.js'
@@ -8,17 +8,57 @@ export function segmentParameter(p: PointMm, a: PointMm, b: PointMm) {
   return clamp01(((p.x - a.x) * x + (p.y - a.y) * y) / (x * x + y * y || 1))
 }
 
-export function segmentDistance(p: PointMm, a: PointMm, b: PointMm) {
-  const t = segmentParameter(p, a, b)
+export function segmentDistance(p: PointMm, a: PointMm, b: PointMm, t = segmentParameter(p, a, b)) {
   return Math.hypot(p.x - mix(a.x, b.x, t), p.y - mix(a.y, b.y, t))
 }
 
-export function perimeterDistance(p: PointMm, polygon: readonly PointMm[]) {
-  let distance = Infinity
+export function perimeterDistance(p: PointMm, polygon: readonly PointMm[], limit = Infinity) {
+  let distance = limit
   for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
-    distance = Math.min(distance, segmentDistance(p, polygon[j], polygon[i]))
+    const a = polygon[j], b = polygon[i]
+    // An edge outside the current square cannot be the nearest. Pad the
+    // rejected area for interpolation roundoff at a segment endpoint.
+    const radius = distance + 1e-5
+    if (p.x < Math.min(a.x, b.x) - radius || p.x > Math.max(a.x, b.x) + radius ||
+      p.y < Math.min(a.y, b.y) - radius || p.y > Math.max(a.y, b.y) + radius) continue
+    distance = Math.min(distance, segmentDistance(p, a, b))
   }
   return distance
+}
+
+/** Distance to a filled polygon, saturated at the influence radius. A
+ * raster walks one row at a time. Keep just the original directed edges
+ * that can cross the row or supply its falloff, even on a long shoreline. */
+export function contactFootprint(polygon: PointMm[], limit: number) {
+  if (polygon.length <= 8) return (p: PointMm) => pointInPolygonMm(p, polygon) ? 0 : perimeterDistance(p, polygon, limit)
+  const pad = limit + 1e-5
+  const edges = polygon.map((b, i) => {
+    const a = polygon[i ? i - 1 : polygon.length - 1]
+    return { a, b, top: Math.min(a.y, b.y) - pad, bottom: Math.max(a.y, b.y) + pad,
+      left: Math.min(a.x, b.x), right: Math.max(a.x, b.x) }
+  })
+  const nearby: typeof edges = []
+  let row = NaN
+  return (p: PointMm) => {
+    if (row !== p.y) {
+      row = p.y
+      nearby.length = 0
+      for (const edge of edges) if (edge.top <= row && edge.bottom >= row) nearby.push(edge)
+    }
+    let inside = false, distance = limit
+    for (const { a, b, left, right } of nearby) {
+      if (p.x > right + pad) continue
+      // Match pointInPolygonMm, including the boundary exclusion and
+      // the original direction for floating-point interpolation.
+      const cross = (b.x - a.x) * (row - a.y) - (b.y - a.y) * (p.x - a.x)
+      if (cross === 0 && p.x >= left && p.x <= right && row >= Math.min(a.y, b.y) && row <= Math.max(a.y, b.y)) {
+        return perimeterDistance(p, polygon, limit)
+      }
+      if ((a.y > row) !== (b.y > row) && (b.y > a.y ? cross > 0 : cross < 0)) inside = !inside
+      if (p.x >= left - pad) distance = Math.min(distance, segmentDistance(p, a, b))
+    }
+    return inside ? 0 : distance
+  }
 }
 
 function range(values: Float32Array, upperChannel = 1) {
@@ -61,6 +101,8 @@ export function contactRaster(view: WorldViewV2, options: RockContactOptionsV3,
   const toe = new Float32Array(size), water = new Float32Array(size), shelter = new Float32Array(size)
   const fallback = view.floor.nature?.biome ?? 'meadow'
   const seed = view.floor.nature?.seed ?? 0
+  const xs = Float64Array.from({ length: width }, (_, col) => Math.round(x + (col + .5) * dx))
+  const ys = Float64Array.from({ length: height }, (_, row) => Math.round(y + (row + .5) * dy))
   const pixel = { x: 0, y: 0 }
   function visit(points: readonly PointMm[], margin: number, sample: (i: number, p: PointMm) => void) {
     let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity
@@ -73,19 +115,22 @@ export function contactRaster(view: WorldViewV2, options: RockContactOptionsV3,
     const x0 = Math.max(0, Math.floor((left - margin - x) / dx)), x1 = Math.min(width, Math.ceil((right + margin - x) / dx))
     const y0 = Math.max(0, Math.floor((top - margin - y) / dy)), y1 = Math.min(height, Math.ceil((bottom + margin - y) / dy))
     for (let row = y0; row < y1; row++) for (let col = x0; col < x1; col++) {
-      pixel.x = Math.round(x + (col + .5) * dx)
-      pixel.y = Math.round(y + (row + .5) * dy)
+      pixel.x = xs[col]
+      pixel.y = ys[row]
       sample(4 * (row * width + col), pixel)
     }
   }
 
   // Competing records never bridge a vertical gap. Keep the strongest complete
   // interval, including its own peak and limits, even when two supports overlap.
+  function toeProximity(i: number, distance: number, pressure: number) {
+    const proximity = 1 - distance / (500 + 1500 * pressure)
+    return proximity > 0 && proximity * (1 + pressure * .3) > toe[i + 2] * (1 + toe[i + 3] * .3) ? proximity : 0
+  }
   function deposit(i: number, p: PointMm, elevation: number, distance: number, pressure: number,
     biome: NaturalBiomeV2 = fallback) {
-    const proximity = 1 - distance / (500 + 1500 * pressure)
-    if (proximity <= 0 || proximity * (1 + pressure * .3) <= toe[i + 2] * (1 + toe[i + 3] * .3)
-      || masked(p, elevation, elevation + 350 + 1250 * pressure)) return
+    const proximity = toeProximity(i, distance, pressure)
+    if (!proximity || masked(p, elevation, elevation + 350 + 1250 * pressure)) return
     toe[i] = elevation
     toe[i + 1] = sediment[biome]
     toe[i + 2] = proximity
@@ -152,7 +197,7 @@ export function contactRaster(view: WorldViewV2, options: RockContactOptionsV3,
       layerOrder: ['toe', 'pigment', 'moisture', 'shelter'], hasToe, hasPigment: hasToe, hasMoisture, hasShelter,
       toeRangeMm, moistureRangeMm, shelterRangeMm, signature }
   }
-  return { visit, wet, shade, deposit, finish, dx, dy, width, height, masked }
+  return { visit, wet, shade, deposit, toeProximity, finish, dx, dy, width, height, masked }
 }
 
 export type ContactRaster = NonNullable<ReturnType<typeof contactRaster>>

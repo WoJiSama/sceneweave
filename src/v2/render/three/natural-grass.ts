@@ -128,9 +128,10 @@ function bladeGeometry(blades: number) {
 
 export class NaturalGrassRendering {
   readonly group = new THREE.Group()
-  private readonly budget: GrassBudget
+  private budget: GrassBudget
+  private readonly range = new THREE.Vector2()
   readonly material: THREE.MeshStandardMaterial
-  private readonly bladeMesh: ReturnType<typeof bladeGeometry>
+  private bladeMesh: ReturnType<typeof bladeGeometry>
   private footprints?: GrassFootprints
   private readonly footprintTexture = { value: null as THREE.DataTexture | null }
   private readonly footprintOrigin = { value: new THREE.Vector2() }
@@ -187,7 +188,7 @@ export class NaturalGrassRendering {
       shelterMap: this.shelter, breezeRegion: { value: this.region },
       grassTime: this.time, grassHeight: { value: grass.heightMm / 1000 }, grassGust: { value: grass.gust },
       grassWind: { value: this.breeze.copy(this.baseWind) }, grassWave: { value: this.wave },
-      grassRange: { value: new THREE.Vector2(this.budget.near, this.budget.far) },
+      grassRange: { value: this.range.set(this.budget.near, this.budget.far) },
       grassRootColor: { value: new THREE.Color(grass.rootColor) }, grassTipColor: { value: new THREE.Color(grass.tipColor) },
       grassSheen: { value: grass.sheen },
     }
@@ -209,6 +210,29 @@ export class NaturalGrassRendering {
         .replace('#include <normal_fragment_maps>', '#include <normal_fragment_maps>\nnormal = normalize(normal + mat3(viewMatrix) * vec3(0.0, 0.63, 0.0));')
         .replace('#include <roughnessmap_fragment>', '#include <roughnessmap_fragment>\nroughnessFactor -= grassSheen * (0.30 + 0.28 * bladeTip);')
     }
+  }
+
+  /** Keep the currently visible reduced chunks while high density fills in.
+   * A downgrade releases large instance buffers instead of caching them. */
+  setQuality(quality: ThreeQuality): void {
+    const budget = grassQuality[quality]
+    if (this.budget === budget || this.tracker.isDisposed()) return
+    const lower = budget.grid < this.budget.grid
+    this.budget = budget
+    this.bladeMesh = bladeGeometry(budget.blades)
+    this.range.set(budget.near, budget.far)
+    this.prepared.clear()
+    this.emptyChunks.clear()
+    this.outsideView.clear()
+    if (lower) {
+      for (const { mesh } of this.chunks.values()) {
+        mesh.removeFromParent()
+        this.tracker.disposeGeometry(mesh.geometry)
+      }
+      this.chunks.clear()
+      this.visibleChunks = this.visibleTufts = 0
+    } else for (const chunk of this.chunks.values()) chunk.dirty = true
+    this.pending = true
   }
 
   // Legacy blades keep their lean shader. Once opted into a spatial field,
@@ -543,7 +567,8 @@ export class NaturalGrassRendering {
     this.pending = true
   }
 
-  inherit(previous: NaturalGrassRendering | undefined): void {
+  inherit(previous: NaturalGrassRendering | undefined, retainPrevious = false): void {
+    if (previous === this) return
     if (previous?.footprints && this.settings.grass.bend > 0) this.enableFootprints().inherit(previous.footprints)
     if (!previous || previous.budget !== this.budget || this.view.audience !== 'gm') return
     if (previous.relief) previous.followRelief(previous.view.floor.heightfield)
@@ -555,7 +580,13 @@ export class NaturalGrassRendering {
     // for the blade slope. Include one full grid interval in either direction.
     const pad = 300 + Math.max(500, this.view.boundsMm.width / 256, this.view.boundsMm.height / 256)
     for (const [key, chunk] of previous.chunks) {
-      if (touchesChunk(key, changes, pad)) chunk.dirty = true
+      // A reversible edit keeps each version's changed cells. Only the
+      // unchanged geometry moves back and forth between the two trackers.
+      if (this.chunks.has(key) || this.emptyChunks.has(key)) continue
+      if (touchesChunk(key, changes, pad)) {
+        if (retainPrevious) continue
+        chunk.dirty = true
+      }
       this.prepared.delete(key)
       previous.tracker.transferGeometry(chunk.mesh.geometry, this.tracker)
       chunk.mesh.material = this.material
@@ -563,7 +594,14 @@ export class NaturalGrassRendering {
       this.chunks.set(key, chunk)
       previous.chunks.delete(key)
     }
-    for (const key of previous.emptyChunks) if (!touchesChunk(key, changes, pad)) this.emptyChunks.add(key)
+    for (const key of previous.emptyChunks) {
+      if (!this.chunks.has(key) && !touchesChunk(key, changes, pad)) this.emptyChunks.add(key)
+    }
+    // Undo can reactivate the donor without moving the camera at all.
+    for (const grass of [this, previous]) {
+      grass.outsideView.clear()
+      grass.pending = true
+    }
   }
 
   pressureAt(xM: number, zM: number, elapsedSec: number): number {

@@ -3,6 +3,7 @@ import { pointInResolvedMask, type BuiltPropLight, type WorldViewV2 } from '@sce
 import { windowLights, type TerrainProviderV2 } from '@sceneweave/terrain'
 import type { ThreeThemePack } from './architecture.js'
 import { applyBridgeRailPose } from './bridge-railings.js'
+import type { RenderFeatures } from '@sceneweave/core'
 import { buildPropNode, type ThreeQuality } from './prop-adapter.js'
 import type { ResourceTracker } from './resource-tracker.js'
 import type { TerrainScene } from './terrain.js'
@@ -98,9 +99,9 @@ export function coveredLight(view: WorldViewV2, position: THREE.Vector3) {
 
 export function createProp(prop: WorldViewV2['props'][number], view: WorldViewV2, pack: ThreeThemePack, tracker: ResourceTracker,
   quality: ThreeQuality, surfaces: { terrain: TerrainScene; terrainProvider?: TerrainProviderV2 }, lights: LightSource[], onReplaced: (object: THREE.Object3D) => void,
-  resourceScope?: object, packs?: ReadonlyMap<string, ThreeThemePack>) {
+  resourceScope?: object, packs?: ReadonlyMap<string, ThreeThemePack>, features?: RenderFeatures) {
   const { collect, addLight } = lightCollector(lights, prop.id)
-  const node = buildPropNode(prop, view, pack, tracker, quality, addLight, surfaces.terrainProvider, onReplaced, resourceScope, packs)
+  const node = buildPropNode(prop, view, pack, tracker, quality, addLight, surfaces.terrainProvider, onReplaced, resourceScope, packs, features)
   applyBridgeRailPose(node, surfaces.terrain.bridgeRailPoses.get(prop.id))
   // Legacy pack meshes can contain native lights. Anchor them to the prop so a later model swap preserves their offsets.
   for (const light of node.getObjectsByProperty('isPointLight', true) as THREE.PointLight[]) {

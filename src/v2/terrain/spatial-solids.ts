@@ -2,13 +2,14 @@ import earcut from 'earcut'
 import {
   effectiveOpeningBlocksMovement, effectiveOpeningBlocksSight, getFluidSurfaceElevationMm, hasAbsolutePropElevation, isLayerHidden,
   propJointFootprintsMm, propRotationAxes, wallLengthMm,
-  type Id, type MaterialCategory, type PathSectionMm, type PathV2, type PointMm, type ResolvedMaskVolumeV2, type SpatialNormalV2, type SpatialSurfaceKindV2,
+  type BoundsMm, type Id, type MaterialCategory, type PathSectionMm, type PathV2, type PointMm, type ResolvedMaskVolumeV2, type SpatialNormalV2, type SpatialSurfaceKindV2,
   type TracePurposeV2, type WallV2, type WorldPointMm, type WorldViewV2,
 } from '@sceneweave/core'
-import { difference, dot, fluidRing, mix, mixPoint, padBounds, pointBounds, segmentBounds, spatialIndex, type FluidRing } from './fluid-geometry.js'
+import { difference, dot, fluidRing, mix, mixPoint, padBounds, pointBounds, ringBounds, segmentBounds, spatialIndex, type FluidRing } from './fluid-geometry.js'
 import { geologyForView, type GeologyV2 } from './geology.js'
 import { effectiveBridgeDeck, terrainPathSpans } from './provider.js'
 import type { Contact, TriangleMm } from './spatial-sweep.js'
+import { finishTerrain } from './steps.js'
 
 interface SolidSource {
   floorId: Id
@@ -100,13 +101,55 @@ function shortFooting(geology: GeologyV2, points: Corners<PointMm>, a: number, b
   return bottom
 }
 
+// Diagnostics, walking and the 3D surface all measure the same stair treads.
+// Retain only completed samples of the immutable geological projection.
+// Check the authored path as well, since drafts may replace individual points.
+type Seat = Corners<number> | undefined
+const measuredFootings = new WeakMap<GeologyV2, WeakMap<PathV2, { key: string; seats: Seat[] }>>()
+const footingKey = (view: WorldViewV2, path: PathV2) => JSON.stringify([view.sourceId, view.audience, view.floor.id, path])
+
+/** The caller has already verified both complete immutable projections.
+ * Copy only finished numeric measurements, without retaining their paths. */
+export function copyFootings(source: GeologyV2, target: GeologyV2, from: WorldViewV2, to: WorldViewV2) {
+  const previous = measuredFootings.get(source)
+  if (!previous) return
+  let cache = measuredFootings.get(target)
+  if (!cache) measuredFootings.set(target, cache = new WeakMap())
+  for (const [i, path] of from.paths.entries()) {
+    const entry = previous.get(path), next = to.paths[i]
+    if (!entry || cache.has(next) || entry.key !== footingKey(from, path)) continue
+    cache.set(next, { key: footingKey(to, next), seats: entry.seats.map(seat => seat && [...seat] as const) })
+  }
+}
+
 /** Subdivide straight ramps so supported terrain under one end cannot fill a
  * void under the other. A mitred bend retains its original walking planes. */
 export function inclinedPathSpans(view: WorldViewV2, path: PathV2, geology = geologyForView(view)): InclinedSpan[] {
+  return finishTerrain(inclinedPathSteps(view, path, geology))
+}
+
+function* inclinedPathSteps(view: WorldViewV2, path: PathV2, geology: GeologyV2): Generator<void, InclinedSpan[]> {
   if (path.kind !== 'stairs' && path.kind !== 'ramp') return []
   const spans = terrainPathSpans(path)
   if (!masonry.has(path.material) || path.bridgeProfile || isLayerHidden(view.layers, path.layerId)) return spans
-  return spans.flatMap<InclinedSpan>(span => {
+  let cache = measuredFootings.get(geology)
+  if (!cache) measuredFootings.set(geology, cache = new WeakMap())
+  const key = footingKey(view, path)
+  const previous = cache.get(path)
+  const reuse = previous?.key === key
+  const seats = reuse ? previous.seats : []
+  let cursor = 0
+  const footing = (points: Corners<PointMm>, a: number, b: number) => {
+    if (reuse) {
+      const seat = seats[cursor++]
+      return seat && [...seat] as const
+    }
+    const seat = shortFooting(geology, points, a, b)
+    seats.push(seat && [...seat] as const)
+    return seat
+  }
+  const result: InclinedSpan[] = []
+  for (const span of spans) {
     const { start, end, startHeightMm, endHeightMm } = span
     const axis = difference(end.center, start.center)
     const length = end.distanceMm - start.distanceMm
@@ -122,13 +165,18 @@ export function inclinedPathSpans(view: WorldViewV2, path: PathV2, geology = geo
     sections.push(end)
     const parts: InclinedSpan[] = []
     for (let i = 0; i < count; i++) {
+      // Intersecting even a short tread may visit several stacked rock faces.
+      if (!reuse && i % 4 === 0) yield
       const s = sections[i], e = sections[i + 1], a = mix(startHeightMm, endHeightMm, i / count), b = mix(startHeightMm, endHeightMm, (i + 1) / count)
-      const left = shortFooting(geology, [s.left, e.left, e.center, s.center], a, b)
-      const right = shortFooting(geology, [s.center, e.center, e.right, s.right], a, b)
+      const left = footing([s.left, e.left, e.center, s.center], a, b)
+      const right = footing([s.center, e.center, e.right, s.right], a, b)
       parts.push({ start: s, end: e, startHeightMm: a, endHeightMm: b, ...(left || right ? { footings: [left, right] } : {}) })
     }
-    return parts.some(part => part.footings) ? parts : [span]
-  })
+    if (parts.some(part => part.footings)) result.push(...parts)
+    else result.push(span)
+  }
+  if (!reuse) cache.set(path, { key, seats })
+  return result
 }
 
 export function covers(solid: Solid, point: PointMm) {
@@ -229,10 +277,23 @@ function wallPieces(wall: WallV2, add: (src: SolidSource, ring: PointMm[], low: 
 
 export function spatialSolids(views: readonly WorldViewV2[], masks: readonly ResolvedMaskVolumeV2[], geology: GeologyV2,
   editingSupport = false) {
-  const parts: Solid[] = []
-  function add(src: SolidSource, ring: PointMm[], low: number, high: number, holes: PointMm[][] = []) {
+  return finishTerrain(spatialSolidSteps(views, masks, geology, editingSupport))
+}
+
+export function* spatialSolidSteps(views: readonly WorldViewV2[], masks: readonly ResolvedMaskVolumeV2[], geology: GeologyV2,
+  editingSupport = false) {
+  // Most treads and wall fragments miss every point and sight ray. Index
+  // their bounds first and materialize exact rings only on a candidate hit.
+  type Part = { bounds: BoundsMm; ring: PointMm[]; holes?: PointMm[][]; solid: Solid }
+  const parts: Part[] = []
+  function resolve({ ring, holes, solid }: Part) {
+    if (!solid.rings.length) solid.rings = holes?.length ? [fluidRing(ring), ...holes.map(fluidRing)] : [fluidRing(ring)]
+    return solid
+  }
+  let batch = 0
+  function add(src: SolidSource, ring: PointMm[], low: number, high: number, holes?: PointMm[][]) {
     if (ring.length < 3 || !Number.isFinite(low + high)) return
-    parts.push({ ...src, rings: [fluidRing(ring), ...holes.map(fluidRing)], bottom: () => low, top: () => high, normal: up })
+    parts.push({ bounds: ringBounds(ring), ring, holes, solid: { ...src, rings: [], bottom: () => low, top: () => high, normal: up } })
   }
   for (const view of views) {
     const floorId = view.floor.id
@@ -242,6 +303,7 @@ export function spatialSolids(views: readonly WorldViewV2[], masks: readonly Res
     const buildings = new Map(view.buildings.map(b => [b.id, b]))
     const rooms = new Map(view.rooms.filter(visible).map(room => [room.id, room]))
     for (const wall of view.walls) {
+      if (++batch % 48 === 0) yield
       if (!visible(wall)) continue
       wallPieces(wall, add)
       for (const room of wall.roomIds) heights.set(room, Math.max(heights.get(room) ?? 0, wall.heightMm))
@@ -255,6 +317,7 @@ export function spatialSolids(views: readonly WorldViewV2[], masks: readonly Res
       }
     }
     for (const room of view.rooms) {
+      if (++batch % 48 === 0) yield
       if (!visible(room)) continue
       const base = room.elevationMm
       add(source(room, 'floor'), room.polygonMm, base - 100, base)
@@ -268,6 +331,7 @@ export function spatialSolids(views: readonly WorldViewV2[], masks: readonly Res
     }
     const cavities = new Set(view.excavations?.map(c => c.id))
     for (const prop of view.props) {
+      if (++batch % 48 === 0) yield
       if (!visible(prop) || (prop.isDecoration && !(editingSupport && prop.modelAssetId)) || prop.growth ||
           prop.volumeKind === 'flat' || prop.layer === 'ground') continue
       const { positionMm: p, sizeMm, scale = 1 } = prop
@@ -283,6 +347,7 @@ export function spatialSolids(views: readonly WorldViewV2[], masks: readonly Res
     }
     for (const path of view.paths) {
       if (!visible(path) || path.kind === 'road') continue
+      yield
       const bridge = effectiveBridgeDeck(view, path, p => geology.groundAt(floorId, p, path.spaceId, path.supportElevationMm))
       const deck = source(path, path.kind)
       const triangle = (a: PointMm, b: PointMm, c: PointMm, ah: number, bh: number, ch: number,
@@ -296,10 +361,13 @@ export function spatialSolids(views: readonly WorldViewV2[], masks: readonly Res
           return { level: (p: PointMm) => h + (p.x - a.x) * gx + (p.y - a.y) * gy, normal: { x: -gx * nz, y: -gy * nz, z: nz } }
         }
         const top = plane(ah, bh - ah, ch - ah, 1), bottom = plane(ba, bb - ba, bc - ba, -1)
-        parts.push({ ...deck, rings: [fluidRing([a, b, c])], top: top.level, bottom: bottom.level, normal: top.normal, bottomNormal: bottom.normal })
+        const ring = [a, b, c]
+        parts.push({ bounds: ringBounds(ring), ring, solid: { ...deck, rings: [], top: top.level, bottom: bottom.level,
+          normal: top.normal, bottomNormal: bottom.normal } })
       }
-      const spans: InclinedSpan[] = path.kind === 'bridge' ? terrainPathSpans(path, bridge) : inclinedPathSpans(view, path, geology)
+      const spans: InclinedSpan[] = path.kind === 'bridge' ? terrainPathSpans(path, bridge) : yield* inclinedPathSteps(view, path, geology)
       for (const { start, end, startHeightMm: a, endHeightMm: b, sideHeightsMm, footings } of spans) {
+        if (++batch % 24 === 0) yield
         const [al, ar, bl, br] = sideHeightsMm ?? [a, a, b, b]
         const [left, right] = footings ?? []
         triangle(start.left, end.left, end.center, al, bl, b, left?.[0], left?.[1], left?.[2])
@@ -326,9 +394,26 @@ export function spatialSolids(views: readonly WorldViewV2[], masks: readonly Res
   }
   for (const mask of masks) add({ kind: 'privacy-mask', entityId: mask.id, floorId: mask.floorId },
     mask.outerMm, mask.bottomElevationMm, mask.topElevationMm, mask.holesMm)
-  const index = spatialIndex(parts, p => p.rings[0].bounds)
+  if (parts.length >= 256) yield
+  const index = spatialIndex(parts, p => p.bounds)
   return {
-    at: (p: PointMm, visit: (part: Solid) => void) => index.search(pointBounds(p), part => { if (covers(part, p)) visit(part) }),
-    along: (a: PointMm, b: PointMm, r: number, visit: (part: Solid) => void) => index.search(padBounds(segmentBounds(a, b), r), visit),
+    at: (p: PointMm, visit: (part: Solid) => void) => index.search(pointBounds(p), item => {
+      const part = resolve(item)
+      if (covers(part, p)) visit(part)
+    }),
+    along: (a: PointMm, b: PointMm, r: number, visit: (part: Solid) => boolean | void) =>
+      index.search(padBounds(segmentBounds(a, b), r), item => visit(resolve(item))),
+    // A diagonal ray's axis-aligned box can straddle a whole building.
+    // Test the remaining separating axis before resolving wall/tread rings.
+    // Keep a margin larger than the edge tolerance used in traceSolid.
+    onRay(a: PointMm, b: PointMm, visit: (part: Solid) => boolean | void) {
+      const dx = b.x - a.x, dy = b.y - a.y
+      const u = Math.abs(dx), v = Math.abs(dy), slack = .002 * (u + v)
+      return index.search(segmentBounds(a, b), item => {
+        const { x, y, width, height } = item.bounds
+        const side = dx * (2 * (y - a.y) + height) - dy * (2 * (x - a.x) + width)
+        if (Math.abs(side) <= u * height + v * width + slack) return visit(resolve(item))
+      })
+    },
   }
 }

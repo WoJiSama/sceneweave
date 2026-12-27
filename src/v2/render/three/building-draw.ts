@@ -5,6 +5,7 @@ import { BeveledWindowTrim } from './building-detail-meshes.js'
 import { canInstance } from './instance-transform.js'
 import { plainLampShader } from './lamp-shadows.js'
 import { mergeMember, changedMergeMember, type MergeMember } from './merged-prop-mesh.js'
+import { packedAttribute } from './packed-vertices.js'
 import { mergedSurfaceDetail } from './surface-detail.js'
 import { copyWallVertices, wallVertexLimit } from './wall-region-batches.js'
 
@@ -44,15 +45,13 @@ function eligible(node: THREE.Mesh): node is Mesh {
 
 function canJoin(mesh: Mesh) {
   const { geometry, material } = mesh
-  const names = geometry.hasAttribute('uv1') ? ['position', 'normal', 'uv', 'uv1'] : ['position', 'normal', 'uv']
-  if (material.vertexColors || !geometry.index || Object.keys(geometry.attributes).length !== names.length ||
+  const secondary = geometry.hasAttribute('uv1')
+  if (material.vertexColors || !geometry.index || Object.keys(geometry.attributes).length !== (secondary ? 4 : 3) ||
     (material.transparent ? !fixedGlazing(mesh) :
       !material.depthWrite || (!plainLampShader(material) && !mergedSurfaceDetail(material)))) return false
-  return names.every(name => {
-    const a = geometry.getAttribute(name)
-    return a instanceof THREE.BufferAttribute && a.array instanceof Float32Array && !a.normalized &&
-      a.itemSize === (name.startsWith('uv') ? 2 : 3) && a.count === geometry.attributes.position.count
-  })
+  const { position, normal, uv, uv1 } = geometry.attributes
+  return packedAttribute(position, 3) && packedAttribute(normal, 3, position.count) &&
+    packedAttribute(uv, 2, position.count) && (!secondary || packedAttribute(uv1, 2, position.count))
 }
 
 function relative(member: MergeMember) {

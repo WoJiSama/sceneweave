@@ -4,6 +4,7 @@ import * as THREE from 'three'
 import { enclosureInterval, sameJsonValue, type BoundsMm, type EnclosureV2, type EnvironmentV2, type WorldViewV2 } from '@sceneweave/core'
 import { geologyForView } from '@sceneweave/terrain'
 import { enclosureBounds, exteriorGlass, hullSection, makeHull, pavilionFrame, type GlassHull } from './enclosure-geometry.js'
+import { finishBuild, type BuildSteps } from './build-steps.js'
 import type { ResourceTracker } from './resource-tracker.js'
 
 type Point = THREE.Vector3
@@ -258,13 +259,7 @@ export function buildEnclosureGroup(items: readonly EnclosureV2[], tracker: Reso
     if (!item.sealMedium || staticGlass) {
       const glass = exteriorGlass(hull, neighbours)
       if (!glass) continue
-      const material = new THREE.MeshStandardMaterial({
-        color: item.glassColor ?? '#c7edf4', transparent: true, opacity: item.glassOpacity ?? .12,
-        roughness: .16, metalness: .09, depthWrite: false, side: THREE.DoubleSide,
-      })
-      const mesh = new THREE.Mesh(glass, material)
-      mesh.name = 'enclosure-glass'
-      add(mesh)
+      add(glassMesh(item, glass))
     }
   }
   if (!staticGlass) {
@@ -274,10 +269,45 @@ export function buildEnclosureGroup(items: readonly EnclosureV2[], tracker: Reso
   return tracker.trackObject(group)
 }
 
+function glassMesh(item: EnclosureV2, glass: THREE.BufferGeometry) {
+  const material = new THREE.MeshStandardMaterial({
+    color: item.glassColor ?? '#c7edf4', transparent: true, opacity: item.glassOpacity ?? .12,
+    roughness: .16, metalness: .09, depthWrite: false, side: THREE.DoubleSide,
+  })
+  const mesh = new THREE.Mesh(glass, material)
+  mesh.name = 'enclosure-glass'
+  mesh.userData.pickTarget = { kind: 'enclosure', id: item.id, floorId: item.floorId }
+  return mesh
+}
+
+/** One clipped mesh per seal; the opaque frames remain in the ordinary enclosure group. */
+export function* buildSimpleSealedGlassSteps(items: readonly EnclosureV2[], group: THREE.Group, tracker: ResourceTracker,
+  current = () => true): BuildSteps<void> {
+  const shells = items.filter(item => item.sealMedium)
+  const hulls: GlassHull[] = []
+  for (const item of shells) {
+    if (!current()) return
+    hulls.push(makeHull(item))
+    yield
+  }
+  for (const hull of hulls) {
+    if (!current()) return
+    const neighbours = hulls.filter(other => other !== hull && other.bounds.intersectsBox(hull.bounds))
+    const glass = exteriorGlass(hull, neighbours)
+    if (glass) group.add(tracker.trackObject(glassMesh(hull.item, glass)))
+    yield
+  }
+}
+
 /** Static export is clipped to the authored footprint and the actual
  * horizontal sections of rock and sealed hulls, including half-filled caves. */
 export function buildStaticOcean(env: EnvironmentV2, bounds: BoundsMm, items: readonly EnclosureV2[],
   tracker: ResourceTracker, views: readonly WorldViewV2[] = []) {
+  return finishBuild(buildStaticOceanSteps(env, bounds, items, tracker, views))
+}
+
+export function* buildStaticOceanSteps(env: EnvironmentV2, bounds: BoundsMm, items: readonly EnclosureV2[],
+  tracker: ResourceTracker, views: readonly WorldViewV2[] = [], current = () => true): BuildSteps<THREE.Group> {
   const group = new THREE.Group()
   group.name = 'ocean'
   const level = env.globalWaterLevelMm
@@ -286,18 +316,25 @@ export function buildStaticOcean(env: EnvironmentV2, bounds: BoundsMm, items: re
   const footprint: MultiPolygon = [[[[x, y], [x + width, y], [x + width, y + height], [x, y + height]]]]
   const excluded: MultiPolygon[] = []
   for (const item of items) {
+    if (!current()) return group
     if (!item.sealMedium || level < item.baseElevationMm || level > item.baseElevationMm + item.shape.heightMm) continue
     const ring = hullSection(makeHull(item), level)
     if (ring) excluded.push([[ring]])
+    yield
   }
   for (const view of views) {
+    if (!current()) return group
     if (view.floor.terrainDomain === 'none') continue
     const rock = geologyForView(view).solidSlice(view.floor.id, level)
     if (rock.length) excluded.push(rock)
+    yield
   }
+  if (!current()) return group
   const open = excluded.length ? clipping.difference(footprint, ...excluded) : footprint
   const positions: number[] = [], indices: number[] = []
   for (const polygon of open) {
+    yield
+    if (!current()) return group
     const offset = positions.length / 3
     const coords: number[] = [], holes: number[] = []
     for (const ring of polygon) {

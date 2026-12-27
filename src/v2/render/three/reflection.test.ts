@@ -1,6 +1,6 @@
 import * as THREE from 'three'
 import { describe, expect, it, vi } from 'vitest'
-import { createBlankWorld, filterWorldForAudience, type TerrainAreaV2 } from '@sceneweave/core'
+import { createBlankWorld, filterWorldForAudience, RENDER_PRESETS, type TerrainAreaV2 } from '@sceneweave/core'
 import type { ThreeThemePack } from './architecture.js'
 import { fluidMirror } from './fluid-material.js'
 import { mirrorWaterCamera, ReflectionPass } from './reflection.js'
@@ -31,6 +31,7 @@ function fixture() {
   const doc = createBlankWorld({ widthMm: 18000, heightMm: 10000 })
   doc.terrainAreas = [pool('small', 1000, 3000, 2600, -1200), pool('large', 5500, 9000, 6500, 340)]
   const terrain = buildTerrain(filterWorldForAudience(doc, 'gm'), pack, tracker, 'blend-2d', false)
+  terrain.setFluidFeatures?.(RENDER_PRESETS.high)
   const [small, large] = terrain.fluidSurfaces
   const scene = new THREE.Scene()
   scene.add(terrain.group)
@@ -57,6 +58,79 @@ function fixture() {
 }
 
 describe('planar water reflection', () => {
+  it.each([THREE.PCFShadowMap, THREE.BasicShadowMap, THREE.VSMShadowMap])(
+    'isolates stale shadow maps in every light and restores the full light state after a failed capture (%i)', type => {
+      const f = fixture()
+      Object.assign(f.renderer.shadowMap, { type })
+      const lights = [new THREE.DirectionalLight(), new THREE.SpotLight(), new THREE.PointLight()]
+      const targets = [new THREE.WebGLRenderTarget(2, 2), new THREE.WebGLRenderTarget(4, 4), new THREE.WebGLCubeRenderTarget(4)]
+      const restore = () => {
+        for (const [i, light] of lights.entries()) {
+          expect(light.castShadow).toBe(true)
+          expect(light.shadow.map).toBe(targets[i])
+          expect(light.shadow.intensity).toBe((i + 1) / 4)
+        }
+      }
+      try {
+        for (const [i, light] of lights.entries()) {
+          light.castShadow = true
+          light.shadow.map = targets[i]
+          light.shadow.intensity = (i + 1) / 4
+          f.scene.add(light)
+        }
+        const check = () => {
+          for (const light of lights) {
+            expect(light.castShadow).toBe(type === THREE.PCFShadowMap)
+            if (type === THREE.PCFShadowMap) {
+              expect(light.shadow.map).toBeNull()
+              expect(light.shadow.intensity).toBe(0)
+            }
+          }
+          expect(f.renderer.shadowMap.autoUpdate || f.renderer.shadowMap.needsUpdate).toBe(false)
+        }
+        f.renderer.render.mockImplementationOnce(() => { check(); throw Error('context lost') })
+        expect(() => f.run(restore)).toThrow('context lost')
+        restore()
+        f.renderer.render.mockImplementation(check)
+        f.run(restore, true, false, 2)
+        restore()
+        expect(f.renderer.render).toHaveBeenCalledTimes(2)
+        expect(f.renderer.shadowMap).toMatchObject({ autoUpdate: true, needsUpdate: true })
+      } finally {
+        for (const light of lights) light.dispose()
+        f.dispose()
+      }
+    })
+
+  it('reuses only the clipped outline while animated reflections keep rendering at the same eye', () => {
+    const f = fixture()
+    try {
+      f.small.visible = false
+      const shore = f.large.userData.fluidOutline
+      let reads = 0
+      f.large.userData.fluidOutline = new Proxy(shore, {
+        get(target, key, receiver) {
+          if (key === '0') reads++
+          return Reflect.get(target, key, receiver)
+        },
+      })
+      const sample = () => f.run(() => expect(fluidMirror(f.large.material)!.weight.value).toBeGreaterThan(0))
+      for (let i = 0; i < 30; i++) sample()
+      expect(reads).toBe(1)
+      expect(f.renderer.render).toHaveBeenCalledTimes(30)
+      f.camera.position.x += .001
+      sample()
+      f.large.position.z += .001
+      sample()
+      f.camera.zoom = 1.2
+      f.camera.updateProjectionMatrix()
+      sample()
+      expect(reads).toBe(4)
+      f.large.userData.fluidOutline = [[shore[0][0], shore[0][0]]]
+      f.run(() => expect(fluidMirror(f.large.material)!.weight.value).toBe(0))
+    } finally { f.dispose() }
+  })
+
   it('reuses a mirror independently of the static background and never publishes its own shadow map', () => {
     const f = fixture()
     const state = { stable: true, revision: 1, elapsed: 0, dynamic: true, detail: 1, shadowDrawn: false }
@@ -150,7 +224,11 @@ describe('planar water reflection', () => {
   it('shares the dominant water plane between storeys without bypassing privacy', () => {
     const f = fixture()
     try {
-      const dry = { ...f.terrain, fluidSurfaces: [] }
+      const dryDoc = createBlankWorld({ widthMm: 18000, heightMm: 10000 })
+      const dry = buildTerrain(filterWorldForAudience(dryDoc, 'gm'), f.pack, f.tracker, 'blend-2d', false)
+      dry.setFluidFeatures?.(RENDER_PRESETS.high)
+      expect(dry.fluidSurfaces).toHaveLength(0)
+      expect(dry.allowFluidReflection).toBe(true)
       const sibling = { ...f.terrain }
       const mirror = fluidMirror(f.large.material)!
       const sample = (visible: boolean) => f.reflection.render(f.renderer as unknown as THREE.WebGLRenderer, f.scene,
@@ -253,6 +331,7 @@ describe('planar water reflection', () => {
       f.terrain.setFluidDebug('surface')
       f.doc.privacyMasks.push({ id: 'hidden', floorId: 'ground', preservePublicRooms: false, polygonMm: f.doc.terrainAreas[0].polygonMm })
       const masked = buildTerrain(filterWorldForAudience(f.doc, 'player'), f.pack, f.tracker, 'blend-2d', false)
+      masked.setFluidFeatures?.(RENDER_PRESETS.high)
       expect(masked.allowFluidReflection).toBe(false)
       f.run(draw, true, true, 0, [], masked)
       f.terrain.group.visible = false

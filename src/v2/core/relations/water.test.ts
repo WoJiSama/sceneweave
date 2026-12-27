@@ -4,7 +4,7 @@ import { createBlankWorld } from '../starter-scenes.js'
 import type { PointMm, RoomV2, TerrainAreaV2, WallV2, WorldViewV2 } from '../world.js'
 import { resolveRelationsConfig } from './types.js'
 import { pointInWaterPolygon, getFluidSurfaceElevationMm } from './water-types.js'
-import { resolveWaterRelations } from './water.js'
+import { indexWaterBounds, resolveWaterRelations, waterBounds } from './water.js'
 import { resolveWaterfronts } from './waterfront.js'
 
 const rectangle = (x: number, y: number, right: number, bottom: number): PointMm[] =>
@@ -27,6 +27,29 @@ function courtyardView() {
   )
   return { doc, view: filterWorldForAudience(doc, 'gm') }
 }
+
+it('queries exact point bounds across negative cells, shared boundaries and broad sheets', () => {
+  const sheet = waterBounds(rectangle(-80000, -80000, 80000, 80000))
+  const entries = [{ id: 'sheet', bounds: sheet },
+    { id: 'left', bounds: waterBounds(rectangle(-8500, -600, -8000, 100)) },
+    { id: 'right', bounds: waterBounds(rectangle(-8000, -100, -7400, 600)) },
+    ...Array.from({ length: 5 }, (_, i) => ({ id: String(i), bounds: waterBounds(rectangle(-7700, i, -7500, i + 1)) }))]
+  const index = indexWaterBounds(entries)
+  const ids = (x: number, y: number, lookup = index) => {
+    const found: string[] = []
+    lookup.atPoint({ x, y }, entry => found.push(entry.id))
+    return found
+  }
+  expect(ids(-8000, 0)).toEqual(['left', 'right', 'sheet'])
+  expect(ids(-7600, 2)).toEqual(['right', '1', '2', 'sheet'])
+  expect(ids(-7900, 100)).toEqual(['right', 'sheet'])
+  expect(ids(80000, 80000)).toEqual(['sheet'])
+  expect(ids(80001, 80000)).toEqual([])
+  expect(ids(-8000.001, 0)).toEqual(['left', 'sheet'])
+  expect(ids(-8000.001, 0, indexWaterBounds(entries.slice(0, 3)))).toEqual(['sheet', 'left'])
+  expect(index(waterBounds(rectangle(-8200, -120, -7800, 120)))).toEqual(entries.slice(0, 3))
+  expect(index(sheet)).toEqual(entries)
+})
 
 describe('effective water topology', () => {
   it('keeps an island hole and clips overlapping source fragments without welding corner-only contacts', () => {

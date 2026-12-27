@@ -3,18 +3,24 @@ import type { A4WarmupJob } from './a4-contract.js'
 import { warmA4Programs } from './a4-warmup.js'
 import type { BuildSteps } from './build-steps.js'
 import type { StaticPropBatches } from './static-prop-batches.js'
-import { collectPrograms, compileMaterials, initializePrograms, releaseMaterial, waitForUploads, type Program } from './material-link.js'
+import { collectPrograms, compileMaterials, initializePrograms, initializeQueuedPrograms, releaseMaterial, waitForUploads, type Program } from './material-link.js'
 import { TreeShadowDepth } from './tree-shadow.js'
 import { stagePackLayers } from './pack-layers.js'
+import { sharesMirrorShadowPrograms } from './reflection.js'
 import type { ResourceTracker } from './resource-tracker.js'
 import { collectRockCustomTextures } from './rock-pbr.js'
 import { uploadRockCustomTexture } from './rock-pbr-resources.js'
+import { samplerKey } from './texture-sampler.js'
 
 interface WarmupOptions {
   pending?: THREE.Group
+  /** A new building can require programs absent from the live street. */
+  linkPending?: boolean
   upload?: boolean
   rockTrackers?: readonly ResourceTracker[]
   refraction?: boolean
+  /** A mirror can be drawn before the first live shadow map exists. */
+  reflection?: boolean
   background?: boolean
   /** The medium compositor owns fog, including for transparent surfaces. */
   spatial?: boolean
@@ -41,15 +47,123 @@ interface WarmupOptions {
 type Drawable = THREE.Mesh | THREE.Line | THREE.Points
 type Candidate = { node: Drawable; sample: boolean; compileOnly: boolean }
 
-// r187 shares a WebGLTexture for identical Source/sampler pairs. Acquire the
-// replacement's own reference before retiring the old material. Never copy a
-// driver handle or a property record between textures, renderers or contexts.
-function samplerKey(t: THREE.Texture) {
-  return [t.wrapS, t.wrapT, 'wrapR' in t ? t.wrapR : 0, t.magFilter, t.minFilter, t.anisotropy,
-    t.internalFormat, t.format, t.type, t.generateMipmaps, t.mipmapsAutoUpdate,
-    t.premultiplyAlpha, t.flipY, t.unpackAlignment, t.colorSpace].join()
+function attributeBytes(geometry: THREE.BufferGeometry) {
+  let bytes = 0
+  for (const key in geometry.attributes) bytes += geometry.attributes[key].array?.byteLength ?? 0
+  return bytes
 }
 
+function instanceBytes(node: Drawable) {
+  return node instanceof THREE.InstancedMesh ? node.instanceMatrix.array.byteLength + (node.instanceColor?.array.byteLength ?? 0) : 0
+}
+
+// A few heightfield chunks may hold more data than hundreds of props. Give
+// the scheduler a chance between large transfers without forcing a vsync.
+function* bufferBatches(nodes: Iterable<Drawable>) {
+  let batch: Drawable[] = [], bytes = 0
+  const seen = new Set<THREE.BufferGeometry>()
+  for (const node of nodes) {
+    const { geometry } = node
+    // The index buffer is not uploaded until Three actually binds a VAO.
+    const size = instanceBytes(node) + (seen.has(geometry) ? 0 : attributeBytes(geometry))
+    if (batch.length && (batch.length >= 48 || bytes + size > 2 * 1024 * 1024)) {
+      yield batch
+      batch = []
+      bytes = 0
+    }
+    seen.add(geometry)
+    batch.push(node)
+    bytes += size
+  }
+  if (batch.length) yield batch
+}
+
+// WebGLRenderer projects geometry before checking material visibility.
+// Borrow only leaves. No colour draws, target allocations or shadow refreshes.
+function submitBuffers(renderer: THREE.WebGLRenderer, scene: THREE.Scene, camera: THREE.Camera, batch: Drawable[]) {
+  const { children, matrixWorldAutoUpdate, background } = scene
+  const { autoClear, shadowMap } = renderer
+  const { autoUpdate, needsUpdate } = shadowMap
+  const hidden = new Set<THREE.Material>()
+  const restored: Drawable[] = []
+  const culled: Drawable[] = []
+  try {
+    for (const node of batch) {
+      if (!node.visible) { restored.push(node); node.visible = true }
+      if (node.frustumCulled) { culled.push(node); node.frustumCulled = false }
+      for (const m of Array.isArray(node.material) ? node.material : [node.material]) {
+        if (m.visible) { hidden.add(m); m.visible = false }
+      }
+    }
+    scene.children = batch
+    scene.background = null
+    scene.matrixWorldAutoUpdate = false
+    renderer.autoClear = shadowMap.autoUpdate = shadowMap.needsUpdate = false
+    renderer.render(scene, camera)
+  } finally {
+    for (const m of hidden) m.visible = true
+    for (const node of restored) node.visible = false
+    for (const node of culled) node.frustumCulled = true
+    scene.children = children
+    scene.background = background
+    scene.matrixWorldAutoUpdate = matrixWorldAutoUpdate
+    renderer.autoClear = autoClear
+    shadowMap.autoUpdate = autoUpdate
+    shadowMap.needsUpdate = needsUpdate
+  }
+}
+
+/** Submit the completed floor's large static attributes while building other
+ * floors. The final viewport always rechecks them through Three: unchanged
+ * buffers are resident, replacements and new versions upload normally. */
+export function earlyTerrainBuffers(renderer: THREE.WebGLRenderer, camera: THREE.Camera, enqueue: (task: () => void) => void) {
+  const queued = new WeakSet<THREE.BufferGeometry>()
+  const stage = new THREE.Scene()
+  return (tracker: ResourceTracker, root: THREE.Group) => {
+    if (tracker.isDisposed() || !(renderer instanceof THREE.WebGLRenderer)) return
+    const nodes: THREE.Mesh[] = []
+    root.traverseVisible(node => {
+      if (!(node instanceof THREE.Mesh) || Object.getPrototypeOf(node) !== THREE.Mesh.prototype ||
+        node.children.length || !node.layers.test(camera.layers)) return
+      const { geometry } = node
+      if (queued.has(geometry) || !geometry.attributes.position || attributeBytes(geometry) < 64 * 1024) return
+      for (const a of Object.values(geometry.attributes)) {
+        if (!(a instanceof THREE.BufferAttribute) || a.usage !== THREE.StaticDrawUsage) return
+      }
+      queued.add(geometry)
+      nodes.push(node)
+    })
+    for (const batch of bufferBatches(nodes)) {
+      const geometries = batch.map(node => node.geometry)
+      enqueue(() => {
+        if (tracker.isDisposed() || batch.some((node, i) => node.children.length || !node.visible || node.geometry !== geometries[i])) return
+        submitBuffers(renderer, stage, camera, batch)
+      })
+    }
+  }
+}
+
+// A single upload batch of simple leaves can follow the last link fence
+// directly. Nested draws and large instanced, indexed or attribute buffers
+// can still occupy the command queue through the next presentation.
+function smallDrawBatch(draws: readonly Drawable[]) {
+  if (draws.length > 64) return false
+  let bytes = 0, vertices = 0, calls = 0
+  for (const node of draws) {
+    if (!(node instanceof THREE.Mesh) || node.children.length || node instanceof THREE.SkinnedMesh ||
+      node instanceof THREE.BatchedMesh || node.geometry.morphAttributes.position) return false
+    const { geometry } = node
+    calls += Array.isArray(node.material) ? geometry.groups.length : 1
+    vertices += (geometry.index?.count ?? geometry.attributes.position?.count ?? Infinity) *
+      (node instanceof THREE.InstancedMesh ? node.count : 1)
+    bytes += (geometry.index?.array.byteLength ?? 0) + attributeBytes(geometry) + instanceBytes(node)
+    if (calls > 128 || vertices > 3 * 32_768 || bytes > 1024 * 1024) return false
+  }
+  return true
+}
+
+// Acquire the replacement's own reference before retiring the old material. Never copy a
+// driver handle or a property record between textures, renderers or contexts.
 function* retainMaps(renderer: THREE.WebGLRenderer, live: THREE.Scene, maps: Set<THREE.Texture>): BuildSteps<void> {
   const sources = new Map<THREE.Texture['source'], Set<string>>()
   const seen = new Set<THREE.Material>()
@@ -94,7 +208,7 @@ function* retainMaps(renderer: THREE.WebGLRenderer, live: THREE.Scene, maps: Set
  * Temporarily restrict its draw list for one synchronous draw at a time.
  */
 export function warmViewport(renderer: THREE.WebGLRenderer, scene: THREE.Scene, camera: THREE.Camera, linear: boolean,
-  { pending, upload = !pending, rockTrackers, refraction, background = !!pending, spatial = false, nearby, tools, detail, residentSources,
+  { pending, linkPending, upload = !pending, rockTrackers, refraction, reflection, background = !!pending, spatial = false, nearby, tools, detail, residentSources,
     priority, stageOptics, a4Jobs, duringLink, target: sharedTarget, programsOnly = false, owner, replacement }: WarmupOptions = {}): BuildSteps<void> {
   const lights: THREE.Light[] = []
   const candidates: Candidate[] = [], transparent: Candidate[] = [], visible: Candidate[] = []
@@ -146,10 +260,10 @@ export function warmViewport(renderer: THREE.WebGLRenderer, scene: THREE.Scene, 
     pending.updateMatrixWorld()
     pending.traverseVisible(node => collect(node))
   }
-  // Linear colour is also used by ordinary post-processing. Only a newly
-  // introduced refraction pass needs variants of the existing drawing list.
+  // The first water surface needs the existing drawing list in linear
+  // colour, including its shadowless variants for a new mirror.
   scene.traverseVisible(node => {
-    if (!pending || refraction || node instanceof THREE.Light) collect(node, false, false, false, !pending)
+    if (!pending || refraction || reflection || node instanceof THREE.Light) collect(node, false, false, false, !pending)
   })
   // A distant overview hides the detailed batches. Include their material
   // variants so zooming in never waits for the first tree/shadow shader.
@@ -168,7 +282,7 @@ export function warmViewport(renderer: THREE.WebGLRenderer, scene: THREE.Scene, 
   const ordered = [...candidates.slice(0, priorityCount), ...transparent, ...visible, ...candidates.slice(priorityCount)]
   // An array may split two materials that looked identical with ordinary
   // samplers. Optics also captures the upstream key when it wraps a shader.
-  if (!pending && upload) stagePackLayers(renderer, materials, textures)
+  if (upload) stagePackLayers(renderer, materials, textures, !!pending)
   const customTextures = new Set<THREE.Texture>()
   for (const tracker of rockTrackers ?? []) {
     for (const map of collectRockCustomTextures(tracker)) {
@@ -206,8 +320,8 @@ export function warmViewport(renderer: THREE.WebGLRenderer, scene: THREE.Scene, 
 
   function* drawBatches(): BuildSteps<void> {
     const target = linear ? sharedTarget ?? new THREE.WebGLRenderTarget(1, 1) : null
-    const previous = renderer.getRenderTarget()
-    const viewport = renderer.getViewport(new THREE.Vector4())
+    let depthTarget: THREE.WebGLRenderTarget | undefined
+    const viewport = new THREE.Vector4(), scissor = new THREE.Vector4()
     const shadows = lights.flatMap(light => light instanceof THREE.DirectionalLight && light.castShadow ? [light.shadow] : [])
     const objects: Drawable[] = []
     const compileOnly = new Set<Drawable>()
@@ -215,9 +329,12 @@ export function warmViewport(renderer: THREE.WebGLRenderer, scene: THREE.Scene, 
     const variants = new Set<string>(), materialKeys = new Map<THREE.Material, string>(), shaderKeys = new Map<string, number>()
     const uploads: Drawable[] = [], buffers = new Set<THREE.BufferGeometry>()
     const depths = new Map<string, { node: THREE.Mesh; sample: THREE.Mesh<THREE.BufferGeometry, THREE.MeshDepthMaterial> }>()
-    const prepareDepth = (spatial || priorityCount > 0) && !pending && renderer.shadowMap.enabled
+    // A floor without air, canopy or roof samples can still cast shadows.
+    // Restrict its hidden shadow renders to the distinct depth variants too.
+    const prepareDepth = (spatial || priorityCount > 0 || !!owner && !background) && !pending && renderer.shadowMap.enabled
     const a4Warmup = a4Jobs?.length ? new AbortController() : undefined
     const programs = new Set<Program>()
+    let uploadedImages = false
     try {
       let firstDraws = 0
       for (let i = 0; i < ordered.length; i++) {
@@ -227,10 +344,15 @@ export function warmViewport(renderer: THREE.WebGLRenderer, scene: THREE.Scene, 
         if (i < priorityCount) firstDraws += objects.length - count
         if (i % 256 === 255) yield
       }
-      // Pending replacement geometry reuses the live material programs.
-      let warmCount = pending && upload ? 0 : objects.length
+      // Shape-only replacements reuse the live material programs.
+      let warmCount = pending && upload && !linkPending ? 0 : objects.length
       objects.push(...uploads)
       const parallel = renderer.extensions.has('KHR_parallel_shader_compile')
+      // On a full foreground mount we can track each program directly.
+      // Give plain scenes the same bounded link batches as spatial ones.
+      const batchLinks = spatial || !!((linkPending || owner && !background) && renderer.properties && renderer.info?.programs)
+      const fenceRoom = linkPending && !parallel && renderer.properties && renderer.info?.programs &&
+        typeof (renderer.getContext() as WebGL2RenderingContext).fenceSync === 'function'
       let compiling = 0
       let failure: unknown
       function track(job: Promise<unknown>) {
@@ -239,18 +361,60 @@ export function warmViewport(renderer: THREE.WebGLRenderer, scene: THREE.Scene, 
       }
       // A texture upload can drain ANGLE's queued commands. Finish staging
       // maps before the broad link batch when the driver cannot poll links.
-      if (!programsOnly && !parallel && spatial) yield* uploadMaps()
+      if (!programsOnly && !parallel && batchLinks) yield* uploadMaps()
+      // A PCF mirror and the linear colour pass now have identical light
+      // counts, even before the first shadow map exists. A screen target
+      // still needs a linear variant, and other shadow types can change keys.
+      if (reflection && !spatial && renderer.properties && renderer.info?.programs && renderer.shadowMap.enabled) {
+        const casting = sharesMirrorShadowPrograms(renderer) ? [] : lights.filter(light => light.castShadow && (light instanceof THREE.DirectionalLight ||
+          light instanceof THREE.SpotLight || light instanceof THREE.PointLight))
+        if (casting.length || !target) {
+          const samples = objects.slice(0, warmCount).filter(node => node instanceof THREE.Mesh &&
+            !compileOnly.has(node) && !node.userData.reflectionExclude)
+          const mirror = target ?? new THREE.WebGLRenderTarget(1, 1)
+          try {
+            for (let i = 0; i < samples.length; i += 6) {
+              const { children } = scene
+              const previous = renderer.getRenderTarget()
+              const face = renderer.getActiveCubeFace?.(), mip = renderer.getActiveMipmapLevel?.()
+              try {
+                scene.children = [...lights, ...samples.slice(i, i + 6)]
+                for (const light of casting) light.castShadow = false
+                renderer.setRenderTarget(mirror)
+                collectPrograms(renderer, renderer.compile(scene, camera), programs)
+              } finally {
+                for (const light of casting) light.castShadow = true
+                scene.children = children
+                renderer.setRenderTarget(previous, face, mip)
+              }
+              yield
+            }
+          } finally { if (!target) mirror.dispose() }
+        }
+      }
       const depthSamples = shadows.length ? Array.from(depths.values(), entry => entry.sample) : []
-      if (depthSamples.length || warmCount && (parallel || background || spatial || programsOnly || firstDraws > 0)) {
+      if (depthSamples.length || warmCount && (parallel || background || batchLinks || programsOnly || firstDraws > 0)) {
         const { children } = scene
-        const groupSize = background ? 3 : spatial ? 12 : 6
-        const compile = [...objects.slice(0, firstDraws), ...depthSamples, ...objects.slice(firstDraws, warmCount), ...materialSamples]
+        const groupSize = background && !replacement ? 3 : spatial ? 12 : 6
+        // Three renders depth into a linear target, passing a null scene to
+        // renderBufferDirect. Scene fog participates in the key even when
+        // MeshDepthMaterial itself does not evaluate it.
+        const separateDepth = depthSamples.length && (scene.fog || !target) ? depthSamples.length : 0
+        const compile = separateDepth ? [...depthSamples, ...objects.slice(0, warmCount), ...materialSamples]
+          : [...objects.slice(0, firstDraws), ...depthSamples, ...objects.slice(firstDraws, warmCount), ...materialSamples]
         // Match the actual light budget, target colour space and instancing.
         // Poll without issuing the first draw (which asks for LINK_STATUS).
-        for (let start = 0; start < compile.length; start += groupSize) {
+        for (let start = 0; start < compile.length;) {
+          const depth = start < separateDepth
+          const end = Math.min(depth ? separateDepth : compile.length, start + groupSize)
+          const surface = depth && !target ? depthTarget ??= new THREE.WebGLRenderTarget(1, 1) : target
+          const fog = scene.fog
+          const previous = renderer.getRenderTarget()
+          const face = renderer.getActiveCubeFace?.(), mip = renderer.getActiveMipmapLevel?.()
           try {
-            scene.children = [...lights, ...compile.slice(start, start + groupSize)]
-            if (target) renderer.setRenderTarget(target)
+            if (depth) scene.fog = null
+            scene.children = [...lights, ...compile.slice(start, end)]
+            if (surface) renderer.setRenderTarget(surface)
             if (renderer.properties && renderer.info?.programs) {
               // compile() takes a synchronous snapshot. Cancellation just
               // drops this reference set, with no late poll of a dead context.
@@ -265,18 +429,30 @@ export function warmViewport(renderer: THREE.WebGLRenderer, scene: THREE.Scene, 
               renderer.getContext().flush()
             }
           } finally {
-            if (target) renderer.setRenderTarget(previous)
+            scene.fog = fog
             scene.children = children
+            if (surface) renderer.setRenderTarget(previous, face, mip)
           }
+          start = end
           // Keep the compile queue bounded on drivers which otherwise block
           // subsequent unrelated commands on the same WebGL context.
-          if (start + groupSize < compile.length || !parallel) {
+          if (start < compile.length || !parallel) {
             // Start another small batch within the current build slice if
             // there is room in the driver's asynchronous link queue.
-            const bounded = replacement ? false : background || !spatial || compiling >= 3
-            if (yield bounded ? 'frame' : undefined) break
+            // An added room often shares every program with the current
+            // street. Yield to the CPU budget, but don't wait a whole frame
+            // for a batch of already initialized shaders. Keep the existing
+            // backpressure for untracked links. Without KHR, one WebGL2
+            // fence covers up to nine new links, even across batches.
+            const trackedRoom = linkPending && renderer.properties && renderer.info?.programs &&
+              (programs.size === 0 || fenceRoom || parallel && programs.size < 9)
+            const bounded = !replacement && (background && !trackedRoom || !batchLinks || compiling >= 3)
+            yield bounded ? 'frame' : undefined
           }
-          if (programs.size && background && programs.size >= 9 && parallel) yield* initializePrograms(renderer, programs)
+          if (!replacement && background && programs.size >= 9) {
+            if (parallel) yield* initializePrograms(renderer, programs)
+            else if (fenceRoom) yield* initializeQueuedPrograms(renderer, programs)
+          }
           if (background && compiling) {
             while (compiling) if (yield 'frame') break
             if (failure) throw failure
@@ -290,13 +466,18 @@ export function warmViewport(renderer: THREE.WebGLRenderer, scene: THREE.Scene, 
       // Even drivers without KHR_parallel_shader_compile can link off-thread.
       // Image uploads and the first buffer allocation can otherwise drain the
       // command queue before the public scene's CPU work gets a turn.
-      if (duringLink) {
+      const stageBuffers = pendingBuffers.size > 0 && renderer instanceof THREE.WebGLRenderer
+      const foreground = stageBuffers && spatial && !replacement && !programsOnly
+      // A parallel driver can still drain pending links on a map upload.
+      // Keep that CPU head start if maps have yet to be submitted.
+      const overlap = foreground && !(parallel && (textures.size || customTextures.size))
+      if (duringLink && !overlap) {
         if (parallel && programs.size) renderer.getContext().flush()
         yield* duringLink
       }
       // These uploads do not require a linked shader. Overlap their costly
       // image decode and mip generation with the parallel compile queue.
-      if (!programsOnly && (parallel || !spatial)) yield* uploadMaps()
+      if (!programsOnly && (parallel || !batchLinks)) yield* uploadMaps()
       if (replacement && renderer instanceof THREE.WebGLRenderer) {
         yield* retainMaps(renderer, replacement, textures)
         // Contact fields are per-projection array textures. Use only spare
@@ -309,21 +490,31 @@ export function warmViewport(renderer: THREE.WebGLRenderer, scene: THREE.Scene, 
           }
         }
       }
-      if (pendingBuffers.size && renderer instanceof THREE.WebGLRenderer) {
+      if (stageBuffers) {
         // A large bufferData can synchronously drain all earlier shader and
         // texture commands. Poll the queue before allocating the first buffer.
-        if (spatial && !replacement) yield* waitForUploads(renderer)
+        if (spatial && !replacement) yield* waitForUploads(renderer, overlap ? duringLink : undefined)
+        // Uniform lookups are synchronous. With the queue already drained,
+        // finish the linked programs here. The final hidden draw fence then
+        // covers vertex uploads too, without waiting a frame between them.
+        if (foreground && programs.size) yield* initializePrograms(renderer, programs)
         yield* uploadBuffers()
       }
+      // A single fence covers replacement links, retained maps and buffers.
+      // Reading uniforms queues no further draws.
+      const replacementDrained = !!replacement && renderer instanceof THREE.WebGLRenderer
+      if (replacementDrained) yield* waitForUploads(renderer)
       while (compiling) if (yield 'frame') break
       if (failure) throw failure
-      if (programs.size) {
-        if (!parallel && replacement || spatial && !replacement && pendingBuffers.size && renderer instanceof THREE.WebGLRenderer) {
+      const linkFence = linkPending && programs.size > 0
+      if (linkFence) yield* initializeQueuedPrograms(renderer, programs)
+      else if (!foreground && programs.size) {
+        if (!replacementDrained && !parallel && (replacement || batchLinks && !spatial) ||
+          spatial && !replacement && stageBuffers) {
           yield* waitForUploads(renderer)
         }
         yield* initializePrograms(renderer, programs)
       }
-      if (replacement && renderer instanceof THREE.WebGLRenderer) yield* waitForUploads(renderer)
       if (programsOnly) return
       const draws = compileOnly.size ? objects.filter(node => !compileOnly.has(node)) : objects
       warmCount = Math.max(0, warmCount - compileOnly.size)
@@ -332,15 +523,24 @@ export function warmViewport(renderer: THREE.WebGLRenderer, scene: THREE.Scene, 
       // rest can upload on its first visible draw, avoiding a long startup
       // queue on large multi-floor worlds.
       const renderLimit = spatial ? Math.min(draws.length, background ? 128 : 64) : draws.length
+      const shortUpload = pending && linkPending && upload && !spatial && !replacement && !customTextures.size &&
+        (!uploadedImages || linkFence && fenceRoom) && renderer.info?.programs && draws.length > warmCount && smallDrawBatch(draws)
+      const lastProgram = shortUpload && renderer.info.programs?.at(-1)
       const warmShadows = new Set(shadows.length ? Array.from(depths.values(), entry => entry.node) : [])
+      const drainHiddenDraws = spatial && owner && !pending && !replacement && renderer instanceof THREE.WebGLRenderer
       // The first depth warm draw can allocate the final live shadow target.
       // Later colour draws keep sampling it without clearing or resizing it.
       let start = 0
       while (start < renderLimit) {
         const end = start < firstDraws ? start + 1 : start < warmCount
-          ? Math.min(renderLimit, warmCount, start + (spatial && !background ? 6 : 1))
+          ? Math.min(renderLimit, warmCount, start + (shortUpload || spatial && !background ? 6 : 1))
           : Math.min(renderLimit, start + 64)
-        const { children, matrixWorldAutoUpdate } = scene
+        const { children, matrixWorldAutoUpdate, background: backdrop } = scene
+        const previous = renderer.getRenderTarget()
+        const face = renderer.getActiveCubeFace?.(), mip = renderer.getActiveMipmapLevel?.()
+        const clip = !target && renderer.getScissor?.(scissor)
+        const scissorTest = clip && renderer.getScissorTest()
+        if (!target) renderer.getViewport(viewport)
         const autoClear = renderer.autoClear
         const { autoUpdate: updateShadows, needsUpdate: updateNeeded } = renderer.shadowMap
         // The batching scope hides its wall proxies as soon as the draw
@@ -358,17 +558,37 @@ export function warmViewport(renderer: THREE.WebGLRenderer, scene: THREE.Scene, 
         scene.matrixWorldAutoUpdate = false
         scene.children = [...lights, ...batch]
         try {
-          if (background) renderer.autoClear = false
+          if (!target || background) {
+            // A zero viewport does not constrain gl.clear, and a Color
+            // background forces Three to clear even with autoClear off.
+            renderer.autoClear = false
+            scene.background = null
+          }
           // A pending surface shares the live lights. A replacement viewport
           // has its own sun and can safely prepare its shadow programs too.
           if (!drawShadow) renderer.shadowMap.autoUpdate = renderer.shadowMap.needsUpdate = false
           if (sizes) for (const shadow of shadows) shadow.mapSize.set(16, 16)
-          if (target) renderer.setRenderTarget(target)
-          else renderer.setViewport(0, 0, 0, 0)
+          if (target !== previous) renderer.setRenderTarget(target)
+          if (!target) {
+            // Keep the real screen colour and tone-mapping variants. Also
+            // clip wide lines and point sprites at the viewport origin.
+            renderer.setViewport(0, 0, 0, 0)
+            if (clip) {
+              renderer.setScissor(0, 0, 0, 0)
+              renderer.setScissorTest(true)
+            }
+          }
           renderer.render(scene, camera)
         } finally {
-          if (target) renderer.setRenderTarget(previous)
-          else renderer.setViewport(viewport)
+          if (!target) {
+            renderer.setViewport(viewport)
+            if (clip) {
+              renderer.setScissor(scissor)
+              renderer.setScissorTest(scissorTest)
+            }
+          }
+          if (target !== previous) renderer.setRenderTarget(previous, face, mip)
+          scene.background = backdrop
           sizes?.forEach((size, i) => shadows[i].mapSize.copy(size))
           shadowUpdates?.forEach((update, i) => { shadows[i].needsUpdate = update })
           renderer.autoClear = autoClear
@@ -382,13 +602,19 @@ export function warmViewport(renderer: THREE.WebGLRenderer, scene: THREE.Scene, 
         start = end
         // Bound the upload backlog. A single long command queue can prevent
         // the browser compositor from presenting even an unrelated 2D frame.
-        if (upload && start > warmCount && ((start - warmCount) % 384 === 0 || start === draws.length)) {
+        if (shortUpload && start === draws.length && renderer.info.programs?.at(-1) === lastProgram) {
+          // The complete hidden draw, including its VAOs, has been submitted.
+          // Flush it without forcing another vsync for a few small buffers.
+          renderer.getContext().flush()
+          yield
+        } else if (upload && start > warmCount && (!drainHiddenDraws || start < renderLimit) &&
+          ((start - warmCount) % 384 === 0 || start === draws.length)) {
           yield* waitForUploads(renderer)
         } else yield
       }
       // Let the driver drain the hidden draws before the full-resolution
       // frame starts uploading uniforms and allocating shadow targets.
-      if (spatial && owner && !pending && !replacement && renderer instanceof THREE.WebGLRenderer) yield* waitForUploads(renderer)
+      if (drainHiddenDraws) yield* waitForUploads(renderer)
     } finally {
       a4Warmup?.abort()
       for (const { sample } of depths.values()) {
@@ -398,46 +624,13 @@ export function warmViewport(renderer: THREE.WebGLRenderer, scene: THREE.Scene, 
         else releaseMaterial(sample.material)
         if (sample instanceof THREE.InstancedMesh) sample.dispose()
       }
+      depthTarget?.dispose()
       if (target !== sharedTarget) target?.dispose()
     }
 
     function* uploadBuffers(): BuildSteps<void> {
-      // WebGLRenderer projects a visible mesh and updates its buffers before
-      // considering material visibility. Submit only leaves, with every
-      // material hidden. No draws, target allocations or shadow refreshes.
-      const list = [...pendingBuffers]
-      for (let i = 0; i < list.length; i += 48) {
-        const batch = list.slice(i, i + 48)
-        const { children, matrixWorldAutoUpdate, background } = scene
-        const { autoClear, shadowMap } = renderer
-        const { autoUpdate, needsUpdate } = shadowMap
-        const hidden = new Set<THREE.Material>()
-        const restored: Drawable[] = []
-        const culled: Drawable[] = []
-        try {
-          for (const node of batch) {
-            if (!node.visible) { restored.push(node); node.visible = true }
-            if (node.frustumCulled) { culled.push(node); node.frustumCulled = false }
-            for (const m of Array.isArray(node.material) ? node.material : [node.material]) {
-              if (m.visible) { hidden.add(m); m.visible = false }
-            }
-          }
-          scene.children = batch
-          scene.background = null
-          scene.matrixWorldAutoUpdate = false
-          renderer.autoClear = shadowMap.autoUpdate = shadowMap.needsUpdate = false
-          renderer.render(scene, camera)
-        } finally {
-          for (const m of hidden) m.visible = true
-          for (const node of restored) node.visible = false
-          for (const node of culled) node.frustumCulled = true
-          scene.children = children
-          scene.background = background
-          scene.matrixWorldAutoUpdate = matrixWorldAutoUpdate
-          renderer.autoClear = autoClear
-          shadowMap.autoUpdate = autoUpdate
-          shadowMap.needsUpdate = needsUpdate
-        }
+      for (const batch of bufferBatches(pendingBuffers)) {
+        submitBuffers(renderer, scene, camera, batch)
         yield
       }
     }
@@ -448,6 +641,13 @@ export function warmViewport(renderer: THREE.WebGLRenderer, scene: THREE.Scene, 
         yield
       }
       for (const map of textures) {
+        // A shared GPU source alone is insufficient. Each texture must own
+        // its sampler reference in this renderer, at this exact version.
+        if (!(map instanceof THREE.VideoTexture) && renderer.properties?.has?.(map)) {
+          const state = renderer.properties.get(map) as { __webglTexture?: WebGLTexture; __version?: number }
+          if (state.__webglTexture && state.__version === map.version) continue
+        }
+        uploadedImages = true
         renderer.initTexture(map)
         yield
       }
@@ -484,7 +684,7 @@ export function warmViewport(renderer: THREE.WebGLRenderer, scene: THREE.Scene, 
       // Fine facade parts only cast shadows at the closest LOD. Include their
       // depth variant without changing the opening camera's visibility or LOD.
       const newDepth = (prepareDepth || ecologyDepth && renderer.shadowMap.enabled) && node instanceof THREE.Mesh &&
-        (node.castShadow || node.userData.buildingPartLod === true) && m instanceof THREE.MeshStandardMaterial && collectDepth(node, m)
+        (node.castShadow || node.userData.buildingPartLod === true) && collectCasterDepths(node)
       if (!variants.has(key)) {
         variants.add(key)
         objects.push(node)
@@ -507,6 +707,24 @@ export function warmViewport(renderer: THREE.WebGLRenderer, scene: THREE.Scene, 
         if (upload && !sample && !buffers.has(node.geometry)) uploads.push(node)
       }
       buffers.add(node.geometry)
+    }
+
+    function collectCasterDepths(node: THREE.Mesh) {
+      const materials = node.material
+      if (!Array.isArray(materials)) return materials instanceof THREE.MeshStandardMaterial && collectDepth(node, materials)
+      // WebGLShadowMap draws each visible geometry group of a multi-material
+      // mesh. An instanced wall can need several depth keys but only one draw
+      // of the representative object. Ignore unreferenced material slots.
+      const before = depths.size
+      const seen = new Set<THREE.Material>()
+      for (const group of node.geometry.groups) {
+        if (group.materialIndex === undefined) continue
+        const m = materials[group.materialIndex]
+        if (!(m instanceof THREE.MeshStandardMaterial) || !m.visible || seen.has(m)) continue
+        seen.add(m)
+        collectDepth(node, m)
+      }
+      return depths.size > before
     }
 
     function collectDepth(node: THREE.Mesh, m: THREE.MeshStandardMaterial) {

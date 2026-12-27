@@ -4,6 +4,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { createBlankWorld } from '@sceneweave/core'
 import { DistrictActions } from './workspace/DistrictInlineBar.js'
+import { RenderQualityPopover } from './workspace/RenderQualityPopover.js'
 import {
   parsePreviewLookOverride,
   resolveDistrictCategoryAction,
@@ -52,7 +53,12 @@ describe('studio UX polish regressions', () => {
     expect(source).toContain('aria-label="3D 实时沙盘"')
     expect(source).toContain('<span className="sw-pane-label">3D 实时沙盘</span>')
     expect(source).toContain('<select className="sw-ws-story" aria-label="取景" title="取景机位"')
-    expect(source).toContain('aria-label="3D 环境动态"')
+    expect(source).toContain('<RenderQualityPopover variant="rail" profile={renderProfile} onChange={changeRenderProfile} />')
+    const quality = renderToStaticMarkup(createElement(RenderQualityPopover, {
+      variant: 'rail', profile: { preset: 'balanced' }, onChange: noop,
+    }))
+    expect(quality).toContain('aria-label="展开视口画质"')
+    expect(quality).toContain('aria-label="视口暂停动效"')
     expect(source).not.toContain('暂停入场动效')
     expect(source).not.toContain('播放入场动效')
   })

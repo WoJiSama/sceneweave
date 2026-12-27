@@ -1,11 +1,12 @@
 import * as THREE from 'three'
 import { describe, expect, it, vi } from 'vitest'
-import { createBlankWorld, filterWorldForAudience } from '@sceneweave/core'
+import { createBlankWorld, filterWorldForAudience, RENDER_PRESETS } from '@sceneweave/core'
 import { colorBuiltinMaterial } from './builtin-material-color.js'
 import { ResourceTracker } from './resource-tracker.js'
 import { sampleSurfaceNoise, surfaceNoiseTexture } from './surface-detail-textures.js'
-import { attachSurfaceDetail, isInstancedSurfaceDetailMaterial, isWorldSurfaceDetailMaterial, setSurfaceDetailFrame, setSurfaceDetailWater,
+import { attachSurfaceDetail, isInstancedSurfaceDetailMaterial, isWorldSurfaceDetailMaterial, rockFrameUniform, setSurfaceDetailFrame, setSurfaceDetailWater,
   surfaceDetailInstanceColor, surfaceWaterDetails } from './surface-detail.js'
+import { outdoorFilm } from './rain-film.js'
 import { mountSurfaceDetails } from './surface-visuals.js'
 import { createFantasyMedievalPack } from '@sceneweave/pack-fantasy-medieval'
 import type { WorldDocumentV2 } from '@sceneweave/core'
@@ -30,6 +31,39 @@ function lakeWorld(): WorldDocumentV2 {
 }
 
 describe('procedural surface detail', () => {
+  it('independently gates rocky effects and lazily restores surface grain and shoreline bindings', () => {
+    const tracker = new ResourceTracker()
+    const view = filterWorldForAudience(lakeWorld(), 'gm')
+    const draft = RENDER_PRESETS.draft
+    const frame = { quality: 'high', purpose: 'viewport', fast: false } as const
+    try {
+      setSurfaceDetailFrame(tracker, { ...frame, features: draft })
+      const waterLayer = setSurfaceDetailWater(tracker, view)
+      const material = attachSurfaceDetail(new THREE.MeshStandardMaterial(), tracker, {
+        kind: 'stone', recipe, elevationMm: 0, waterLayer,
+      })
+      const { uniforms } = thisShader(material)
+      expect(uniforms.swSurfaceNoise.value).toBeNull()
+      expect(uniforms.swShoreAtlas.value).toBeNull()
+
+      setSurfaceDetailFrame(tracker, { ...frame, features: { ...draft, detail: { ...draft.detail, rockDetail: 'full' } } })
+      expect(uniforms.swDetailFrame.value.x).toBe(0)
+      expect(rockFrameUniform(tracker).value.x).toBe(1)
+      expect(uniforms.swSurfaceNoise.value).toBeNull()
+
+      setSurfaceDetailFrame(tracker, { ...frame, features: RENDER_PRESETS.high })
+      expect(uniforms.swSurfaceNoise.value).toBeInstanceOf(THREE.DataTexture)
+      const atlas = uniforms.swShoreAtlas.value as THREE.DataTexture
+      const disposed = vi.fn()
+      atlas.addEventListener('dispose', disposed)
+      setSurfaceDetailFrame(tracker, { ...frame, features: draft })
+      expect(disposed).toHaveBeenCalledOnce()
+      expect(uniforms.swSurfaceNoise.value).toBeNull()
+      expect(uniforms.swShoreAtlas.value).toBeNull()
+      expect(rockFrameUniform(tracker).value.x).toBe(0)
+    } finally { tracker.disposeAll() }
+  })
+
   it('generates one tiling grain and cell texture and releases it with the last renderer', () => {
     for (const [x, y] of [[0, 0], [.13, .4], [.79, .93]]) {
       const sample = sampleSurfaceNoise(x, y)
@@ -212,4 +246,30 @@ describe('procedural surface detail', () => {
     tracker.disposeAll()
     pack.disposeTextures()
   })
+})
+
+it('keeps the rain shader key in sync with a late contact texture array across floors', () => {
+  const tracker = new ResourceTracker()
+  const terrain = new THREE.Group()
+  const view = filterWorldForAudience(createBlankWorld(), 'player')
+  let atlas = false
+  const source = tracker.trackMaterial(new THREE.MeshStandardMaterial())
+  source.customProgramCacheKey = () => 'ground-sky' + (atlas ? '/rock-ground' : '')
+  source.onBeforeCompile = shader => {
+    if (atlas) shader.uniforms.swRockContact = { value: null }
+  }
+  const material = attachSurfaceDetail(source, tracker, { kind: 'terrain', recipe, quality: 'balanced', elevationMm: 0 })
+  const mesh = new THREE.Mesh(tracker.trackGeometry(new THREE.PlaneGeometry()), material)
+  mesh.name = 'terrain-ground'
+  terrain.add(mesh)
+  try {
+    outdoorFilm(view, terrain, tracker)
+    const initial = material.customProgramCacheKey()
+    expect(thisShader(material).uniforms.swRockContact).toBeUndefined()
+    atlas = true
+    expect(material.customProgramCacheKey()).not.toBe(initial)
+    expect(thisShader(material).uniforms.swRockContact).toBeDefined()
+    atlas = false
+    expect(material.customProgramCacheKey()).toBe(initial)
+  } finally { tracker.disposeAll() }
 })

@@ -2,7 +2,7 @@ import * as THREE from 'three'
 import type { WorldViewV2 } from '@sceneweave/core'
 import { lightReach } from '@sceneweave/terrain'
 import { localLightSlots, type LocalLights } from './local-lights.js'
-import { applyPackLayers, packBinding } from './pack-layers.js'
+import { applyPackLayers, packBinding, packLayerKey } from './pack-layers.js'
 import type { ResourceTracker } from './resource-tracker.js'
 
 const width = 256, rows = localLightSlots
@@ -96,6 +96,8 @@ const localShader = THREE.ShaderChunk.lights_fragment_begin + /* glsl */ `
 
 export class LampShadows {
   private reach: ReturnType<typeof lightReach>
+  private planView?: WorldViewV2
+  private planReach?: ReturnType<typeof lightReach>
   private readonly keys: string[] = []
   private readonly bytes = new Float32Array(width * rows).fill(10000)
   private readonly atlas = new THREE.DataTexture(this.bytes, width, rows, THREE.RedFormat, THREE.FloatType)
@@ -103,7 +105,7 @@ export class LampShadows {
 
   readonly count = { value: 0 }
 
-  constructor(view: WorldViewV2, tracker: ResourceTracker, private readonly poolSize = 0,
+  constructor(view: WorldViewV2, tracker: ResourceTracker, private poolSize = 0,
     private readonly localLights?: LocalLights) {
     this.reach = lightReach(view)
     this.atlas.wrapS = THREE.RepeatWrapping
@@ -114,6 +116,21 @@ export class LampShadows {
   setWalls(view: WorldViewV2) {
     this.reach = lightReach(view)
     this.keys.length = 0
+  }
+
+  setPlanWalls(view?: WorldViewV2) {
+    if (view === this.planView) return
+    this.planView = view
+    this.planReach = view && lightReach(view)
+    this.keys.length = 0
+  }
+
+  /** Existing pooled material hooks use Three's light-count program key.
+   * Preserve the shader family and its atlas when the viewport budget changes. */
+  resizePool(size: number) {
+    if (this.localLights) return
+    this.poolSize = size
+    if (!size) this.count.value = 0
   }
 
   attach(root: THREE.Object3D) {
@@ -130,7 +147,7 @@ export class LampShadows {
     const key = originalKey === THREE.Material.prototype.customProgramCacheKey ? originalKey.call(m) : undefined
     const branch = this.localLights ? '-local-lamps' : this.poolSize ? '-lamp-pool' : '-lamps'
     const layers = packBinding(m, this.atlas)
-    m.customProgramCacheKey = () => (key ?? originalKey.call(m)) + branch + (layers?.slots.length ? '/array/' + layers.slots.join('/') : '')
+    m.customProgramCacheKey = () => (key ?? originalKey.call(m)) + branch + packLayerKey(layers?.slots)
     m.onBeforeCompile = (program, renderer) => {
       original.call(m, program, renderer)
       if (layers) applyPackLayers(layers, m, program)
@@ -165,7 +182,7 @@ export class LampShadows {
     const key = [x, y, radius].join('/')
     if (this.keys[i] === key) return
     this.keys[i] = key
-    const values = this.reach({ x, y }, radius, width)
+    const values = (this.planReach ?? this.reach)({ x, y }, radius, width)
     for (let j = 0; j < width; j++) this.bytes[i * width + j] = values[j] / 1000
     this.atlas.needsUpdate = true
   }

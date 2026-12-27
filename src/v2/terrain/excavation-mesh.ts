@@ -3,7 +3,7 @@ import type {
 } from '@sceneweave/core'
 import { epsilonMm, gridCell, type Cavity, type Height, type Host } from './excavation.js'
 import { stitchFacets } from './excavation-weld.js'
-import { cross, difference, mixPoint, overlaps, padBounds, type FluidRingEdge } from './fluid-geometry.js'
+import { mixPoint, overlaps, type FluidRingEdge } from './fluid-geometry.js'
 import type { GroundPatch } from './floating.js'
 
 export { normalOf as facetNormal } from './escarpment.js'
@@ -182,6 +182,16 @@ function cutTriangle(host: Host, facets: GeologyFacetV2[], original: Face, index
   }
 }
 
+function groundPair(host: Host, facets: GeologyFacetV2[], a: WorldPointMm, b: WorldPointMm, c: WorldPointMm,
+  d: WorldPointMm, center: PointMm, id?: Id) {
+  // A triangle that rises above the waterline takes the bank material.
+  // Otherwise the bed's finish extends outside the water in grid wedges.
+  const ab = host.shore ? host.shore.groundFinish(center, id, Math.max(a.elevationMm, b.elevationMm, d.elevationMm)) : id
+  const ac = host.shore ? host.shore.groundFinish(center, id, Math.max(a.elevationMm, d.elevationMm, c.elevationMm)) : id
+  emit(facets, a, b, d, 'ground', ab)
+  emit(facets, a, d, c, 'ground', ac)
+}
+
 export function appendCell(host: Host, facets: GeologyFacetV2[], col: number, row: number,
   vertex?: (index: number) => WorldPointMm) {
   const { point, heightAt, xs } = host.grid
@@ -212,13 +222,7 @@ export function appendCell(host: Host, facets: GeologyFacetV2[], col: number, ro
     const B = vertex ? vertex(i + 1) : worldPoint(b, heightAt(i + 1))
     const C = vertex ? vertex(i + xs.length) : worldPoint(c, heightAt(i + xs.length))
     const D = vertex ? vertex(i + xs.length + 1) : worldPoint(d, heightAt(i + xs.length + 1))
-    const id = host.sample.areaAt(center)?.id
-    // A triangle that rises above the waterline takes the bank material.
-    // Otherwise the bed's finish extends outside the water in grid wedges.
-    const ab = host.shore ? host.shore.groundFinish(center, id, Math.max(A.elevationMm, B.elevationMm, D.elevationMm)) : id
-    const ac = host.shore ? host.shore.groundFinish(center, id, Math.max(A.elevationMm, D.elevationMm, C.elevationMm)) : id
-    emit(facets, A, B, D, 'ground', ab)
-    emit(facets, A, D, C, 'ground', ac)
+    groundPair(host, facets, A, B, C, D, center, host.sample.areaAt(center)?.id)
     if (patch && !patch.shell) {
       const kind = patch.suspendedAt(center, (A.elevationMm + D.elevationMm) / 2) ? 'floating-rock' : 'rock'
       const a0 = worldPoint(a, heightAt(i, patch)), b0 = worldPoint(b, heightAt(i + 1, patch))
@@ -263,14 +267,59 @@ export function* tileExtents(host: Host, bounds: BoundsMm) {
 // only, before either tile splits its seams. Merged interiors never enter it.
 const bordersByHost = new WeakMap<Host, Map<number, GeologyFacetV2[]>>()
 
-export function* bakeTile(host: Host, extent: TileExtent): Generator<void, GeologyTileV2> {
+// A whole tile clear of panels, patches and cuts needs only two rows of
+// grid vertices. Keep the same diagonal, order and shoreline treatment as
+// appendCell, including partial cells along the boundary of the heightfield.
+function regularTile(host: Host, extent: TileExtent, uniformFinish: boolean): GeologyTileV2 {
+  const { x, y, endX, endY, boundsMm } = extent
+  const { grid } = host
+  const stride = grid.xs.length
+  const facets: GeologyFacetV2[] = []
+  const owner = uniformFinish ? host.sample.areaAt(boundsMm)?.id : undefined
+  const row: WorldPointMm[] = []
+  let minElevationMm = Infinity, maxElevationMm = -Infinity, castsShadow = false
+  function vertex(i: number) {
+    const p = worldPoint(grid.point(i), grid.heightAt(i))
+    minElevationMm = Math.min(minElevationMm, p.elevationMm)
+    maxElevationMm = Math.max(maxElevationMm, p.elevationMm)
+    return p
+  }
+  for (let i = x; i <= endX; i++) row.push(vertex(y * stride + i))
+  for (let j = y; j < endY; j++) {
+    let a = row[0]
+    row[0] = vertex((j + 1) * stride + x)
+    for (let i = x; i < endX; i++) {
+      const b = row[i - x + 1], c = row[i - x]
+      const d = vertex((j + 1) * stride + i + 1)
+      row[i - x + 1] = d
+      const center = uniformFinish && !host.shore ? boundsMm :
+        mixPoint(grid.point(j * stride + i), grid.point((j + 1) * stride + i + 1), .5)
+      groundPair(host, facets, a, b, c, d, center, uniformFinish ? owner : host.sample.areaAt(center)?.id)
+      if (!castsShadow && (a.elevationMm !== d.elevationMm || a.elevationMm !== b.elevationMm || a.elevationMm !== c.elevationMm)) {
+        castsShadow = steep(a, b, d) || steep(a, d, c)
+      }
+      a = b
+    }
+  }
+  return { boundsMm, facets, castsShadow, minElevationMm, maxElevationMm }
+}
+
+function steep(a: WorldPointMm, b: WorldPointMm, c: WorldPointMm) {
+  const ux = b.x - a.x, uy = b.y - a.y, vx = c.x - a.x, vy = c.y - a.y
+  const h = b.elevationMm - a.elevationMm, k = c.elevationMm - a.elevationMm
+  const dx = uy * k - h * vy, dy = h * vx - ux * k, dz = ux * vy - uy * vx
+  // A 35° slope can visibly shadow its neighbour.
+  return dx * dx + dy * dy > .4902905966 * dz * dz
+}
+
+export function* bakeTile(host: Host, extent: TileExtent, margin: BoundsMm, nearCuts: ReturnType<Host['candidates']>,
+  uniformFinish: boolean): Generator<void, GeologyTileV2> {
   const { x, y, endX, endY, boundsMm } = extent
   const facets: GeologyFacetV2[] = []
-  const margin = padBounds(boundsMm, host.grid.step)
-  const nearCuts = host.candidates(margin)
   const complex = hasRelief(host, margin, nearCuts.patches)
   const split = complex || nearCuts.cuts.length > 0 || nearCuts.patches.some(patch =>
     patch.rings.some(ring => ring.index.search(margin, () => true)))
+  if (!split && !host.patchy) return regularTile(host, extent, uniformFinish)
   // Inside the loft no part of the 2.5D grid contributes to a column.
   // Group clipping windows there, keeping a single-cell tile halo so a
   // neighbour can still be baked (or queried) entirely independently.
@@ -341,11 +390,7 @@ export function* bakeTile(host: Host, extent: TileExtent): Generator<void, Geolo
     if (castsShadow) continue
     if (kind === 'floating-rock') castsShadow = true
     if (kind !== 'ground') continue
-    const u = difference(b, a), v = difference(c, a)
-    const h = b.elevationMm - a.elevationMm, k = c.elevationMm - a.elevationMm
-    const dx = u.y * k - h * v.y, dy = h * v.x - u.x * k, dz = cross(u, v)
-    // A 35° slope can visibly shadow its neighbour.
-    castsShadow = dx * dx + dy * dy > .4902905966 * dz * dz
+    castsShadow = steep(a, b, c)
   }
   return { boundsMm, facets, castsShadow, minElevationMm, maxElevationMm }
 }

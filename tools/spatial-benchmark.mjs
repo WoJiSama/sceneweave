@@ -114,10 +114,10 @@ async function motion(page, canvas, duration, pressure = false, minimumMs = 0, r
   await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
   const gesture = await canvas.evaluateHandle(element => {
     const input = { element }
-    element.addEventListener('pointerdown', e => { input.down = e }, { once: true, capture: true })
+    element.ownerDocument.addEventListener('pointerdown', e => { input.down = e }, { once: true, capture: true })
     return input
   })
-  await page.mouse.down({ button: 'right' })
+  await page.mouse.down({ button: 'middle' })
   let result
   try {
     result = await gesture.evaluate(async ({ element, down }, { duration, pressure, minimumMs, recover }) => {
@@ -127,7 +127,7 @@ async function motion(page, canvas, duration, pressure = false, minimumMs = 0, r
       const byLevel = {}
       let arc = 0, last, previous, peak = 0, triangles = 0, drawCalls = 0, targetBytes = 0
       const initial = window.__sceneweave3dMetrics().azimuth
-      let started = 0, stableSince
+      let started = 0, stableSince, lastX = clientX, lastY = clientY
       // A failed upgrade can impose a 60 s retry delay. After CPU release
       // allow for that delay and four steps, then verify 2 s at full detail.
       const settling = () => recover && last - started < 115000 && (stableSince === undefined || last - stableSince < 2000)
@@ -159,8 +159,11 @@ async function motion(page, canvas, duration, pressure = false, minimumMs = 0, r
         }
         last = now
         previous = m.frame
+        const x = clientX + 45 * Math.sin(i / 22), y = clientY + 16 * Math.sin(i / 27)
         element.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, pointerId, pointerType, isPrimary, buttons, button: -1,
-          clientX: clientX + 45 * Math.sin(i / 22), clientY: clientY + 16 * Math.sin(i / 27) }))
+          clientX: x, clientY: y, movementX: Math.round(x) - Math.round(lastX), movementY: Math.round(y) - Math.round(lastY) }))
+        lastX = x
+        lastY = y
         // A deterministic main-thread load verifies adaptation only. Never call it a low-end GPU measurement.
         if (pressure) {
           const stop = performance.now() + 31
@@ -178,7 +181,7 @@ async function motion(page, canvas, duration, pressure = false, minimumMs = 0, r
         geometries: m.geometries, buffer: [element.width, element.height], performance: m.effects.performance }
     }, { duration, pressure, minimumMs, recover })
   } finally {
-    await page.mouse.up({ button: 'right' })
+    await page.mouse.up({ button: 'middle' })
     await gesture.dispose()
   }
   const { deltas, ...data } = result
@@ -373,6 +376,9 @@ async function measure(browser, url, buffer, index) {
     if (msg.type() === 'error' || /GL_INVALID|WebGLProgram.*error|Shader Error|feedback loop|warning X\d+/i.test(msg.text())) errors.push(msg.text())
   })
   page.setDefaultTimeout(90000)
+  await page.addInitScript(() => localStorage.setItem('sceneweave-v2-render-profile', JSON.stringify({
+    preset: 'high', adaptiveFallback: true,
+  })))
   await page.goto(url)
   const file = page.locator('input[type=file][accept*=".zip"]')
   const start = performance.now()
@@ -390,6 +396,7 @@ async function measure(browser, url, buffer, index) {
   assert.equal(initial.worldFloors, 2)
   assert.equal(initial.propCount, 500)
   assert.equal(initial.effects.performance.automatic, true)
+  assert.equal(initial.effects.preset, 'high')
   const renderer = await canvas.evaluate(canvas => {
     const gl = canvas.getContext('webgl2')
     const debug = gl.getExtension('WEBGL_debug_renderer_info')
@@ -399,7 +406,7 @@ async function measure(browser, url, buffer, index) {
     const levels = await compareTiers(page, canvas)
     await page.close()
     assert.deepEqual(errors, [])
-    return { renderer, planMs, worldMs, startup: initial.effects.performance.startup, levels }
+    return { renderer, planMs, worldMs, startup: initial.effects.performance.startup, initialEffects: initial.effects, levels }
   }
   const poses = []
   for (let i = 0; i < 3; i++) {
@@ -475,7 +482,8 @@ async function measure(browser, url, buffer, index) {
   }
   await page.close()
   assert.deepEqual(errors, [])
-  return { renderer, planMs, worldMs, setupMs: round(initial.effects.performance.setupMs), poses, pressure, recovery, changes, returns, release }
+  return { renderer, planMs, worldMs, setupMs: round(initial.effects.performance.setupMs), initialEffects: initial.effects,
+    poses, pressure, recovery, changes, returns, release }
 }
 
 await access(new URL(outDir + '/index.html', root))

@@ -227,6 +227,8 @@ export interface PackRenderRecipe {
 
 export interface ThemePack3D<TThree = unknown, TObject = unknown, TTexture = unknown> {
   readonly renderRecipe?: PackRenderRecipe
+  /** Optional, stateless decoder for pack-owned surface files. A pack can keep its own loader. */
+  setSurfaceTextureLoader?(load: (three: TThree, url: string) => TTexture): void
   readonly id: string
   readonly name: string
   readonly description: string

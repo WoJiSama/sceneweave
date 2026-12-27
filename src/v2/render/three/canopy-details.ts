@@ -191,7 +191,9 @@ export class CanopyDetails {
   }
 
   update(frame: EffectFrame, input: CanopyFrameInput) {
-    if (frame.purpose === 'export') return this.reset()
+    if (frame.purpose === 'export' || frame.features?.clay
+      || (frame.purpose === 'viewport' && frame.features?.detail.treeOverview !== undefined
+        && frame.features.detail.treeOverview !== 'standard')) return this.reset()
     if (this.input?.view !== input.view || this.input.props !== input.props || this.input.batches !== input.batches
       || !this.sameSiblings(input.siblings)) this.register(input)
     if (!this.cells.size) return

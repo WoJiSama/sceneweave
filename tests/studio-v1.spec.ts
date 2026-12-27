@@ -575,6 +575,7 @@ test('switches creation themes and 3D quality, and docks the editor drawer on mo
     return match ? [match[1] ?? match[2]] : []
   })
   const requestedThree = () => [...scripts].some(path => /\/(?:render-three-|three\.module[.-]|three\.js$|v2\/render\/three\/)/.test(path))
+  await page.addInitScript(() => localStorage.setItem('sceneweave-v2-render-profile', JSON.stringify({ preset: 'high', adaptiveFallback: false })))
   await page.goto('./')
   const canvas2D = page.locator('.sw-canvas2d')
 

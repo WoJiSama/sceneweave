@@ -9,6 +9,12 @@ interface LabelFloor {
   terrainProvider?: TerrainProviderV2
 }
 
+interface ScreenLabel {
+  entry: MapLabelEntry
+  floor?: LabelFloor
+  measured?: { text: string; width: number }
+}
+
 function behindWall(view: WorldViewV2, eye: Vector3, point: Vector3) {
   const dx = eye.x - point.x, dz = eye.z - point.z
   for (const wall of view.walls) {
@@ -25,8 +31,7 @@ function behindWall(view: WorldViewV2, eye: Vector3, point: Vector3) {
 }
 
 /** Project the actual roof deck for a frontage. Interior names stay below the deck. */
-export function visibleLabelPoint(view: WorldViewV2, entry: MapLabelEntry, eye: Vector3, mode: RoofMode,
-  shelter?: RoofShelter, terrain?: TerrainProviderV2) {
+function labelPoint(point: Vector3, entry: MapLabelEntry, mode: RoofMode, shelter?: RoofShelter, terrain?: TerrainProviderV2) {
   const x = entry.positionMm.x / 1000, z = entry.positionMm.y / 1000
   let y = entry.elevationMm / 1000
   if (entry.kind !== 'room' && terrain) {
@@ -34,15 +39,22 @@ export function visibleLabelPoint(view: WorldViewV2, entry: MapLabelEntry, eye: 
       ? terrain.getGroundHeightAt(x, z, entry.spaceId) : terrain.getHeightAt(x, z)
     y = Math.max(y, ground)
   }
-  if (mode === 'exterior' && shelter) {
-    if (entry.kind === 'room' && entry.address) {
-      const top = shelter.maxHeight + 1
-      if (y < top) y = top + (y - top) * shelter.exposedFraction(x, top, z, x, y, z)
-    }
-    if (shelter.exposedFraction(eye.x, eye.y, eye.z, x, y + .12, z) < 1) return
+  if (mode === 'exterior' && shelter && entry.kind === 'room' && entry.address) {
+    const top = shelter.maxHeight + 1
+    if (y < top) y = top + (y - top) * shelter.exposedFraction(x, top, z, x, y, z)
   }
-  const point = new Vector3(x, y + .12, z)
-  if (point.y >= eye.y || behindWall(view, eye, point)) return
+  return point.set(x, y + .12, z)
+}
+
+function obscured(view: WorldViewV2, eye: Vector3, point: Vector3, mode: RoofMode, shelter?: RoofShelter) {
+  return (mode === 'exterior' && shelter && shelter.exposedFraction(eye.x, eye.y, eye.z, point.x, point.y, point.z) < 1)
+    || behindWall(view, eye, point)
+}
+
+export function visibleLabelPoint(view: WorldViewV2, entry: MapLabelEntry, eye: Vector3, mode: RoofMode,
+  shelter?: RoofShelter, terrain?: TerrainProviderV2) {
+  const point = labelPoint(new Vector3(), entry, mode, shelter, terrain)
+  if (point.y >= eye.y || obscured(view, eye, point, mode, shelter)) return
   return point
 }
 
@@ -53,20 +65,28 @@ export class MapLabelLayer3D {
   private projection = new Matrix4()
   private roof?: RoofMode
   private shelter?: RoofShelter
+  private terrain?: TerrainProviderV2
   private query?: SpatialQueryV2
   private siblings?: readonly LabelFloor[]
-  private entries: { entry: MapLabelEntry; floor?: LabelFloor }[] = []
+  private entries: ScreenLabel[] = []
+  private blank = false
+  private readonly point = new Vector3()
+  private readonly projected = new Vector3()
   private width = 0
   private height = 0
 
   constructor(private canvas: HTMLCanvasElement, private mode: MapLabelMode) {}
 
   clear() {
-    this.canvas.getContext('2d')?.clearRect(0, 0, this.canvas.width, this.canvas.height)
+    if (!this.blank) {
+      this.canvas.getContext('2d')?.clearRect(0, 0, this.canvas.width, this.canvas.height)
+      this.blank = true
+    }
     this.view = undefined
     this.query = this.siblings = undefined
     this.shelter = undefined
-    this.entries = []
+    this.terrain = undefined
+    this.entries.length = 0
   }
 
   draw(view: WorldViewV2, camera: PerspectiveCamera, width: number, height: number, roof: RoofMode,
@@ -74,7 +94,8 @@ export class MapLabelLayer3D {
     if (width <= 0 || height <= 0 || this.mode === 'none') return
     const unchanged = this.view === view && this.query === query && this.siblings === siblings
     if (unchanged && this.width === width && this.height === height && this.roof === roof
-      && this.shelter === shelter && this.cameraMatrix.equals(camera.matrixWorld) && this.projection.equals(camera.projectionMatrix)) return
+      && this.shelter === shelter && this.terrain === terrain && this.cameraMatrix.equals(camera.matrixWorld)
+      && this.projection.equals(camera.projectionMatrix)) return
     if (!unchanged) {
       this.view = view
       this.query = query
@@ -90,35 +111,42 @@ export class MapLabelLayer3D {
     }
     this.roof = roof
     this.shelter = shelter
+    this.terrain = terrain
     this.cameraMatrix.copy(camera.matrixWorld)
     this.projection.copy(camera.projectionMatrix)
-    const ctx = this.canvas.getContext('2d')
-    if (!ctx) return
     const ratio = Math.min(2, this.canvas.ownerDocument.defaultView?.devicePixelRatio ?? 1)
     if (this.width !== width || this.height !== height) {
       this.width = width
       this.height = height
       this.canvas.width = Math.round(width * ratio)
       this.canvas.height = Math.round(height * ratio)
+      this.blank = true
     }
+    const { point, projected: pos } = this
+    const candidates = this.entries.length && camera.getWorldDirection(pos).y <= -.38
+    if (this.blank && !candidates) return
+    const ctx = this.canvas.getContext('2d')
+    if (!ctx) return
     ctx.setTransform(ratio, 0, 0, ratio, 0, 0)
-    ctx.clearRect(0, 0, width, height)
-    if (camera.getWorldDirection(new Vector3()).y > -.38) return
+    if (!this.blank) {
+      ctx.clearRect(0, 0, width, height)
+      this.blank = true
+    }
+    if (!candidates) return
     const visibleStreets = new Set<string>()
     const boxes: { x: number; y: number; w: number }[] = []
     const focalLength = height * camera.projectionMatrix.elements[5] / 2
     ctx.textAlign = 'center'
     ctx.textBaseline = 'middle'
     const eye = query && worldPointMm(camera.position)
-    const pos = new Vector3()
-    for (const { entry, floor } of this.entries) {
+    for (const label of this.entries) {
+      const { entry, floor } = label
       const room = entry.kind === 'room'
       if (this.mode === 'auto' && room && !entry.name && !entry.landmark
         && entry.spanMm * focalLength < (camera.position.y - entry.elevationMm / 1000) * 48000) continue
-      const point = floor
-        ? visibleLabelPoint(floor.view, entry, camera.position, roof, floor.architecture.roofShelter, floor.terrainProvider)
-        : visibleLabelPoint(view, entry, camera.position, roof, shelter, terrain)
-      if (!point) continue
+      const cover = floor ? floor.architecture.roofShelter : shelter
+      labelPoint(point, entry, roof, cover, floor ? floor.terrainProvider : terrain)
+      if (point.y >= camera.position.y) continue
       const span = entry.spanMm / 1000 * focalLength / point.distanceTo(camera.position)
       if (this.mode === 'auto' && room && !entry.landmark && span < (entry.name ? 15 : 50)) continue
       pos.copy(point).project(camera)
@@ -128,15 +156,18 @@ export class MapLabelLayer3D {
       const text = entry.name && entry.address && (entry.landmark || this.mode === 'full')
         ? entry.name + ' · ' + entry.address : entry.name || (short ? entry.number : entry.address)
       ctx.font = '600 ' + (entry.landmark ? 14 : entry.name ? 12 : 11) + 'px system-ui, sans-serif'
-      const w = Math.min(224, ctx.measureText(text).width + 14)
+      if (label.measured?.text !== text) label.measured = { text, width: Math.min(224, ctx.measureText(text).width + 14) }
+      const w = label.measured.width
       if (x < w / 2 || x > width - w / 2 || y < 12 || y > height - 12 ||
         boxes.some(box => Math.abs(box.y - y) < 25 && Math.abs(box.x - x) < (box.w + w) / 2 + 5)) continue
       // Only trace labels that could claim space on screen. Never label through
       // a solid cliff, an upper deck, or another floor's opaque privacy volume.
+      if (obscured(floor?.view ?? view, camera.position, point, roof, cover)) continue
       if (query && eye && query.traceSegment(eye, worldPointMm(point), 'sight', { ignoreRoofs: roof !== 'exterior' })) continue
       boxes.push({ x, y, w })
       if (entry.kind === 'path') visibleStreets.add(entry.id)
       const paper = room && !entry.landmark
+      this.blank = false
       ctx.beginPath()
       ctx.roundRect(x - w / 2, y - 10.5, w, 21, room ? 5 : 11)
       ctx.fillStyle = paper ? '#fff4d9' : room ? '#74341e' : '#193e3c'

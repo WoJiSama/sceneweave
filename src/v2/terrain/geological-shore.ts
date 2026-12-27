@@ -1,5 +1,7 @@
 import { createGroundSamplerMm, type WorldViewV2 } from '@sceneweave/core'
-import { createFluidField } from './fluid.js'
+import { geologicalShores, getFluidSurfaceElevationMm } from './fluid.js'
+import { bankResponses } from './fluid-bank.js'
+import { hasNonZeroHeightfield } from './heightfield.js'
 import { clamp01, difference, mix, segmentBounds, spatialIndex } from './fluid-geometry.js'
 
 type GroundSampler = ReturnType<typeof createGroundSamplerMm>
@@ -10,13 +12,16 @@ type GroundSampler = ReturnType<typeof createGroundSamplerMm>
 export function gradeGeologicalShore(view: WorldViewV2, sample: GroundSampler) {
   const terrainAreas = view.terrainAreas.filter(area => area.kind !== 'water')
   if (terrainAreas.length === view.terrainAreas.length) return
-  const { areas, profile } = createFluidField(view)
-  const shores = areas.flatMap(area => {
-    const body = profile(area)
-    if (!body || body.settings.liquid !== 'water') return []
-    return body.boundaries.filter(segment => segment.visible)
-      .map(segment => ({ segment, area, level: body.surfaceElevationMm }))
-  })
+  // Without positive depth and a potentially soft bank, shoreGrade below
+  // is identically zero. Mixed shores still need every visible boundary.
+  const sculpted = hasNonZeroHeightfield(view.floor.heightfield)
+  if (!view.terrainAreas.some(area => {
+    if (area.kind !== 'water' || (area.fluid?.liquid ?? 'water') !== 'water' ||
+        getFluidSurfaceElevationMm(view, area, sculpted) <= area.elevationMm) return false
+    const bank = area.fluid?.bank ?? 'auto'
+    return area.fluid?.bankOverrides?.length || bank === 'auto' || bank !== 'open' && !bankResponses[bank].hard
+  })) return
+  const shores = geologicalShores(view)
   if (!shores.some(({ segment }) => segment.kind === 'shore' && !segment.hard)) return
   const dry = createGroundSamplerMm({ ...view, terrainAreas, derivedRelations: undefined })
   const index = spatialIndex(shores, ({ segment }) => segmentBounds(segment.startMm, segment.endMm))

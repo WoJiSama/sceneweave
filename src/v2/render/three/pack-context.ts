@@ -1,11 +1,15 @@
 import type * as THREE from 'three'
 import type { AudienceSceneV2, CameraViewpointV2, FloorCompositionV2, ThemePack3D } from '@sceneweave/core'
+import { loadSurfaceTexture } from './surface-image.js'
 
 type ThemePack3DInstance = ThemePack3D<typeof THREE, THREE.Object3D, THREE.Texture>
 
 export interface ThemePackLoadOptions {
   packs?: ReadonlyMap<string, ThemePack3DInstance>
   visualRevision?: number
+  /** Navigation is available before the full editing and capture scene.
+   * Read moved at handoff to avoid resetting a user's camera. */
+  onOverview?: (navigation: { readonly moved: boolean }) => void
   /** Player- and layer-filtered portal inputs for the same project in either audience. */
   publicScene?: AudienceSceneV2 & { readonly audience: 'player' }
   spatial?: {
@@ -19,8 +23,23 @@ export interface ThemePackLoadOptions {
 
 export type PackResolver = (packId?: string) => ThemePack3DInstance
 
+const configured = new WeakSet<ThemePack3DInstance>()
+function configure(pack: ThemePack3DInstance) {
+  // The loader captures no view, renderer or export state. Each theme
+  // continues to own its texture cache, even when shared across engines.
+  if (pack.setSurfaceTextureLoader && !configured.has(pack)) {
+    pack.setSurfaceTextureLoader(loadSurfaceTexture)
+    configured.add(pack)
+  }
+  return pack
+}
+
 export function makePackResolver(pack: ThemePack3DInstance, packs?: ReadonlyMap<string, ThemePack3DInstance>): PackResolver {
-  return packId => (packId ? packs?.get(packId) : undefined) ?? pack
+  configure(pack)
+  return packId => {
+    const other = packId ? packs?.get(packId) : undefined
+    return other && other !== pack ? configure(other) : pack
+  }
 }
 
 const packInstanceIds = new WeakMap<object, number>()

@@ -8,7 +8,7 @@ import { attachRockSurface } from './rock-surface.js'
 import { rockNormalSteps } from './rock-normals.js'
 import { attachSurfaceDetail, nativePathShading, setSurfaceDetailSettings, setSurfaceDetailWater } from './surface-detail.js'
 import type { ResourceTracker } from './resource-tracker.js'
-import type { MaterialCategory, SurfaceDetailKind, resolveVisuals, WorldViewV2 } from '@sceneweave/core'
+import type { MaterialCategory, SurfaceDetailKind, resolveVisuals, WallStyleKind, WorldViewV2 } from '@sceneweave/core'
 import type { rainField } from '@sceneweave/terrain'
 import type { TerrainScene } from './terrain.js'
 
@@ -21,10 +21,14 @@ interface SurfaceVisualOptions {
   quality?: ThreeQuality
 }
 
-function categorySurface(category?: MaterialCategory): SurfaceDetailKind {
+export function categorySurface(category?: MaterialCategory): SurfaceDetailKind {
   if (category === 'wood-floor' || category === 'bridge-timber') return 'wood'
   if (category === 'stone-floor' || category === 'basalt-floor' || category === 'path-cobble' || category === 'path-gravel') return 'stone'
   return 'terrain'
+}
+
+export function wallSurface(style: WallStyleKind): SurfaceDetailKind {
+  return style === 'timber-cabin' ? 'wood' : style === 'ruins-stone' ? 'stone' : 'wall'
 }
 
 export function mountSurfaceDetails(...args: Parameters<typeof mountSurfaceDetailSteps>) {
@@ -84,7 +88,7 @@ function* mountSurfaceDetailSteps(root: THREE.Object3D, view: WorldViewV2, track
     if (/wood|shutter|door-leaf|timber|trim|beam|plank|post/i.test(node.name)) kind = 'wood'
     else if (/roof|tile|flashing/i.test(node.name)) kind = 'roof'
     else if (/stone|masonry|chimney|foundation|pier|cobble/i.test(node.name)) kind = 'stone'
-    else if (wall) kind = wall.style === 'timber-cabin' ? 'wood' : wall.style === 'ruins-stone' ? 'stone' : 'wall'
+    else if (wall) kind = wallSurface(wall.style)
     else if (area || path) kind = categorySurface(area?.material ?? path?.material)
     else if (room && node.name === 'room-floor') kind = categorySurface(room.floorMaterial)
     else if (node.userData.naturalSurface || /terrain-ground|landscape|road-ribbon/.test(node.name)) kind = 'terrain'

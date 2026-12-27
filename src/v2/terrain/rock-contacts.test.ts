@@ -2,11 +2,12 @@ import { readFileSync } from 'node:fs'
 import { strFromU8, unzipSync } from 'fflate'
 import { describe, expect, it } from 'vitest'
 import {
-  createBlankWorld, filterSceneForAudience, filterWorldForAudience, parseWorldBlueprint, WorldStore,
+  createBlankWorld, filterSceneForAudience, filterWorldForAudience, parseWorldBlueprint, pointInPolygonMm, WorldStore,
   type TerrainAreaV2, type WorldViewV2,
 } from '@sceneweave/core'
 import { compileGeology, geologyForView } from './geology.js'
 import { encodeHeightfieldRle } from './heightfield.js'
+import { contactFootprint, contactRaster, perimeterDistance, segmentDistance } from './rock-contact-raster.js'
 import { compileRockContacts, type RockContactFieldV3 } from './rock-contacts.js'
 import { compileRockMassPlan } from './rock-mass.js'
 import type { RockMassPlanV3 } from './rock-mass-types.js'
@@ -47,6 +48,43 @@ function pixel(field: RockContactFieldV3, x: number, y: number) {
 }
 
 describe('elevation-conditioned geological contact', () => {
+  it('keeps exact perimeter distances within the requested reach, including oblique and repeated edges', () => {
+    const polygon = [p(-455,201), p(1000,400), p(1000,400), p(4050,12), p(1600,1400), p(2,1800)]
+    for (const x of [-2000, 0, 1000, 2600, 4400]) for (const y of [-300, 400, 800, 1900]) {
+      const q = p(x,y)
+      const nearest = Math.min(...polygon.map((a, i) => segmentDistance(q, a, polygon[(i+1) % polygon.length])))
+      expect(perimeterDistance(q, polygon)).toBe(nearest)
+      expect(perimeterDistance(q, polygon, 400)).toBe(Math.min(nearest, 400))
+    }
+  })
+
+  it('matches a full polygon scan around narrow bays, shared rows and boundary vertices in both windings', () => {
+    const ring = [p(-800,50), p(-500,-300), p(100,-350), p(250,-350), p(250,-350), p(580,300),
+      p(580,400), p(150,400), p(150,50), p(50,50), p(50,550), p(-500,400)]
+    for (const polygon of [ring, ring.toReversed()]) {
+      const probe = contactFootprint(polygon, 140)
+      for (const y of [-750, -350, -300, -175, 50, 51, 300, 400, 550, 750, 50]) {
+        for (const x of [-1000, -800, -500, -400, 0, 50, 100, 150, 250, 495, 580, 680, 1100]) {
+          const q = p(x,y)
+          const expected = pointInPolygonMm(q, polygon) ? 0 : perimeterDistance(q, polygon, 140)
+          expect(probe(q)).toBe(expected)
+        }
+      }
+    }
+  })
+
+  it('rejects only toe deposits that cannot beat the current complete interval', () => {
+    const raster = contactRaster(view(), { maxDimension: 8 }, () => false)!
+    const q = p(0,0)
+    raster.deposit(0, q, 1200, 0, .5)
+    expect(raster.toeProximity(0, 0, .5)).toBe(0)
+    expect(raster.toeProximity(0, 100, .5)).toBe(0)
+    expect(raster.toeProximity(0, 100, 1)).toBeGreaterThan(0)
+    raster.deposit(0, q, 3400, 100, 1)
+    raster.deposit(0, q, 7900, 2000, 1)
+    expect(raster.finish()?.toeRangeMm.minMm).toBe(3400)
+  })
+
   it.each([0,3000])('traces the cliff foot, including a %i mm overhang above a lower bench', overhang => {
     const v = ridge(overhang), atlas = compileRockContacts(v)!
     expect(atlas.layerOrder).toEqual(['toe','pigment','moisture','shelter'])
@@ -66,6 +104,10 @@ describe('elevation-conditioned geological contact', () => {
       rleMm: encodeHeightfieldRle(Array.from({ length: cols * rows }, (_, i) =>
         Math.max(0, Math.min(6000, 600 * (i % cols - Math.floor(i / cols)))))) } }
     const field = compileRockContacts(v)!
+    // A wrapped geology has no fast host and uses full excavated intervals.
+    const reference = compileRockContacts(v, undefined, { ...geologyForView(v) })!
+    expect(field.signature).toBe(reference.signature)
+    expect(field.pixels.every((byte, i) => byte === reference.pixels[i])).toBe(true)
     expect(pixel(field, 9875, 10125).t[2]).toBeGreaterThan(220)
     expect(pixel(field, 9125, 10125).t[2]).toBeGreaterThan(0)
     expect(pixel(field, 6125, 10125).t[3]).toBe(0)
@@ -167,6 +209,14 @@ describe('elevation-conditioned geological contact', () => {
     expect(pixel(field,12000,5000).wetAt(0)).toBeGreaterThan(160)
     expect(pixel(field,12000,5000).wetAt(2000)).toBe(0)
     expect(pixel(field,8000,5000).wet[3]).toBe(0)
+    const dome = v.enclosures[0]
+    const at = (baseElevationMm: number) => compileRockContacts({ ...v, enclosures: [{ ...dome, baseElevationMm }] })!
+    const open = compileRockContacts({ ...v, enclosures: [] })!
+    expect(at(-5851).signature).toBe(open.signature)
+    expect(at(851).signature).toBe(open.signature)
+    // A chamber away from the exact waterline can still intersect its wet band.
+    expect(pixel(at(-5700),8000,5000).wet[3]).toBe(0)
+    expect(pixel(at(849),8000,5000).wet[3]).toBe(0)
   })
 
   it('filters masked, hidden-layer, private and cross-floor sources before any proximity expansion', () => {

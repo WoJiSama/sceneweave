@@ -248,4 +248,4 @@ export type {
   UnpinEntityRef,
   WallAutoRelationsPatch,
 } from './commands.js'
-export { createGroundSamplerMm } from './ground.js'
+export { createGroundSamplerMm, freezeGroundPolygons } from './ground.js'

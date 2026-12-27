@@ -2,6 +2,8 @@ import * as THREE from 'three'
 import type { RockLithology } from '@sceneweave/terrain'
 import type { ResourceTracker } from './resource-tracker.js'
 import { awaitRockPreparations, registerRockPreparation, waitWithAbort } from './rock-pbr-resources.js'
+import type { WorldViewV2 } from '@sceneweave/core'
+import { ResourceTracker as RockResourceTracker } from './resource-tracker.js'
 import type { RockPbrLease, RockPbrManifest, RockPbrManifestEntry, RockPbrUniformBundle } from './rock-pbr-types.js'
 
 export const ROCK_PBR_ASSET_BASE = 'assets/materials/rock/'
@@ -331,6 +333,53 @@ function shareMaps(tracker: ResourceTracker, maps: RockMaps) {
   for (const texture of Object.values(maps)) tracker.trackSharedTexture(texture)
 }
 
+interface DetailPbr {
+  owner?: ResourceTracker
+  readonly refresh: Set<() => void>
+}
+const detailPbr = new WeakMap<ResourceTracker, Map<WorldViewV2, DetailPbr>>()
+const detailTextureOwners = new WeakMap<ResourceTracker, Set<ResourceTracker>>()
+
+export function trackRockDetailTextures(tracker: ResourceTracker, owner: ResourceTracker) {
+  let owners = detailTextureOwners.get(tracker)
+  if (!owners) detailTextureOwners.set(tracker, owners = new Set())
+  const active = owners
+  active.add(owner)
+  owner.onDispose(() => active.delete(owner))
+}
+
+export function manageRockPbr(view: WorldViewV2, tracker: ResourceTracker) {
+  let floors = detailPbr.get(tracker)
+  if (!floors) detailPbr.set(tracker, floors = new Map())
+  if (floors.has(view)) return
+  const state: DetailPbr = { refresh: new Set() }
+  floors.set(view, state)
+  tracker.onDispose(() => {
+    state.owner?.disposeAll()
+    state.refresh.clear()
+    floors.delete(view)
+  })
+}
+
+export function setManagedRockPbr(view: WorldViewV2, tracker: ResourceTracker, enabled: boolean) {
+  const state = detailPbr.get(tracker)?.get(view)
+  if (!state || tracker.isDisposed() || enabled === !!state.owner) return
+  state.owner?.disposeAll()
+  state.owner = enabled ? new RockResourceTracker() : undefined
+  if (state.owner) trackRockDetailTextures(tracker, state.owner)
+  for (const refresh of state.refresh) refresh()
+}
+
+export function rockPbrSource(view: WorldViewV2, tracker: ResourceTracker, refresh: () => void) {
+  const state = detailPbr.get(tracker)?.get(view)
+  state?.refresh.add(refresh)
+  return () => state ? state.owner : tracker
+}
+
+export function unregisterRockCustomTexture(tracker: ResourceTracker, texture: THREE.Texture) {
+  owners.get(tracker)?.custom.delete(texture)
+}
+
 export function registerRockCustomTexture(tracker: ResourceTracker, texture: THREE.Texture, gpuBytes?: number): void {
   if (!tracker.isDisposed() && !tracker.staticScene) {
     texture.userData.rockPbrRuntime = true
@@ -339,8 +388,10 @@ export function registerRockCustomTexture(tracker: ResourceTracker, texture: THR
 }
 
 function collect(tracker: ResourceTracker, visit: (texture: THREE.Texture, bytes?: number) => void) {
+  if (tracker.isDisposed() || tracker.staticScene) return
+  for (const child of detailTextureOwners.get(tracker) ?? []) collect(child, visit)
   const owner = owners.get(tracker)
-  if (!owner || tracker.isDisposed() || tracker.staticScene) return
+  if (!owner) return
   for (const [texture, bytes] of owner.custom) visit(texture, bytes)
   for (const { uniforms } of owner.leases.values()) {
     visit(uniforms.swRockAlbedo.value)

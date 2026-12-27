@@ -18,7 +18,7 @@ const all = ['sky-island', 'atlantis', 'cliff-fortress', 'canyon-city']
 const keys = process.argv.slice(2).filter(k => !k.startsWith('--'))
 assert(keys.every(k => all.includes(k)))
 assert(['auto', 'vulkan', 'd3d11', 'metal', 'gl'].includes(gpu))
-assert(['auto', 'high', 'balanced'].includes(quality))
+assert(['auto', 'high', 'balanced', 'draft', 'clay'].includes(quality))
 assert(Number.isInteger(frames) && frames >= 30 && frames <= 3600)
 assert(Number.isInteger(samples) && samples >= 1 && samples <= 20)
 await mkdir(output, { recursive: true })
@@ -33,7 +33,9 @@ async function measure(browser, base, key) {
   })
   try {
     await page.addInitScript(level => {
-      localStorage.setItem('sceneweave-v2-three-quality', level)
+      localStorage.setItem('sceneweave-v2-render-profile', JSON.stringify({
+        preset: level === 'auto' ? 'high' : level, adaptiveFallback: level === 'auto',
+      }))
       const marks = window.bench = { longTasks: [] }
       // DOM event to the first presented ready canvas. Excludes Playwright actionability waits.
       window.addEventListener('click', event => {
@@ -89,27 +91,31 @@ async function measure(browser, base, key) {
       }
       if (i === poses.length) break
       await page.waitForTimeout(650)
-      const rows = await page.evaluate(async frames => {
+      const rows = await page.evaluate(async ({ frames, staticProfile }) => {
         const list = []
         let last, previous
         while (list.length < frames) {
           const now = await new Promise(resolve => requestAnimationFrame(resolve))
           const m = window.__sceneweave3dMetrics()
-          if (previous === m.frame) {
+          const presented = previous !== m.frame
+          if (!presented && !staticProfile) {
             if (now - last > 5000) throw Error('Viewport stopped presenting')
             continue
           }
-          const { passes, performance: budget } = m.effects
+          const { passes, preset, features, directForward, shadowBytes, pendingResources, profileTiming,
+            transmissionAllowed, performance: budget } = m.effects
           if (last !== undefined) list.push({ frameMs: now - last, level: budget.level, drawCalls: m.drawCalls,
             triangles: m.triangles, textures: m.textures, geometries: m.geometries, targetBytes: m.effects.targetBytes,
-            passes, refining: !!m.refining })
+            preset, features, directForward, shadowBytes, pendingResources, profileTiming, transmissionAllowed,
+            installations: budget.installations, passes, presented, refining: !!m.refining })
           last = now
           previous = m.frame
         }
         return list
-      }, frames)
+      }, { frames, staticProfile: quality === 'draft' || quality === 'clay' })
       for (const row of rows) {
         if (quality === 'high') assert.equal(row.level, 0)
+        assert.equal(row.preset, quality === 'auto' ? 'high' : quality)
         for (const [item, key] of [['drawCalls', 'calls'], ['triangles', 'triangles']]) {
           assert.equal(row[item], Object.values(row.passes).reduce((n, p) => n + p[key], 0))
           assert(Object.values(row.passes).every(p => p[key] >= 0))
@@ -117,8 +123,9 @@ async function measure(browser, base, key) {
         assert(row.passes.shadow.updates <= 1)
       }
       const summary = Object.fromEntries(['frameMs', 'drawCalls', 'triangles', 'textures', 'targetBytes'].map(k => [k, stats(rows.map(v => v[k]))]))
-      shots.push({ ...summary, shadowRefreshes: rows.filter(v => v.passes.shadow.calls).length,
-        reflectionRefreshes: rows.filter(v => v.passes.reflection.calls).length, rows })
+      shots.push({ ...summary, presentedFrames: rows.filter(row => row.presented).length,
+        shadowRefreshes: rows.filter(v => v.presented && v.passes.shadow.calls).length,
+        reflectionRefreshes: rows.filter(v => v.presented && v.passes.reflection.calls).length, rows })
     }
     const longTasks = await page.evaluate(() => window.bench.longTasks.filter(([t]) => t >= window.bench.start)
       .map(([t, duration]) => [Math.round(t - window.bench.start), duration]))

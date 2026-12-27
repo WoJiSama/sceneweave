@@ -1,5 +1,6 @@
 import * as THREE from 'three'
-import { createBlankWorld, createNaturalSurface, filterWorldForAudience } from '@sceneweave/core'
+import { createBlankWorld, createNaturalSurface, defaultPlanViewSliceConfig, filterSceneForAudience, filterWorldForAudience,
+  resolvePlanViewSlice, WorldStore } from '@sceneweave/core'
 import { createNaturalField } from '@sceneweave/terrain'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AtmosphereLightingPreset, WorldViewV2 } from '@sceneweave/core'
@@ -93,6 +94,38 @@ function makeView(environment: Partial<WorldViewV2['environment']>): WorldViewV2
 }
 
 describe('near-camera vegetation fades and ortho top-down lighting balance', () => {
+  it('uses slice visibility and the lower elevation envelope for PNG capture and restores the whole perspective world', () => {
+    const { engine, renderer } = createEngine(), pack = createPack()
+    const store = new WorldStore(createBlankWorld({ widthMm: 12_000, heightMm: 12_000 }))
+    const upper = store.addFloor({ name: 'Upper', elevationMm: 200_000, terrainDomain: 'none' })!
+    const scene = filterSceneForAudience(store.getSnapshot(), 'gm')
+    const active = scene.floors[0]
+    const slice = resolvePlanViewSlice(scene, active.floor.id, { ...defaultPlanViewSliceConfig(), elevationMm: 3000 })
+    const frames: { upper: boolean; camera: THREE.Camera }[] = []
+    renderer.render.mockImplementation((root, camera) => {
+      const world = root.getObjectByName('world-floors')
+      if (!world) return
+      let visible = false
+      world.traverseVisible(node => { if (node.userData.floorId === upper) visible = true })
+      frames.push({ upper: visible, camera })
+    })
+    try {
+      engine.setProjectionMode('ortho-topdown')
+      engine.setPlanViewSlice(slice)
+      engine.loadView(active, pack, { spatial: { scene, composition: 'world' } })
+      engine.capturePng()
+      expect(frames.at(-1)?.upper).toBe(false)
+      expect(frames.at(-1)?.camera).toBeInstanceOf(THREE.OrthographicCamera)
+      expect(frames.at(-1)?.camera.position.y).toBeLessThan(20)
+      expect(engine.getPlanCaptureRoots()).toHaveLength(1)
+
+      engine.setProjectionMode('perspective')
+      engine.capturePng()
+      expect(frames.at(-1)?.upper).toBe(true)
+      expect(frames.at(-1)?.camera).toBeInstanceOf(THREE.PerspectiveCamera)
+    } finally { engine.dispose() }
+  })
+
   it('fades natural grass blades near the lens only in perspective projection', () => {
     const world = createBlankWorld({ theme: 'outdoor', widthMm: 12_000, heightMm: 12_000 })
     const view = filterWorldForAudience(world, 'gm')

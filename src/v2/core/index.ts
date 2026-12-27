@@ -1,21 +1,25 @@
 export * from './world.js'
 export * from './spatial/ownership.js'
+export * from './spatial/plan-slice.js'
+export { isMapGround } from './assembly-geometry.js'
 export * from './spatial/escarpment.js'
 export type { SpaceMemberCollection, SpatialFloorOptions } from './spatial/edits.js'
 export { hasSpatialFeatures } from './spatial/validation.js'
 export { excavationSchema, enclosureSchema, viewpointSchema, groundSupportSchema } from './spatial/schema.js'
 export * from './spatial/enclosures.js'
 export * from './visuals.js'
+export * from './render-features.js'
 export {
-  assertSafeJsonKeys, autoArchIntentSchema, autoBridgeIntentSchema, autoDoorIntentSchema, autoStairIntentSchema,
+  assertSafeJsonKeys, autoArchIntentSchema, autoBridgeIntentSchema, autoDoorIntentSchema, autoStairIntentSchema, type OpeningAssets,
   buildingAttachmentKindSchema, buildingAttachmentOverrideSchema, buildingAttachmentsSchema, buildingFaceOverrideSchema,
   buildingProfileSchema, buildingStoreysSchema, districtGenerationPacksSchema, environmentPaintSchema, environmentSchema,
   facadeStyleKindSchema, fluidSettingsSchema, frontageSchema, mapTokenAppearanceSchema, nameOriginSchema,
-  naturalSurfaceSchema, openingAssetRefSchema, openingSchema, openingStyleKindSchema, packIdSchema, parseWorldBlueprint, propSchema, roofSchema, roomFusionModeSchema,
+  naturalSurfaceSchema, openingAssetRefSchema, openingSchema, openingStyleKindSchema, packIdSchema, parseSafeJsonText, parseWorldBlueprint, parseWorldBlueprintJson,
+  propSchema, roofSchema, roomFusionModeSchema,
   roundTowerSpecSchema, serializeWorldBlueprint, streetPatternSchema, surfaceAssetRefSchema, tacticalGridSchema, terrainHeightfieldSchema, tokenFootprintSchema, userLayerSchema,
   worldRelationsConfigSchema,
 } from './validate.js'
-export { sameJsonValue } from './safe-json.js'
+export { freezeSnapshot, sameJsonValue } from './safe-json.js'
 export * from './audience.js'
 export * from './map-labels.js'
 export * from './commands.js'
@@ -49,6 +53,7 @@ export * from './natural-surface.js'
 export * from './pack.js'
 export * from './pack-assets.js'
 export * from './pack-labels.js'
+export { prepareVertexDeformation } from './vertex-template.js'
 export * from './theme-plan-appearance.js'
 export * from './registry.js'
 export * from './extensions.js'

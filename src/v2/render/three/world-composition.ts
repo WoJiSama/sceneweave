@@ -1,3 +1,4 @@
+import type { RenderFeatures } from '@sceneweave/core'
 import type { RenderCamera } from './render-camera.js'
 import * as THREE from 'three'
 import { resolveVisuals, type SpatialQueryV2, type WorldViewV2 } from '@sceneweave/core'
@@ -9,7 +10,7 @@ import type { EffectFrame } from './effect-frame.js'
 import type { SurfaceTextureMode } from './engine.js'
 import type { EnvironmentAtlas } from './environment-atlas.js'
 import type { LightSource } from './floor-lights.js'
-import { disposeFloor, mountFloor, playableBounds, type MountedSurfaces, type ResidentFloor } from './floor-mount.js'
+import { disposeFloor, floorRenderRoots, mountFloor, playableBounds, type MountedSurfaces, type ResidentFloor } from './floor-mount.js'
 import type { LampShadows } from './lamp-shadows.js'
 import type { PropNode3D, ThreeQuality } from './prop-adapter.js'
 import type { StaticPropBatches } from './static-prop-batches.js'
@@ -28,21 +29,14 @@ function floorResources(layer: ResidentFloor): ResidentFloor {
     batches, overview, resourceScope, replacedProps, staticBounds, propShadowBounds }
 }
 
-function layerObjects(layer: ResidentFloor) {
-  const { group, surfaces, batches, overview } = layer
-  const nodes = [group, batches.group, surfaces.wallBatches.group]
-  if (overview) nodes.push(overview.group)
-  if (surfaces.terrain.grass) nodes.push(surfaces.terrain.grass.group)
-  return nodes
-}
-
 /** The active storey owns the atmosphere, light pool, privacy volumes and
  * enclosure union. Siblings retain absolute coordinates and authored PBR
  * materials. Proxies are visible only inside render(), never in a GLB. */
 export class WorldComposition {
   readonly group = new THREE.Group()
   readonly tracker = new ResourceTracker()
-  readonly bounds = new THREE.Box3()
+  private readonly siblingBounds = new THREE.Box3()
+  private boundsDirty = false
   readonly architectures: ArchitectureScene[] = []
   readonly terrains: TerrainScene[] = []
   readonly surfaces: MountedSurfaces[] = []
@@ -51,6 +45,7 @@ export class WorldComposition {
   revision = 0
 
   private readonly layers: ResidentFloor[] = []
+  get residentFloors(): readonly ResidentFloor[] { return this.layers }
   labelFloors: {view: WorldViewV2; architecture: ArchitectureScene; terrainProvider: MountedSurfaces['terrainProvider']}[] = []
   canopyFloors: { view: WorldViewV2; props: ReadonlyMap<string, PropNode3D>; batches: StaticPropBatches }[] = []
   private readonly breeze = new THREE.Vector2()
@@ -67,10 +62,24 @@ export class WorldComposition {
     this.group.visible = false
   }
 
+  // A floor activation only changes which layer owns the editor. The full
+  // world's extent is unchanged. Resolve the new sibling-only extent lazily
+  // if an edit actually needs to refit the active layer against it.
+  get bounds(): THREE.Box3 {
+    if (this.boundsDirty) {
+      this.siblingBounds.makeEmpty()
+      for (const { view, group, surfaces, staticBounds } of this.layers) {
+        this.siblingBounds.union(playableBounds(view, group, surfaces.terrain, staticBounds))
+      }
+      this.boundsDirty = false
+    }
+    return this.siblingBounds
+  }
+
   *build(views: readonly WorldViewV2[], pack: ThreeThemePack, quality: ThreeQuality, mode: SurfaceTextureMode,
     lamps?: LampShadows, packs?: ReadonlyMap<string, ThreeThemePack>, staticExport = false,
     rasters?: ReadonlyMap<string, MountedSurfaces['terrain']['naturalPixels']>,
-    queuePrograms?: (samples: THREE.Group) => void): BuildSteps<void> {
+    queuePrograms?: (samples: THREE.Group) => void, queueRockMaps?: (tracker: ResourceTracker) => void, features?: RenderFeatures): BuildSteps<void> {
     if (this.started || this.retired) throw new Error('整景楼层需要新的装载容器。')
     this.started = true
     let complete = false
@@ -86,7 +95,7 @@ export class WorldComposition {
         this.defaults ??= resolveVisuals(view.environment)
         const floor = yield* mountFloor(view, pack, quality, mode, this.lights, {
           lampShadows: lamps, packs, staticExport, interactive: !staticExport, sharedMasks: true, previous: rasters?.get(view.floor.id),
-          queuePrograms,
+          queuePrograms, queueRockMaps, features,
         })
         this.layers.push(floor)
         this.park(floor)
@@ -115,19 +124,18 @@ export class WorldComposition {
       proxy.visible = false
       proxy.userData.exportExclude = proxy.userData.ignorePlacement = true
     }
-    this.group.add(...layerObjects(floor))
+    this.group.add(...floorRenderRoots(floor))
   }
 
   private reindex() {
-    this.bounds.makeEmpty()
+    this.boundsDirty = true
     this.architectures.length = this.terrains.length = this.surfaces.length = this.propCount = 0
     this.labelFloors = this.layers.map(layer => {
-      const { view, surfaces, props, group, staticBounds } = layer
+      const { view, surfaces, props } = layer
       this.propCount += props.size
       this.architectures.push(surfaces.architecture)
       this.terrains.push(surfaces.terrain)
       this.surfaces.push(surfaces)
-      this.bounds.union(playableBounds(view, group, surfaces.terrain, staticBounds))
       return { view, architecture: surfaces.architecture, terrainProvider: surfaces.terrainProvider }
     })
     this.canopyFloors = this.layers.map(({ view, props, batches }) => ({ view, props, batches }))
@@ -145,10 +153,10 @@ export class WorldComposition {
     if (siblings.length !== this.layers.length || siblings.some(v => !order.has(v.floor.id)
       || v.floor.id === view.floor.id || v.audience !== view.audience || v.sourceId !== view.sourceId)) return false
     for (const child of [...prior.group.children]) {
-      if (child.name === 'enclosures' || child.userData.privacyMask) next.group.add(child)
+      if (child.name === 'enclosures' || child.name === 'world-medium' || child.userData.privacyMask) next.group.add(child)
     }
     this.park(prior)
-    scene.add(...layerObjects(next))
+    scene.add(...floorRenderRoots(next))
     next.batches.group.visible = next.surfaces.wallBatches.group.visible = true
     Object.assign(active, next, { view })
     this.layers.splice(0, this.layers.length, ...siblings.map(v => order.get(v.floor.id)!))
@@ -161,6 +169,10 @@ export class WorldComposition {
   *resourceTrackers(): Iterable<ResourceTracker> {
     yield this.tracker
     for (const { tracker, surfaces } of this.layers) yield* [tracker, surfaces.tracker, surfaces.structureTracker]
+  }
+
+  get hasReplacements() {
+    return this.layers.some(layer => layer.replacedProps.length > 0)
   }
 
   stats() {
@@ -215,8 +227,12 @@ export class WorldComposition {
     }
     const rate = visuals.motion.props / 100
     for (const layer of this.layers) {
+      if (!layer.group.visible) continue
       const { trees, props, surfaces: { terrain, architecture, tracker, structureTracker } } = layer
-      if (layer.replacedProps.length) this.revision++
+      if (layer.replacedProps.length) {
+        this.boundsDirty = true
+        this.revision++
+      }
       layer.treeShadow.update(visuals.light.canopy, this.sun, wind, sway, effect.elapsed, atlas, view.enclosures,
         view.environment.globalWaterLevelMm)
       setSurfaceDetailFrame(layer.tracker, effect, visuals.surface)
@@ -225,8 +241,8 @@ export class WorldComposition {
       trees.spatial = query
       trees.local = atlas.field
       terrain.grass?.update(camera, effect.elapsed, wind, atlas, effect)
-      architecture.updateWind(effect.elapsed, wind, sway, query)
-      for (const node of props.values()) for (const animate of node.userData.animators) animate(effect.elapsed * rate, dt * rate)
+      if (dt || effect.features?.motion !== 'off') architecture.updateWind(effect.elapsed, wind, sway, query)
+      if (dt || !effect.features) for (const node of props.values()) for (const animate of node.userData.animators) animate(effect.elapsed * rate, dt * rate)
     }
   }
 
@@ -237,12 +253,13 @@ export class WorldComposition {
     const visit = (i: number): void => {
       const layer = this.layers[i]
       if (!layer) return draw()
+      if (!layer.group.visible) return visit(i + 1)
       const { batches: props, surfaces: { wallBatches: walls }, trees, overview } = layer
       const next = () => visit(i + 1)
       const drawWalls = () => walls.render(next, true, true, viewport)
       walls.group.visible = true
       try {
-        if (viewport && overview?.renderIfDistant(viewport.camera, viewport.viewportHeight, drawWalls)) return
+        if (viewport && overview?.renderIfDistant(viewport.camera, viewport.viewportHeight, drawWalls, frame?.features?.detail.treeOverview)) return
         props.group.visible = true
         const renderProps = () => props.renderStable(() => {
           props.updateEmissiveParts()
@@ -269,6 +286,7 @@ export class WorldComposition {
     this.labelFloors = []
     this.canopyFloors = []
     this.layers.length = this.architectures.length = this.terrains.length = this.surfaces.length = 0
+    this.siblingBounds.makeEmpty()
     this.lights.length = this.propCount = 0
     this.group.clear()
     if (retire) retire(this.tracker)

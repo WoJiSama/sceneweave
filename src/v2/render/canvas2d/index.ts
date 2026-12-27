@@ -1,5 +1,6 @@
 export * from './renderer2d.js'
 export * from './editor2d.js'
 export { EnvironmentMotion2D, PlanLayerCache2D } from './environment-motion.js'
+export { preparePlanWorker, prewarmPlanClouds, prewarmPlanGround, prewarmPlanSamples } from './plan-ground.js'
 export type { FluidDiagnostic2D, FluidEditMode2D, FluidEditorOptions2D } from './fluid-edit2d.js'
 export type { DistrictEditOverlay } from './district-edit2d.js'

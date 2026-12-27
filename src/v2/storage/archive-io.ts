@@ -1,28 +1,17 @@
-import { Unzip, UnzipInflate, unzipSync, type UnzipFileInfo } from 'fflate'
-import { ARCHIVE_LIMITS, assertSafeJsonKeys, inspectImageBytes, sha256Bytes, type EmbeddedAssetV2 } from '@sceneweave/core'
+import { ARCHIVE_LIMITS, inspectImageBytes, parseSafeJsonText, sha256Bytes, type EmbeddedAssetV2 } from '@sceneweave/core'
+import { assertArchiveSize, maxUncompressedBytes, unpackEntries } from './archive-entries.js'
+
+export { assertArchiveSize, isAssetEntry, maxUncompressedBytes } from './archive-entries.js'
 
 type PersonalAssetBinaryV2 = Omit<EmbeddedAssetV2, 'id'> & { dataUrl: string }
 const maxBinaryBytes = ARCHIVE_LIMITS.imageBytes
-export const maxUncompressedBytes = 128 * 1024 * 1024
-const unzipChunkBytes = 16 * 1024
 export const assetExtensions = {
   'image/png': 'png',
   'image/jpeg': 'jpg',
   'image/webp': 'webp',
   'model/gltf-binary': 'glb',
 } as const satisfies Record<EmbeddedAssetV2['mimeType'], string>
-const forbiddenNames = new Set(['__proto__', 'constructor', 'prototype'])
-
 export type ArchivedAsset = Omit<EmbeddedAssetV2, 'dataUrl'> & { archiveEntry?: string }
-
-export function isAssetEntry(name: string): boolean {
-  const match = /^assets\/([a-z0-9_-]+)\.(?:png|jpg|webp|glb)$/i.exec(name)
-  return match !== null && match[0] === name && !forbiddenNames.has(match[1].toLowerCase())
-}
-
-export function assertArchiveSize(byteLength: number): void {
-  if (byteLength > maxUncompressedBytes) throw new Error('Project archive exceeds the 128 MB uncompressed limit')
-}
 
 export function decodeBase64(input: string, remainingBytes: number): Uint8Array {
   const base64 = input.replace(/[\t\n\f\r ]/g, '')
@@ -47,64 +36,16 @@ export function encodeBase64(bytes: Uint8Array): string {
   if (native) return native.call(bytes)
   const chunks: string[] = []
   const chunkLength = 12 * 1024 // A multiple of three so only the last chunk needs padding.
+  // Avoid expanding large arrays into positional arguments on older engines.
   for (let offset = 0; offset < bytes.length; offset += chunkLength) {
-    chunks.push(btoa(String.fromCharCode(...bytes.subarray(offset, offset + chunkLength))))
+    chunks.push(btoa(String.fromCharCode.apply(null, bytes.subarray(offset, offset + chunkLength) as unknown as number[])))
   }
   return chunks.join('')
 }
 
-
 export function unpackArchive(bytes: Uint8Array, worldEntry = 'world.json'): Map<string, Uint8Array> {
-  if (bytes.length > ARCHIVE_LIMITS.compressedBytes || bytes.length < 22) throw new Error('Invalid project ZIP archive')
-  const expected = new Map<string, UnzipFileInfo>()
-  let declaredBytes = 0
-  // Check every central-directory name and size before starting decompression.
-  unzipSync(bytes, { filter: entry => {
-    if (entry.name !== worldEntry && !isAssetEntry(entry.name)) throw new Error(`Unsafe project archive path: ${entry.name}`)
-    if (expected.size >= 65534) throw new Error('Too many archive entries')
-    if (expected.has(entry.name)) throw new Error(`Duplicate project archive entry: ${entry.name}`)
-    if (entry.compression !== 0 && entry.compression !== 8) throw new Error('Unsupported project archive compression')
-    if (!Number.isSafeInteger(entry.originalSize) || entry.originalSize < 0) throw new Error('Invalid project archive entry size')
-    declaredBytes += entry.originalSize
-    assertArchiveSize(declaredBytes)
-    expected.set(entry.name, entry)
-    return false
-  } })
-  if (!expected.has(worldEntry)) throw new Error(`Project archive is missing ${worldEntry}`)
-
-  const files = new Map<string, Uint8Array>()
-  const unzip = new Unzip(file => {
-    const entry = expected.get(file.name)
-    if (!entry || file.compression !== entry.compression
-      || (file.size !== undefined && file.size !== entry.size)
-      || (file.originalSize !== undefined && file.originalSize !== entry.originalSize)) {
-      throw new Error(`Invalid project archive entry: ${file.name}`)
-    }
-    expected.delete(file.name)
-    const contents = new Uint8Array(entry.originalSize)
-    let written = 0
-    file.ondata = (error, chunk, final) => {
-      if (error) throw error
-      if (written + chunk.length > contents.length) throw new Error(`Project archive entry exceeds its declared size: ${file.name}`)
-      contents.set(chunk, written)
-      written += chunk.length
-      if (!final) return
-      if (written !== contents.length) throw new Error(`Truncated project archive entry: ${file.name}`)
-      files.set(file.name, contents)
-    }
-    file.start()
-  })
-  unzip.register(UnzipInflate)
-  const entryCount = expected.size
-  // Small compressed chunks bound the temporary output even when an entry understates its size.
-  for (let offset = 0; offset < bytes.length; offset += unzipChunkBytes) {
-    const end = Math.min(offset + unzipChunkBytes, bytes.length)
-    unzip.push(bytes.subarray(offset, end), end === bytes.length)
-  }
-  if (files.size !== entryCount) throw new Error('Project archive contains incomplete entries')
-  return files
+  return unpackEntries(bytes, ARCHIVE_LIMITS.compressedBytes, worldEntry)
 }
-
 
 /** Validate the self-contained GLB container without instantiating Three.js on project load. */
 export function verifyEmbeddedGlb(bytes: Uint8Array): void {
@@ -118,8 +59,11 @@ export function verifyEmbeddedGlb(bytes: Uint8Array): void {
   if (!jsonSize || jsonSize % 4 || jsonEnd > bytes.length || header.getUint32(16, true) !== 0x4e4f534a) {
     throw new Error('GLB 缺少有效的 JSON 数据块。')
   }
-  const model = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(20, jsonEnd)))
-  assertSafeJsonKeys(model)
+  const model = parseSafeJsonText(new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(20, jsonEnd))) as {
+    asset?: { version?: unknown }
+    buffers?: { byteLength: number; uri?: unknown }[]
+    images?: { uri?: unknown }[]
+  } | null
   if (model?.asset?.version !== '2.0' || !Array.isArray(model.buffers ?? []) || !Array.isArray(model.images ?? [])
     || [...model.buffers ?? [], ...model.images ?? []].some(entry => !entry || typeof entry !== 'object'
       || (entry.uri !== undefined && (typeof entry.uri !== 'string' || !entry.uri.startsWith('data:'))))) {

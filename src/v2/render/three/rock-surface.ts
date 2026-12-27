@@ -1,11 +1,11 @@
 import * as THREE from 'three'
 import { surfaceNoiseTexture } from './surface-detail-textures.js'
-import { frameUniform } from './surface-detail.js'
-import { acquireRockPbrLease } from './rock-pbr.js'
+import { rockFrameUniform } from './surface-detail.js'
+import { acquireRockPbrLease, rockPbrSource } from './rock-pbr.js'
+import { hasPendingRockResources, registerRockPreparation } from './rock-pbr-resources.js'
 import type { RockPbrUniformBundle } from './rock-pbr-types.js'
 import { registerRockFinish, rockFinish, type RockFinish } from './rock-finish.js'
-import { bindSkyVisibility, contactGLSL, groundIndirect, rockContactAtlas } from './rock-contact-atlas.js'
-import { A4_SKY_VIS_ATTR } from './a4-contract.js'
+import { bindSkyVisibility, contactGLSL, groundIndirect, rockContactAtlas, setSkyAttributeDefaults } from './rock-contact-atlas.js'
 import { installIndirectCapture } from './indirect-capture.js'
 import { MAX_ROCK_ECOLOGY_RUNOFFS, rockEcologyUniforms } from './rock-ecology.js'
 import { mineralGLSL, projectionGLSL, sampleMineralGLSL } from './rock-projection.js'
@@ -17,14 +17,25 @@ const installed = new WeakSet<THREE.MeshStandardMaterial>()
 
 // A decoded swatch can arrive after compilation. Keep the binding stable
 // through the choice of lease and the replacement of its neutral maps.
-function mineralUniforms(finish: RockFinish, tracker: ResourceTracker) {
+function mineralUniforms(finish: RockFinish, tracker: ResourceTracker, view: WorldViewV2) {
   let lease: RockPbrUniformBundle | undefined
   const profile = new THREE.Vector4()
+  const source = rockPbrSource(view, tracker, () => {
+    select()
+    // Three retains uniforms per material across cached program variants.
+    // Release those bindings before reusing a previously compiled variant.
+    if (finish.library) finish.material.dispose()
+  })
   function select() {
     if (tracker.isDisposed()) return
     profile.set(finish.lithology === 'sandstone' ? 0 : finish.lithology === 'basalt' ? 1 : 2, 1, finish.strength,
       finish.library ? 1 : finish.paint === 'landscape' ? .7 : .35)
-    if (finish.library && !finish.pending) lease = acquireRockPbrLease(finish.lithology, tracker).uniforms
+    const owner = source()
+    if (finish.library && !finish.pending && owner) {
+      const next = acquireRockPbrLease(finish.lithology, owner)
+      if (owner !== tracker && lease !== next.uniforms && hasPendingRockResources(owner)) registerRockPreparation(tracker, next.readyPromise)
+      lease = next.uniforms
+    } else lease = undefined
   }
   finish.onResolved = select
   select()
@@ -32,21 +43,26 @@ function mineralUniforms(finish: RockFinish, tracker: ResourceTracker) {
     profile.y = lease?.swRockProfile.value.y ?? 1
     return profile
   } }
-  if (!finish.library) return { swRockProfile, swRockGrain: { value: surfaceNoiseTexture(tracker) } }
+  const grain = () => {
+    const owner = source()
+    return owner ? surfaceNoiseTexture(owner) : null
+  }
   const mean = new THREE.Vector3(1, 1, 1), scale = new THREE.Vector4(12, 11, 3, 2.8)
-  return {
+  const libraryUniforms = {
     swRockProfile,
     swRockReady: { get value() { return lease?.swRockReady.value ?? 0 } },
     swRockAlbedo: { get value() {
       // Reuse this sampler for procedural fallback. Ready materials never
       // allocate or bind an additional grain tile.
-      return lease && lease.swRockReady.value > .5 ? lease.swRockAlbedo.value : surfaceNoiseTexture(tracker)
+      return lease && lease.swRockReady.value > .5 ? lease.swRockAlbedo.value : grain()
     } },
     swRockControls: { get value() { return lease?.swRockControls.value ?? null } },
     swRockNormalXY: { get value() { return lease?.swRockNormalXY.value ?? null } },
     swRockMean: { get value() { return lease?.swRockMean.value ?? mean } },
     swRockScale: { get value() { return lease?.swRockScale.value ?? scale } },
   }
+  const proceduralUniforms = { swRockProfile, swRockGrain: { get value() { return grain() } } }
+  return { libraryUniforms, proceduralUniforms, library: () => !!source() && finish.library }
 }
 
 // Authored UV scale/rotation/translation and layer indices remain owned by
@@ -87,6 +103,7 @@ varying vec3 swRockPosition;
 varying float swSculptCavity;
 uniform vec2 swRockRepeat;
 uniform float swAutoStone;
+uniform float swAuthoredFinish;
 uniform vec3 swStoneColor;
 uniform vec4 swRockProfile;
 `
@@ -97,14 +114,14 @@ const base = /* glsl */ `
 vec3 swN = normalize(vNormal * mat3(viewMatrix));
 vec3 swSign = mix(vec3(-1.),vec3(1.),step(vec3(0.),swN));
 vec3 swW = swRockWeights(swN);
-if (swRockFrame.x < .5) {
+if (swRockFrame.x < .5 && swAuthoredFinish < .5) {
   swW = swW.y >= max(swW.x,swW.z) ? vec3(0,1,0) : swW.x > swW.z ? vec3(1,0,0) : vec3(0,0,1);
 }
 `
 
 const authoredNormal = /* glsl */ `
 float swHeight = 0.;
-if (swRockFrame.x > .45) {
+if (swRockFrame.x > .45 || swAuthoredFinish > .5) {
   #ifdef USE_NORMALMAP
     normal = normalize(mat3(viewMatrix)*swRock_normalMap(swW,swN,swSign).xyz) * faceDirection;
   #elif defined(USE_BUMPMAP)
@@ -298,6 +315,16 @@ if (swRockFrame.x > 0.) {
   float occlusion = (1.-.36*(1.-controls.r))*(1.-.22*contactShadow)*(1.-.65*swSculptCavity);
   swRockAO = max(swSkyVisFloor,swSkyAO(shelter)*mix(1.,max(.62,occlusion),stone));
 }
+#ifndef USE_NORMALMAP
+#ifdef USE_BUMPMAP
+if (swRockFrame.x <= 0. && swAuthoredFinish > .5) {
+  vec3 ax = cross(dFdy(-vViewPosition), normal), ay = cross(normal, dFdx(-vViewPosition));
+  float area = dot(dFdx(-vViewPosition), ax);
+  vec3 bump = sign(area) * (ax * dFdx(swHeight) + ay * dFdy(swHeight)) / max(1.e-10, abs(area));
+  normal = normalize(normal - bump);
+}
+#endif
+#endif
 `
 }
 
@@ -308,28 +335,31 @@ export function attachRockSurface(material: THREE.MeshStandardMaterial, view: Wo
   if (tracker.staticScene || installed.has(material)) return
   installed.add(material)
   // The distant apron has no playable sky receivers.
-  Object.assign(material, { defaultAttributeValues: { [A4_SKY_VIS_ATTR]: [1] } })
+  setSkyAttributeDefaults(material)
   const old = material.onBeforeCompile, key = material.customProgramCacheKey
   const fallback = key === THREE.Material.prototype.customProgramCacheKey ? old.toString() : undefined
   const finish = rockFinish(material) ?? registerRockFinish({ material, repeat: [repeat[0], repeat[1]] },
     { paint: !automatic && (material.normalMap || material.roughnessMap) ? 'pbr' : 'automatic' })
   // The selected rock meshes may be built before their pocket atlas is finalized.
   const contacts = () => finish.paint === 'landscape' ? undefined : rockContactAtlas(view, tracker)
+  const frame = rockFrameUniform(tracker, quality)
+  const mineral = mineralUniforms(finish, tracker, view)
   const uniforms = {
-    ...mineralUniforms(finish, tracker),
     swAutoStone: { value: automatic ? 1 : 0 },
+    swAuthoredFinish: { value: +(finish.paint === 'pbr' || finish.paint === 'colour' || finish.paint === 'authored') },
     swStoneColor: { value: finish.stoneColor ?? new THREE.Color(.225, .19, .154) },
     swRockRepeat: { value: new THREE.Vector2(repeat[0], repeat[1]) },
-    swRockFrame: frameUniform(tracker, quality),
+    swRockFrame: frame,
   }
   material.customProgramCacheKey = () => (fallback ?? key.call(material)) + (natural ? '/rock/turf' : '/rock')
-    + (finish.library ? '' : '/legacy') + (contacts() ? '/contact' : '')
+    + (mineral.library() ? '' : '/legacy') + (contacts() ? '/contact' : '')
   material.onBeforeCompile = (shader, renderer) => {
     old.call(material, shader, renderer)
     const contact = contacts()
     const ground = !!shader.uniforms.swRockContact
+    const library = mineral.library()
     bindSkyVisibility(shader, tracker)
-    Object.assign(shader.uniforms, uniforms)
+    Object.assign(shader.uniforms, uniforms, library ? mineral.libraryUniforms : mineral.proceduralUniforms)
     if (contact) Object.assign(shader.uniforms, contact, rockEcologyUniforms(tracker, view))
     shader.vertexShader = 'varying vec3 swRockPosition;\nvarying float swSculptCavity;\n' +
       shader.vertexShader.replace('#include <color_vertex>', /* glsl */ `#include <color_vertex>
@@ -349,7 +379,7 @@ swRockPosition = (modelMatrix * swWorldPos).xyz;`)
     const header = '#include <clipping_planes_pars_fragment>'
     const common = ground ? '' : 'uniform vec4 swRockFrame;\n' + (contact ? contactGLSL : '')
     const functions = common + (contact ? rockEcologyGLSL : '') + declarations + projectionGLSL +
-      (finish.library ? mineralGLSL : 'uniform sampler2D swRockGrain;\n') + (natural ? '' : maps)
+      (library ? mineralGLSL : 'uniform sampler2D swRockGrain;\n') + (natural ? '' : maps)
     let source = shader.fragmentShader.replace(header, header + '\n' + functions)
       .replace('#include <map_fragment>', base + (natural ? '#include <map_fragment>' : `
 #ifdef USE_MAP
@@ -359,7 +389,7 @@ swRockPosition = (modelMatrix * swWorldPos).xyz;`)
     if (!natural) source = source.replace('#include <roughnessmap_fragment>', `
 float roughnessFactor = roughness;
 #ifdef USE_ROUGHNESSMAP
-  if (swRockFrame.x > .45) roughnessFactor *= swRock_roughnessMap(swW,swN,swSign).g;
+  if (swRockFrame.x > .45 || swAuthoredFinish > .5) roughnessFactor *= swRock_roughnessMap(swW,swN,swSign).g;
 #endif
 `).replace('#include <normal_fragment_maps>', authoredNormal)
     const last = '#include <clearcoat_normal_fragment_begin>'
@@ -376,8 +406,8 @@ if (swAutoStone > 0.5) {
   normal = normalize(mix(normalize(vNormal),normal,swTurf));
   swHeight *= swTurf;
 }
-` + finishGLSL(finish.library, !!contact, ground) + last)
-      .replace('#include <aomap_fragment>', (contact && finish.library ? coastalShadeGLSL : '') +
+` + finishGLSL(library, !!contact, ground) + last)
+      .replace('#include <aomap_fragment>', (contact && library ? coastalShadeGLSL : '') +
         '#include <aomap_fragment>\nreflectedLight.indirectDiffuse *= ' + indirect + ';')
   }
   installIndirectCapture(material, tracker)

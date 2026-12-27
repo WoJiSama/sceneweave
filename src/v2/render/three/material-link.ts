@@ -10,29 +10,56 @@ export type Program = NonNullable<WebGLRenderer['info']['programs']>[number] & {
 // cannot make a later program with the same key appear ready.
 const initialized = new WeakMap<WebGLRenderer, WeakSet<Program>>()
 
-/** Poll without draining the render queue from the main thread. */
-export function* waitForUploads(renderer: WebGLRenderer): BuildSteps<void> {
+/** An optional prefetch must never force a uniform lookup on timeout. */
+function* waitForFence(renderer: WebGLRenderer, independent?: BuildSteps<void>): BuildSteps<boolean> {
   const gl = renderer.getContext() as WebGL2RenderingContext
-  if (!gl.fenceSync) return
-  const fence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0)
-  if (fence) {
-    try {
-      gl.flush()
-      const deadline = performance.now() + 250
-      while (performance.now() < deadline && gl.clientWaitSync(fence, 0, 0) === gl.TIMEOUT_EXPIRED) {
-        if (yield 'frame') break
-      }
-    } finally {
-      gl.deleteSync(fence)
+  const fence = gl.fenceSync?.(gl.SYNC_GPU_COMMANDS_COMPLETE, 0)
+  if (!fence) {
+    if (independent) yield* independent
+    return false
+  }
+  try {
+    gl.flush()
+    // Mark the end of this submission before doing independent CPU work.
+    // Waiting until after it would always cost at least one more vsync on
+    // WebGL, which cannot signal a fence until control returns to the UA.
+    if (independent) yield* independent
+    const deadline = performance.now() + 250
+    while (performance.now() < deadline) {
+      const status = gl.clientWaitSync(fence, 0, 0)
+      if (status !== gl.TIMEOUT_EXPIRED) return status === gl.ALREADY_SIGNALED || status === gl.CONDITION_SATISFIED
+      if (yield 'frame') break
     }
+    return false
+  } finally {
+    gl.deleteSync(fence)
   }
 }
 
+/** Poll without draining the render queue from the main thread. */
+export function* waitForUploads(renderer: WebGLRenderer, independent?: BuildSteps<void>): BuildSteps<void> {
+  yield* waitForFence(renderer, independent)
+}
+
 export function collectPrograms(renderer: WebGLRenderer, materials: Set<Material>, programs: Set<Program>) {
+  const ready = initialized.get(renderer)
   for (const m of materials) {
     const state = renderer.properties.get(m) as { programs?: Map<string, Program> }
-    for (const p of state.programs?.values() ?? []) programs.add(p)
+    for (const p of state.programs?.values() ?? []) if (!ready?.has(p)) programs.add(p)
   }
+}
+
+// Three r187 reads three driver logs before checking LINK_STATUS on the
+// first use of each variant. In production first verify the link itself.
+// Leave the full diagnostic path intact for failures and development.
+function readUniforms(renderer: WebGLRenderer, p: Program) {
+  const debug = renderer.debug
+  if (import.meta.env?.DEV || !debug?.checkShaderErrors) return p.getUniforms()
+  const gl = renderer.getContext()
+  if (gl.getProgramParameter(p.program as WebGLProgram, gl.LINK_STATUS) !== true) return p.getUniforms()
+  debug.checkShaderErrors = false
+  try { return p.getUniforms() }
+  finally { debug.checkShaderErrors = true }
 }
 
 export function* initializePrograms(renderer: WebGLRenderer, programs: Set<Program>): BuildSteps<void> {
@@ -42,9 +69,7 @@ export function* initializePrograms(renderer: WebGLRenderer, programs: Set<Progr
     for (const p of programs) {
       if (p.usedTimes > 0 && p.program && !ready.has(p)) {
         if (p.isReady && !p.isReady()) continue
-        // Leave WebGL diagnostics enabled. First-use logs, uniforms and
-        // attributes are initialized together, outside the visible draw.
-        p.getUniforms()
+        readUniforms(renderer, p)
         ready.add(p)
         yield
       }
@@ -52,6 +77,122 @@ export function* initializePrograms(renderer: WebGLRenderer, programs: Set<Progr
     }
     if (programs.size && (yield 'frame')) return
   }
+}
+
+/** A fence covers only submissions before it. When another pass links a
+ * shader during a yield, a synchronous uniform query can drain that later
+ * link too. Follow the end of the renderer's queue until it stops growing. */
+export function* initializeQueuedPrograms(renderer: WebGLRenderer, programs: Set<Program>, optional = false): BuildSteps<void> {
+  const list = renderer.info?.programs
+  const steps = initializePrograms(renderer, programs)
+  try {
+    const deadline = performance.now() + 500
+    while (programs.size) {
+      const last = list?.at(-1)
+      const ready = yield* waitForFence(renderer)
+      if (optional && (!ready || performance.now() >= deadline)) return
+      if (!ready || performance.now() >= deadline) return yield* steps
+      while (list?.at(-1) === last) {
+        const step = steps.next()
+        if (step.done) return
+        if (yield step.value) return
+      }
+    }
+  } finally { steps.return() }
+}
+
+/** Consume early editor/terrain links during floor assembly. Poll one fence
+ * per batch, not one per compile call. The final viewport pass still checks
+ * every variant not completed here, including late pack and optics hooks. */
+export function earlyProgramQueue(renderer: WebGLRenderer, signal: AbortSignal) {
+  const contextPrograms = renderer.info?.programs
+  const scheduler = (globalThis as { scheduler?: { postTask(task: () => void, options: { signal: AbortSignal }): Promise<void> } }).scheduler
+  const pending = new Set<Program>()
+  const uploads: (() => void)[] = []
+  let disposed = signal.aborted
+  let steps: BuildSteps<void> | undefined
+  let frame: number | undefined
+
+  function* drain(): BuildSteps<void> {
+    while (pending.size || uploads.length) {
+      if (pending.size) {
+        // Reuse this set across yields. A second material may already be
+        // waiting on the very same link. New programs move the renderer's
+        // queue tail and initializeQueuedPrograms then takes a fresh fence.
+        yield* initializeQueuedPrograms(renderer, pending, true)
+        // A failed or timed-out optional fence leaves the authoritative
+        // viewport pass responsible for any unfinished programs.
+        pending.clear()
+      } else {
+        // An image upload can drain outstanding shader links. Give those
+        // links priority and return to the time budget after each image.
+        uploads.shift()!()
+        yield
+      }
+    }
+  }
+
+  function dispose() {
+    if (disposed) return
+    disposed = true
+    signal.removeEventListener('abort', dispose)
+    if (frame !== undefined) cancelAnimationFrame(frame)
+    steps?.return()
+    steps = undefined
+    pending.clear()
+    uploads.length = 0
+  }
+
+  function resume(nextFrame: boolean) {
+    if (disposed) return
+    // Only an unfinished fence needs another frame. Consecutive image
+    // uploads can occupy distinct short tasks between presentations.
+    if (nextFrame || !scheduler?.postTask) frame = requestAnimationFrame(advance)
+    else {
+      try { void scheduler.postTask(advance, { signal }).catch(dispose) }
+      catch { dispose() }
+    }
+  }
+
+  function advance() {
+    frame = undefined
+    if (disposed || !steps) return
+    try {
+      if (renderer.info.programs !== contextPrograms || renderer.getContext().isContextLost()) return dispose()
+      const until = performance.now() + 2
+      do {
+        const step = steps.next()
+        if (step.done) { steps = undefined; return }
+        if (step.value === 'frame') return resume(true)
+      } while (performance.now() < until)
+      resume(false)
+    } catch {
+      // Only the normal, awaited warm-up owns failure reporting.
+      dispose()
+    }
+  }
+
+  function schedule() {
+    if (steps) return
+    steps = drain()
+    resume(false)
+  }
+
+  function enqueueUpload(upload: () => void) {
+    if (disposed || !contextPrograms || typeof requestAnimationFrame !== 'function') return
+    uploads.push(upload)
+    schedule()
+  }
+
+  function prime(materials?: Set<Material>) {
+    if (disposed || !contextPrograms || !renderer.properties?.get || !materials?.[Symbol.iterator] ||
+      typeof requestAnimationFrame !== 'function') return
+    collectPrograms(renderer, materials, pending)
+    if (pending.size) schedule()
+  }
+
+  if (!disposed) signal.addEventListener('abort', dispose, { once: true })
+  return { prime, enqueueUpload, dispose }
 }
 
 // Cancelling a preview must remove it from all render/pick lists immediately.

@@ -11,7 +11,7 @@ import { buildTerrain } from './terrain.js'
 import { finishBuild } from './build-steps.js'
 import { createNaturalGround } from './natural-ground.js'
 import { mineralTint } from './geology-render.js'
-import { rockNormals, type RockFaceKind } from './rock-normals.js'
+import { rockNormals, rockNormalSteps, type RockFaceKind } from './rock-normals.js'
 import { attachRockSurface, rockEcologyGLSL } from './rock-surface.js'
 import { registerRockEcologyRunoffs, rockEcologyUniforms } from './rock-ecology.js'
 import { acquireRockPbrLease, collectRockCustomTextures, rockPbrGpuBytes } from './rock-pbr.js'
@@ -100,7 +100,7 @@ describe('world space rock', () => {
         expect(uniforms.swSkyVisFloor).toBe(sky.swSkyVisFloor)
         expect(uniforms.swSkyVisFloor.value).toBe(A4_SKY_VIS_FLOOR)
         expect(uniforms.swSkyVisStrength).toBe(sky.swSkyVisStrength)
-        expect(uniforms.swIndirectCapture).toBe(capture)
+        expect(uniforms.swIndirectCapture.value).toBe(capture.value)
         const key = m.customProgramCacheKey(), version = m.version
         for (const look of ['monumental','miniature'] as const) {
           sky.swSkyVisStrength.value = A4_LOOK_CALIBRATIONS[look].skyStrength
@@ -113,6 +113,26 @@ describe('world space rock', () => {
         if (m === ground) attachRockSurface(ground,view,tracker,'high',[1,1],true)
       }
     } finally { tracker.disposeAll() }
+  })
+
+  it('welds the same smooth seam across packed and interleaved tiles with normalized colour', () => {
+    const build = (interleaved: boolean) => {
+      const row = [0,0,0, 0,0,1, 1,0,0]
+      const a = mesh(row, [0,1,2]), b = mesh([0,0,1, 0,0,0, -1,.25,0], [0,1,2])
+      if (interleaved) {
+        const buffer = new THREE.InterleavedBuffer(new Float32Array([1, 0,0,0, 2, 0,0,1, 3, 1,0,0]), 4)
+        a.setAttribute('position', new THREE.InterleavedBufferAttribute(buffer, 3, 1))
+        a.setIndex(new THREE.Uint8BufferAttribute([0,1,2], 1))
+      }
+      a.setAttribute('color', new THREE.Uint8BufferAttribute([90,115,177,155, 255,85,155,77, 255,255,255,255], 4, true))
+      rockNormals([{ geometry: a, rock: true }, { geometry: b, rock: true }], true)
+      const normals = a.getAttribute('normal')
+      expect(normals.getX(0)).toBeGreaterThan(0)
+      expect(normals.getX(0)).toBe(b.getAttribute('normal').getX(1))
+      expect(a.getAttribute('color').getW(0)).toBeCloseTo(155 / 255)
+      return [normals.array, b.getAttribute('normal').array, a.getAttribute('color').array]
+    }
+    expect(build(true)).toEqual(build(false))
   })
 
   it('keeps shallow arches continuous while creasing cliffs and shell facets in the same draw', () => {
@@ -152,6 +172,32 @@ describe('world space rock', () => {
     rockNormals([{ geometry: g, rock: true, kind: 'rock' }])
     expect(g.getAttribute('color').count).toBe(6)
     expect(g.getAttribute('color').array.every(c => c >= 0 && c <= 1)).toBe(true)
+  })
+
+  it('replays detached crease splits on matching pieces and copies this mount’s own attributes', () => {
+    const parts = [{}, {}]
+    const inputs = { pieces: [parts], guides: 'straight' }
+    const build = (uv: number, palette: number) => {
+      const geometry = mesh([0,0,0, 1,0,0, 0,0,1, 0,1,0], [0,2,1, 1,3,0])
+      geometry.getAttribute('uv').setXY(0, uv, uv)
+      geometry.setAttribute('color', new THREE.Float32BufferAttribute(Array(4).fill([palette,1.1,.2,-.4]).flat(), 4))
+      finishBuild(rockNormalSteps([{ geometry, rock: true, kind: 'rock' }], false, inputs))
+      return geometry
+    }
+    const first = build(2, .25)
+    const index = first.index!.array.slice(), normal = first.getAttribute('normal').array.slice()
+    first.getAttribute('normal').array.fill(0)
+    first.index!.array.fill(0)
+    const next = build(3, .5)
+    expect(next.index!.array).toEqual(index)
+    expect(next.getAttribute('normal').array).toEqual(normal)
+    expect(next.getAttribute('position').count).toBe(6)
+    expect(next.getAttribute('uv').getX(next.index!.getX(5))).toBe(3)
+    expect(next.getAttribute('color').getX(5)).toBe(.5)
+    expect(next.getAttribute('color').getW(5)).toBe(0)
+    const changed = mesh([0,0,0, 1,0,0, 0,0,1, 1,0,1], [0,2,1, 1,2,3])
+    finishBuild(rockNormalSteps([{ geometry: changed, rock: true }], false, { ...inputs, pieces: [[parts[0], {}]] }))
+    expect(changed.getAttribute('position').count).toBe(4)
   })
 
   it('reuses the albedo slot for fallback grain and preserves signed turf and frame budgets', () => {

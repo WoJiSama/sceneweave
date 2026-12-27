@@ -203,6 +203,11 @@ export function frameWaterside(view: WorldViewV2, camera: THREE.PerspectiveCamer
   let bestScore = -Infinity
 
   const sideways = normal(downstream)
+  const pivots = [0, -0.21, 0.21, -0.32, 0.32].map(pan => {
+    const pivot = focus.point.clone().addScaledVector(focus.across, range * pan)
+    const targetY = Math.max(surface, groundHeight(pivot.x, pivot.y)) + THREE.MathUtils.clamp(range * 0.1, 0.65, 1.4)
+    return { pivot, targetY, center: position(pivot, targetY) }
+  })
   const standOffs = camera.aspect < 1.2 ? [range, range * 0.76] : [range]
   for (const standOff of standOffs) for (const along of [1, -1]) for (const bearing of [0, -0.28, 0.28, -0.57, 0.57, -0.83, 0.83, -1.09, 1.09]) {
     const eyePlan = focus.point.clone().addScaledVector(downstream, along * standOff * Math.cos(bearing))
@@ -219,10 +224,10 @@ export function frameWaterside(view: WorldViewV2, camera: THREE.PerspectiveCamer
         streetEdges.some(edge => projectFluidCenterlineSegmentMm(edge, eyeMm).separationMm < 500)) continue
     }
     const ground = Math.max(surface, groundHeight(eyePlan.x, eyePlan.y))
-    for (const lift of [0.26, 0.34]) for (const pan of [0, -0.21, 0.21, -0.32, 0.32]) {
-      const pivot = focus.point.clone().addScaledVector(focus.across, range * pan)
-      const targetY = Math.max(surface, groundHeight(pivot.x, pivot.y)) + THREE.MathUtils.clamp(range * 0.1, 0.65, 1.4)
-      const center = position(pivot, targetY)
+    // Lifting or turning the camera does not move the ground samples along
+    // the line of sight. Only the ray height and screen coverage change.
+    const sight = new Map<THREE.Vector3, [number, number]>()
+    for (const lift of [0.26, 0.34]) for (const { pivot, targetY, center } of pivots) {
       // Keep the downward angle inside OrbitControls' polar limit.
       const eye = position(eyePlan, Math.max(ground + Math.max(2.25, range * lift), targetY + eyePlan.distanceTo(pivot) * 0.105))
       if (obstacles.some(prop => eye.y >= prop.bottom && eye.y <= prop.top && Math.hypot(eye.x - prop.x, eye.z - prop.z) < prop.radius)) continue
@@ -239,9 +244,13 @@ export function frameWaterside(view: WorldViewV2, camera: THREE.PerspectiveCamer
         const edge = Math.max(Math.abs(horizontal), Math.abs(vertical))
         const fit = THREE.MathUtils.clamp((0.99 - edge) / 0.35, 0, 1)
         if (!fit || obstacles.some(prop => blocksSight(eye, delta, prop))) return 0
-        for (const t of [0.48, 0.8]) {
-          if (groundHeight(eye.x + delta.x * t, eye.z + delta.z * t) > eye.y + delta.y * t + 0.15) return 0
+        let heights = sight.get(point)
+        if (!heights) {
+          heights = [groundHeight(eye.x + delta.x * 0.48, eye.z + delta.z * 0.48),
+            groundHeight(eye.x + delta.x * 0.8, eye.z + delta.z * 0.8)]
+          sight.set(point, heights)
         }
+        if (heights[0] > eye.y + delta.y * 0.48 + 0.15 || heights[1] > eye.y + delta.y * 0.8 + 0.15) return 0
         return fit * (foreground ? 1 - Math.min(1, Math.abs(vertical + 0.51)) * 0.48 : 1)
       }
 

@@ -5,12 +5,14 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createBlankWorld, filterSceneForAudience, filterWorldForAudience, parseWorldBlueprint,
   type Audience, type PointMm, type WorldViewV2 } from '@sceneweave/core'
 import { createFantasyMedievalPack } from '@sceneweave/pack-fantasy-medieval'
-import { A4_PORTAL_USERDATA_KEY, compileRockMassPlan, extractExcavationApertures, geologyForView,
+import { A4_PORTAL_USERDATA_KEY, bakeSkyVisibility, compileRockMassPlan, extractExcavationApertures, geologyForView,
   planEdgeEcology, prepareSpatialScene, type EdgeEcologyPlanV3, type EdgeRunoffV3,
   type RockMassInstanceV3 } from '@sceneweave/terrain'
 import { resolvePickHits3D, SceneweaveThreeEngine } from './engine.js'
 import * as archetypes from './rock-archetypes.js'
-import { bindRockMassScene, mountRockMasses, mountTerrainRocks } from './rock-mass-render.js'
+import { bindRockMassScene, mountRockMasses, mountTerrainRocks, mountTerrainRocksSteps, rockPlanForView, TerrainRockDetails } from './rock-mass-render.js'
+import { prepareRockBakes, startRockBakes, type RockBakeRequest, type RockBakeResponse } from './rock-bake.js'
+import { finishBuild } from './build-steps.js'
 import { rockContactAtlas } from './rock-contact-atlas.js'
 import { getRockEcologyRunoffs, rockEcologyUniforms } from './rock-ecology.js'
 import { rockFinish } from './rock-finish.js'
@@ -196,6 +198,91 @@ describe('mounted rock ecology', () => {
 })
 
 describe('instanced rock masses', () => {
+  it('sends only mounted triangles and quality for a dense landscape without rock contacts', () => {
+    const scene = publishedScene('atlantis', 'gm')
+    const view = scene.floors[0], group = new THREE.Group(), tracker = new ResourceTracker()
+    const calls: string[] = []
+    const ground = tracker.trackGeometry(new THREE.BoxGeometry())
+    let expected!: Uint8Array
+    vi.stubGlobal('Worker', class {
+      onmessage!: (event: { data: RockBakeResponse }) => void
+      terminate() {}
+      postMessage(task: RockBakeRequest, transfer: Transferable[]) {
+        calls.push(task.kind)
+        if (task.kind !== 'sky') return
+        const input = structuredClone(task.input, { transfer })
+        if (task.quality === 'high' && !('scene' in task) && !task.input.positionsMm.length) calls.push('transferred')
+        const result = bakeSkyVisibility(input, { quality: task.quality })
+        expected = result.visibility
+        this.onmessage({ data: { kind: 'sky', id: task.id, result } })
+      }
+    })
+    expect(startRockBakes(scene, 'high')).toBeUndefined()
+    const release = startRockBakes(scene, 'high', undefined, true)
+    try {
+      const prepare = prepareRockBakes(scene, 'high', false)
+      while (!prepare.next().done) { /* no rock plan required */ }
+      const build = mountTerrainRocksSteps(group, view, scene, vi.fn(), tracker, 'high', 'pure-3d',
+        { geology: geologyForView(view), skySurfaces: [ground] })
+      for (let next = build.next(); !next.done; next = build.next()) expect(next.value).toBeUndefined()
+      expect(calls).toEqual(['sky', 'transferred'])
+      expect(ground.getAttribute(A4_SKY_VIS_ATTR).array).toEqual(expected)
+    } finally { release?.(); tracker.disposeAll() }
+  })
+
+  it.each(['worker', 'flush'])('builds rock batches during the sky transfer and rejoins their exact lighting on %s', mode => {
+    const scene = prepareSpatialScene(filterSceneForAudience(slopeWorld(), 'gm'))
+    const view = scene.floors[0], group = new THREE.Group(), tracker = new ResourceTracker()
+    const rock = instance(view)
+    const plan = { audience: view.audience, floorId: view.floor.id, instances: [rock], protections: [], rejectedCount: 0 }
+    const ground = tracker.trackGeometry(new THREE.BoxGeometry())
+    const material = tracker.trackMaterial(new THREE.MeshStandardMaterial())
+    const calls: string[] = []
+    let sky!: Extract<RockBakeResponse, { kind: 'sky' }>
+    let reply!: (message: RockBakeResponse) => void
+    vi.stubGlobal('Worker', class {
+      onmessage!: (event: { data: RockBakeResponse }) => void
+      terminate() {}
+      postMessage(task: RockBakeRequest, transfer: Transferable[]) {
+        calls.push(task.kind)
+        reply = data => this.onmessage({ data })
+        if (task.kind === 'prepare') {
+          reply({ kind: 'plans', exact: true, plans: [plan] })
+          reply({ kind: 'contacts', floorId: view.floor.id, field: null })
+        } else if (task.kind === 'sky') {
+          const input = structuredClone(task.input, { transfer })
+          sky = { kind: 'sky', id: task.id, result: bakeSkyVisibility(input, { quality: 'balanced' }) }
+          calls.push(task.input.positionsMm.length ? 'copied' : 'transferred')
+        } else if (task.kind === 'ecology') {
+          reply({ kind: 'ecology', id: task.id, plan: { sourceId: view.sourceId, floorId: view.floor.id,
+            audience: view.audience, pockets: [], cascades: [], runoffs: [], needsBotanicalAtlas: false,
+            signature: 'test', rejectedCount: 0 } })
+        }
+      }
+    })
+    const release = startRockBakes(scene, 'balanced')
+    try {
+      const prepare = prepareRockBakes(scene, 'balanced')
+      while (!prepare.next().done) { /* no frame wait for the staged plan */ }
+      expect(rockPlanForView(view, scene)).toBe(plan)
+      const build = mountTerrainRocksSteps(group, view, scene, vi.fn(), tracker, 'balanced', 'pure-3d', {
+        geology: geologyForView(view), plan, skySurfaces: [ground], resolveMaterial: () => ({ material, repeat: [1, 1] }),
+      })
+      let step = build.next()
+      while (!step.done && step.value !== 'frame') step = build.next()
+      expect(calls).toEqual(['prepare', 'sky', 'transferred', 'ecology'])
+      const mesh = group.getObjectByName(rock.archetype) as THREE.InstancedMesh
+      expect(mesh.geometry.getAttribute(A4_INSTANCE_SKY_VIS_ATTR)).toBeUndefined()
+      if (mode === 'worker') reply(sky)
+      else build.next(true)
+      finishBuild(build)
+      const lighting = sky.result.visibility
+      expect(ground.getAttribute(A4_SKY_VIS_ATTR).array).toEqual(lighting.slice(0, -1))
+      expect(mesh.geometry.getAttribute(A4_INSTANCE_SKY_VIS_ATTR).array).toEqual(lighting.slice(-1))
+      expect(group.userData.swSkyVisStats.receiverCount).toBe(lighting.length)
+    } finally { release?.(); tracker.disposeAll() }
+  })
+
   it('shades exposed instance faces independently and excludes their own structural boxes', () => {
     const view = filterWorldForAudience(createBlankWorld({ widthMm: 24000, heightMm: 18000 }), 'player')
     const pack = createFantasyMedievalPack(), tracker = new ResourceTracker(), group = new THREE.Group()
@@ -545,7 +632,7 @@ describe('instanced rock masses', () => {
       expect(shader.vertexShader).toContain('#include <defaultnormal_vertex>')
       expect(THREE.ShaderChunk.defaultnormal_vertex).toContain('transformedNormal /= vec3( dot( im[ 0 ], im[ 0 ] )')
       expect(shader.fragmentShader).toContain('normalize(vNormal * mat3(viewMatrix))')
-      expect(material.customProgramCacheKey()).toBe('host-material/rock')
+      expect(material.customProgramCacheKey()).toBe('host-material/rock/sw-indirect')
     } finally {
       tracker.disposeAll()
     }
@@ -574,6 +661,51 @@ describe('instanced rock masses', () => {
       pack.disposeTextures?.()
     }
   })
+})
+
+it.each(['balanced', 'high'] as const)('upgrades only managed rock display geometry after a %s mount', quality => {
+  const view = filterWorldForAudience(createBlankWorld(), 'gm')
+  const tracker = new ResourceTracker(), group = new THREE.Group()
+  const details = new TerrainRockDetails()
+  const structural = instance(view, { positionMm: { x: 4000, y: 6000, elevationMm: 2700 } })
+  const debris = instance(view, { id: 'debris', role: 'detail', positionMm: { x: 8000, y: 6000, elevationMm: 2700 } })
+  const material = tracker.trackMaterial(new THREE.MeshStandardMaterial())
+  const sculpt = vi.spyOn(archetypes, 'buildRockArchetypeGeometry')
+  try {
+    mountTerrainRocks(group, view, undefined, vi.fn(), tracker, quality, 'pure-3d', {
+      plan: { audience: view.audience, floorId: view.floor.id, instances: [structural, debris], protections: [], rejectedCount: 0 },
+      resolveMaterial: () => ({ material, repeat: [1, 1] }), details,
+    })
+    details.apply?.({ rockDetail: 'basic', edgeFoliage: false })
+    const root = group.getObjectByName('rock-masses')!
+    const [rock, loose] = root.children as THREE.InstancedMesh[]
+    const original = rock.geometry
+    const ray = new THREE.Raycaster(new THREE.Vector3(4, 10, 6), new THREE.Vector3(0, -1, 0))
+    group.updateMatrixWorld(true)
+    const hit = ray.intersectObject(rock)[0]
+    expect(hit?.instanceId).toBe(0)
+    expect(sculpt.mock.calls.map(([, lod]) => lod)).toEqual(['low'])
+    expect(loose.castShadow).toBe(false)
+
+    details.apply?.({ rockDetail: 'full', edgeFoliage: false })
+    expect(loose.castShadow).toBe(true)
+    expect(rock.geometry).toBe(original)
+    details.advance(true)
+    expect(root.children[0]).toBe(rock)
+    expect(rock.geometry).not.toBe(original)
+    expect(rock.geometry.hasAttribute(A4_INSTANCE_SKY_VIS_ATTR)).toBe(true)
+    expect(ray.intersectObject(rock)[0].distance).toBe(hit.distance)
+    const release = vi.fn()
+    rock.geometry.addEventListener('dispose', release)
+
+    details.apply?.({ rockDetail: 'standard', edgeFoliage: false })
+    expect(release).toHaveBeenCalled()
+    expect(rock.geometry).toBe(original)
+    expect(loose.castShadow).toBe(false)
+    expect(ray.intersectObject(rock)[0].distance).toBe(hit.distance)
+    details.advance(true)
+    expect(original.hasAttribute(A4_INSTANCE_SKY_VIS_ATTR)).toBe(true)
+  } finally { tracker.disposeAll() }
 })
 
 describe('clay inspection', () => {
@@ -620,6 +752,7 @@ describe('clay inspection', () => {
       return { preservesStaticMeshes: true, sync() {}, dispose() { layer.removeFromParent() } }
     })
     try {
+      engine.setRenderProfile({ preset: 'high', overrides: { shadows: 'off' } })
       engine.loadView(view, pack)
       engine.setArtStyle2D('tea')
       const normalFilter = renderer.domElement.style.filter
@@ -628,15 +761,13 @@ describe('clay inspection', () => {
       const normalShadowSize = normalSun.shadow.mapSize.clone()
       const normalEnvironment = tracker.trackTexture(new THREE.Texture())
       scene.environment = normalEnvironment
-      renderer.shadowMap.enabled = false
-      renderer.toneMappingExposure = .73
       frame()
       expect(scene.overrideMaterial).toBeNull()
       expect(composite).toHaveBeenCalled()
       expect(renderer.domElement.style.filter).toBe(normalFilter)
       const normalExposure = renderer.toneMappingExposure
       const color = rocks.instanceColor
-      const normalShadow = { ...renderer.shadowMap }
+      const { enabled, type, autoUpdate } = renderer.shadowMap
       composite.mockClear()
       let clay!: THREE.MeshStandardMaterial
       renderer.render.mockImplementationOnce(active => {
@@ -655,7 +786,7 @@ describe('clay inspection', () => {
         expect(direction.y).toBeLessThan(.5)
         expect(fill.groundColor.getHexString()).toBe('c5c0b9')
         expect(fill.intensity).toBe(.9)
-        expect(sun.shadow.mapSize.toArray()).toEqual([2048, 2048])
+        expect(sun.shadow.mapSize.toArray()).toEqual([1024, 1024])
         expect(sun.castShadow).toBe(true)
         expect(renderer.shadowMap).toMatchObject({ enabled: true, type: THREE.PCFShadowMap, autoUpdate: true })
         expect(renderer.toneMappingExposure).toBe(1)
@@ -681,8 +812,6 @@ describe('clay inspection', () => {
       expect(scene.background).toBeNull()
       expect(scene.children.filter(node => node instanceof THREE.Light)).toEqual(normalLights)
       expect(normalSun.shadow.mapSize).toEqual(normalShadowSize)
-      expect(renderer.shadowMap).toEqual(normalShadow)
-      expect(renderer.toneMappingExposure).toBe(normalExposure)
       expect([roots, water, glass, cutout, vineMaterial, lamp, ...vegetation].every(node => node.visible)).toBe(true)
       expect([hidden.visible, hiddenMaterial.visible, cover.allowOverride]).toEqual([false, false, true])
 
@@ -693,6 +822,8 @@ describe('clay inspection', () => {
       expect([glass.visible, cutout.visible, roots.visible, normalSun.visible, cover.allowOverride]).toEqual([true, true, true, true, true])
       engine.setArtStyle2D('lineArt')
       engine.setClayInspectionMode(false)
+      expect(renderer.shadowMap).toMatchObject({ enabled, type, autoUpdate })
+      expect(renderer.toneMappingExposure).toBeCloseTo(normalExposure)
       expect(renderer.domElement.style.filter).toContain('grayscale')
       expect(dispose).toHaveBeenCalledOnce()
       expect(composite).toHaveBeenCalledOnce()

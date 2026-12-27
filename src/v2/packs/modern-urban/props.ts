@@ -1,5 +1,6 @@
 import type * as THREE from 'three'
 import type { BuiltProp3D, BuiltPropLight, PropBuildContext, PropCategory, PropV2 } from '@sceneweave/core'
+import { prepareVertexDeformation } from '@sceneweave/core'
 
 type Vec3 = readonly [x: number, y: number, z: number]
 type Outline = readonly (readonly [x: number, y: number])[]
@@ -14,6 +15,23 @@ const cherryBlossom = ['#894f57', '#cf8c89', '#f4c6bc'] as const
 const conifer = ['#274e46', '#4d8061', '#8eae79'] as const
 const streetPalettes = [parkGreen, springLime, cherryBlossom]
 const boughProfile = [[0, -.45], [.33, -.49], [.48, -.39], [.39, -.17], [.27, .08], [.12, .34], [0, .5]]
+
+const crowns = new WeakMap<typeof THREE, Map<number, {
+  base: THREE.BufferGeometry; deform: ReturnType<typeof prepareVertexDeformation>
+}>>()
+function crownTemplate(three: typeof THREE, segments: number, bough: boolean) {
+  let cache = crowns.get(three)
+  if (!cache) crowns.set(three, cache = new Map())
+  const key = bough ? segments : -segments
+  const hit = cache.get(key)
+  if (hit) return hit
+  const base = bough
+    ? new three.LatheGeometry(boughProfile.map(([x, y]) => new three.Vector2(x, y)), segments)
+    : new three.IcosahedronGeometry(.5, segments === 20 ? 2 : 1)
+  const shape = { base, deform: prepareVertexDeformation(base.getAttribute('position').array as Float32Array) }
+  cache.set(key, shape)
+  return shape
+}
 
 function treeVariation(seed: number, offset: number): number {
   const bits = Math.imul(seed ^ (seed >>> 16) ^ offset, 0x45d9f3b)
@@ -114,21 +132,22 @@ class PropModel {
 
   foliage(name: string, size: Vec3, at: Vec3, palette: LeafPalette, phase: number, lift = 0, bough = false): void {
     const { three } = this
-    const geometry = bough
-      ? new three.LatheGeometry(boughProfile.map(([x, y]) => new three.Vector2(x, y)), this.segments)
-      : new three.IcosahedronGeometry(.5, this.view.quality === 'high' ? 2 : 1)
-    const positions = geometry.getAttribute('position')
-    const colors = new Float32Array(positions.count * 3)
+    const { base, deform } = crownTemplate(three, this.segments, bough)
+    const geometry = new three.BufferGeometry().copy(base)
+    geometry.userData = {}
+    const positions = geometry.getAttribute('position').array as Float32Array
+    const colors = new Float32Array(positions.length)
     const [shade, leaf, sun] = palette.map(tone => new three.Color(tone))
     const tint = new three.Color()
-    for (let i = 0; i < positions.count; i++) {
-      const x = positions.getX(i), y = positions.getY(i), z = positions.getZ(i)
+    deform(positions, colors, (i, x, y, z) => {
       const wave = Math.sin(x * 14 + z * 9 + phase) * Math.cos(y * 8 - z * 7 + phase)
       const ripple = 1 + wave * (bough ? .1 * (.5 - y) : .085)
-      positions.setXYZ(i, x * ripple, bough ? y + wave * .07 * Math.hypot(x, z) : y * ripple, z * ripple)
+      positions[i] = x * ripple
+      positions[i + 1] = bough ? y + wave * .07 * Math.hypot(x, z) : y * ripple
+      positions[i + 2] = z * ripple
       const light = three.MathUtils.clamp(.48 + y * .92 - x * .17 + z * .11 + wave * .04 + lift, 0, 1)
-      tint.copy(leaf).lerp(light < .5 ? shade : sun, Math.abs(light * 2 - 1)).toArray(colors, i * 3)
-    }
+      tint.copy(leaf).lerp(light < .5 ? shade : sun, Math.abs(light * 2 - 1)).toArray(colors, i)
+    })
     geometry.setAttribute('color', new three.BufferAttribute(colors, 3))
     const material = this.foliageMaterial ??= new three.MeshStandardMaterial({ vertexColors: true, flatShading: false, roughness: .88 })
     this.mesh(name, geometry.scale(...size), at, material).userData.windCrown = true

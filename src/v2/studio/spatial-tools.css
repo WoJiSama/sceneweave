@@ -24,6 +24,24 @@
 .sw-spatial summary { cursor: pointer; }
 .sw-spatial .sw-check { font-size: .8rem; }
 .sw-space-handles[data-drawing] { pointer-events: auto; touch-action: none; cursor: crosshair; }
+/* Keep the compact glyph inside a full-size pointer and keyboard target. */
+.sw-space-handles .sw-direct-handle { min-width: 32px; min-height: 32px; }
+@media (pointer: fine) {
+  .sw-space-handles .sw-direct-handle[data-kind] {
+    background-clip: padding-box;
+    border: 4px solid transparent;
+    box-shadow: none;
+  }
+  .sw-space-handles .sw-direct-handle::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border: var(--sw-handle-border) solid rgba(255, 253, 248, .92);
+    border-radius: inherit;
+    box-shadow: 0 0 0 2px var(--sw-handle-ring), 0 2px 6px rgba(20, 48, 38, .22);
+  }
+  .sw-space-handles .sw-direct-handle::after { margin: 0; }
+}
 .sw-space-handles .sw-direct-handle svg { width: 17px; height: 17px; }
 .sw-space-handles .sw-handle-guides { stroke-width: 2; stroke: var(--sw-handle-highlight); }
 .sw-space-handles .sw-handle-guides polygon { fill: rgba(70, 180, 164, .11); }

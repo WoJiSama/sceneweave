@@ -29,15 +29,17 @@ export function opticalUniforms() {
     swViewport: { value: new THREE.Vector2() },
     swReconstruct: { value: new THREE.Matrix4() },
     swProject: { value: false },
+    swWaterlineVisible: { value: true },
   }
 }
 export type OpticalUniforms = ReturnType<typeof opticalUniforms>
 
 export function configureOptics(u: OpticalUniforms, env: EnvironmentV2, items: readonly EnclosureV2[],
   camera: RenderCamera, width: number, height: number, sun: THREE.DirectionalLight,
-  elapsed: number, color: THREE.Color, fog: THREE.Scene['fog']) {
+  elapsed: number, color: THREE.Color, fog: THREE.Scene['fog'], showWaterline = true) {
   const sea = env.underwater, horizon = env.sky?.horizonMist
   setEnclosureUniforms(u, items, env.globalWaterLevelMm)
+  u.swWaterlineVisible.value = showWaterline
   u.swEye.value.setFromMatrixPosition(camera.matrixWorld)
   u.swReconstruct.value.multiplyMatrices(camera.matrixWorld, camera.projectionMatrixInverse)
   u.swViewport.value.set(2 / width, 2 / height)
@@ -84,6 +86,7 @@ export const mediumOptics = /* glsl */ `
   uniform vec3 swEye, swOrthoDirection, swSun, swLight, swAir, swShallow, swDeep, swHorizon;
   uniform vec4 swSea, swBeam, swAerial;
   uniform bool swOrtho;
+  uniform bool swWaterlineVisible;
   vec3 swRayOffset = vec3(0.0);
   #define swRayEye (swEye + swRayOffset)
   void swSetRayOrigin(vec3 offset) { swRayOffset = offset; }
@@ -278,6 +281,7 @@ export const mediumOptics = /* glsl */ `
     }
     path.light += path.through * (1.0 - trans) * h;
     path.through *= trans;
+    path.coverage = 1.0 - dot(trans, vec3(.2126, .7152, .0722));
   }
   #endif
   // Primitive of clamp(h, 0, 1). Use a trapezoid for spans within one
@@ -375,12 +379,14 @@ export const mediumOptics = /* glsl */ `
     if (wetA) {
       path.light += path.through * water.light;
       path.through *= water.through;
+      path.coverage += (1.0 - path.coverage) * water.coverage;
     } else swAirSpan(path, a, t, ray, sky);
     if (crossing) {
-      swWaterline(path, ray, t);
+      if (swWaterlineVisible) swWaterline(path, ray, t);
       if (wetB) {
         path.light += path.through * water.light;
         path.through *= water.through;
+        path.coverage += (1.0 - path.coverage) * water.coverage;
       } else swAirSpan(path, t, b, ray, sky);
     }
     #endif

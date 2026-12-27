@@ -1,23 +1,26 @@
-import { bridgeRailIds, effectiveFluidBridgeProfile, getTacticalGrid, getTokenFootprintMm, hexCellCenterMm, hexCellCornersMm, isLayerHidden, isLayerLocked, measurePathDeckMm, projectFluidCenterlineMm,
+import { bridgeRailIds, effectiveFluidBridgeProfile, getTacticalGrid, getTokenFootprintMm, hexCellCenterMm, hexCellCornersMm, isLayerHidden, isLayerLocked, isSolidPlanLayer, measurePathDeckMm, projectFluidCenterlineMm,
   pointInPolygonMm, pointInResolvedMask, pointInWaterPolygon, projectEditorView, propFixtureGlow, propGlowPoint, propRotationAxes, resolveEntityPackId, resolveVisuals, themePlanAppearance, transformPropSightlinesToWorldMm, withFloorHeightfield } from '@sceneweave/core'
 import type {
   ArtStyle2D, BoundsMm, DerivedJunctionV2, EmbeddedAssetV2, Id, MaterialCategory, NaturalSurfaceStrokeV2, OpeningV2, PathSectionMm, PathV2, PointMm,
-  PropCategory, PropGlowV2, PropV2, ResolvedMaskPolygonV2, SurfaceAssetRefV2, SurfaceTones, TacticalGridV2, TerrainAreaV2, TerrainHeightfieldV2, WallV2, WorldViewV2,
+  PropCategory, PropGlowV2, PropV2, ResolvedMaskPolygonV2, ResolvedPlanViewSlice, SurfaceAssetRefV2, SurfaceTones, TacticalGridV2, TerrainAreaV2, TerrainHeightfieldV2, WallV2, WorldViewV2,
 } from '@sceneweave/core'
-import { bindGeologyToView, geologyForView, localEnvironment, daylightTime, lightReach, windowLights, decodeHeightfieldRle, hasNonZeroHeightfield, isWindTree, mapLight, projectRoadEndsMm, roadLandingsMm, sampleHeightfieldNormal, terrainAreaOrder, townPavingMm,
+import { bindGeologyToView, geologyForView, planLayerFootprints, planPatchOutlines, localEnvironment, daylightTime, lightReach, windowLights, decodeHeightfieldRle, hasNonZeroHeightfield, isWindTree, mapLight, projectRoadEndsMm, roadLandingsMm, terrainAreaOrder, townPavingMm,
   usesNaturalSurfaceColor, inspectTerrain, terrainBandRaster, terrainColor, terrainRange, type TerrainAnalysis, type TerrainSculptConfig } from '@sceneweave/terrain'
 import { paintEnvironment, planEnvironment } from './environment-paint.js'
 import { drawMapLabels } from './map-labels.js'
-import { drawEnclosures2D, drawSpatialGround } from './spatial-paint.js'
+import { drawEnclosures2D, drawSpatialGround, type SlicedGround2D } from './spatial-paint.js'
 import type { MapLabelMode } from '@sceneweave/core'
 import { drawBuildingAttachments2D, drawBuildingFacade2D, drawBuildingRoofPattern2D, getBuildingDetails2D } from './building-appearance.js'
 import { daylightPainter } from './daylight.js'
 import { spriteBatch } from './sprite-batch.js'
 import { grassPainter, type GrassTuft } from './grass-paint.js'
 import type { EnvironmentMotion2D } from './environment-motion.js'
-import { canvasFluidField, paintFluid } from './fluid-paint.js'
+import { canvasFluidField, paintFluid, prepareWaterPainter } from './fluid-paint.js'
 import { drawWaterRelations2D, traceWaterFragment } from './water-relations-paint.js'
 import { drawNaturalGround2D, paintRainFilm } from './natural-paint.js'
+import { planDisplaySections2D, prewarmPlanSamples } from './plan-ground.js'
+import { basePlanBoard, clipOutsidePlanFootprints, matchingPlanSlice2D, paintPlanCues, paintPlanLowClouds, PlanSliceCache2D,
+  tracePlanFootprints } from './plan-slice-paint.js'
 import { drawModuleSymbol, hasModuleSymbol, type ModuleAppearance } from './prop-relations-paint.js'
 import type { HitResult2D } from './editor2d.js'
 import type { SnapGuide2D } from './snap2d.js'
@@ -196,6 +199,7 @@ export function hitTestHandle2D(handles: readonly SelectionHandle2D[], screenPoi
 export type SurfaceTheme2D = 'light' | 'dark'
 
 export interface Render2DOptions {
+  planSlice?: ResolvedPlanViewSlice
   /** The original-style editor surface. Omit to use the legacy map palette. */
   surfaceTheme?: SurfaceTheme2D
   labelMode?: MapLabelMode
@@ -252,12 +256,13 @@ function resolvePackSurfaceUrl(ref: Extract<SurfaceAssetRefV2, { source: 'pack' 
   return `${base}assets/packs/${ref.packId}/textures/surfaces/${ref.surfaceKey}-color.webp`
 }
 
-export function createTextureCache2D(onImageLoaded?: () => void): TextureCache2D & { clear(): void } {
+export function createTextureCache2D(onImageSettled?: () => void): TextureCache2D & { clear(): void; readonly pending: boolean } {
   type Entry = { url: string; image?: HTMLImageElement; ready: Promise<void>; cancel: () => void; asset: WeakRef<EmbeddedAssetV2> }
   type UrlEntry = { image?: HTMLImageElement; failed?: boolean; cancel: () => void }
   let dormant = new WeakMap<EmbeddedAssetV2, { url: string; image?: WeakRef<HTMLImageElement> }>()
   let images = new WeakMap<EmbeddedAssetV2, Entry>()
   const urlEntries = new Map<string, UrlEntry>()
+  let loadingUrls = 0
   const retained = new Set<Entry>()
   const loading = new Set<Entry>()
   // Keep recently used editor images strongly reachable. Export uses a short-lived cache for the whole output.
@@ -269,10 +274,12 @@ export function createTextureCache2D(onImageLoaded?: () => void): TextureCache2D
     if (cached) return cached.failed ? undefined : cached.image
     const image = new Image()
     let active = true
+    loadingUrls++
     const entry: UrlEntry = {
       cancel() {
         if (!active) return
         active = false
+        loadingUrls--
         image.onload = null
         image.onerror = null
         image.removeAttribute?.('src')
@@ -281,9 +288,11 @@ export function createTextureCache2D(onImageLoaded?: () => void): TextureCache2D
     const fail = () => {
       if (!active) return
       active = false
+      loadingUrls--
       entry.failed = true
       image.onload = null
       image.onerror = null
+      onImageSettled?.()
     }
     image.onerror = fail
     image.onload = async () => {
@@ -297,10 +306,11 @@ export function createTextureCache2D(onImageLoaded?: () => void): TextureCache2D
       if (!active) return
       if (!image.naturalWidth || !image.naturalHeight) return fail()
       active = false
+      loadingUrls--
       entry.image = image
       image.onload = null
       image.onerror = null
-      onImageLoaded?.()
+      onImageSettled?.()
     }
     urlEntries.set(url, entry)
     try {
@@ -344,6 +354,7 @@ export function createTextureCache2D(onImageLoaded?: () => void): TextureCache2D
       dormant.set(asset, { url })
       images.delete(asset)
       settle()
+      onImageSettled?.()
     }
     const entry: Entry = {
       url,
@@ -366,14 +377,14 @@ export function createTextureCache2D(onImageLoaded?: () => void): TextureCache2D
       if (!image.naturalWidth || !image.naturalHeight) return fail()
       entry.image = image
       settle()
-      if (onImageLoaded) {
+      if (onImageSettled) {
         retained.add(entry)
         trim()
-        onImageLoaded()
+        onImageSettled()
       }
     }
     images.set(asset, entry)
-    if (onImageLoaded) loading.add(entry)
+    loading.add(entry)
     image.src = url
     return entry
   }
@@ -392,6 +403,7 @@ export function createTextureCache2D(onImageLoaded?: () => void): TextureCache2D
   }
 
   return {
+    get pending() { return loading.size > 0 || loadingUrls > 0 },
     get: asset => load(asset)?.image,
     getUrl: loadUrl,
     async preload(assets) {
@@ -815,8 +827,6 @@ type ContourSegmentMm = { elevationMm: number; major: boolean; a: PointMm; b: Po
 type HeightfieldCells = { firstCol: number; endCol: number; firstRow: number; endRow: number }
 
 // Corners start at the upper left and run clockwise. Shared edges always interpolate in the same direction.
-const contourCorners = [[0, 0], [1, 0], [1, 1], [0, 1]] as const
-const contourEdges = [[0, 1], [1, 2], [3, 2], [0, 3]] as const
 const contourCases = [
   [], [0, 3], [0, 1], [1, 3], [1, 2], [], [0, 2], [2, 3],
   [2, 3], [0, 2], [], [1, 2], [1, 3], [0, 1], [0, 3], [],
@@ -824,13 +834,14 @@ const contourCases = [
 const saddleAroundRightAndLeft = [0, 1, 2, 3] as const
 const saddleAroundTopLeftAndBottomRight = [0, 3, 1, 2] as const
 
-function contourCrossing(edge: 0 | 1 | 2 | 3, corners: readonly number[], elevationMm: number,
-  x: number, y: number, size: number): PointMm {
-  const [from, to] = contourEdges[edge]
-  const [x0, y0] = contourCorners[from]
-  const [x1, y1] = contourCorners[to]
-  const t = (elevationMm - corners[from]) / (corners[to] - corners[from])
-  return { x: x + Math.round((x0 + (x1 - x0) * t) * size), y: y + Math.round((y0 + (y1 - y0) * t) * size) }
+function contourCrossing(edge: 0 | 1 | 2 | 3, nw: number, ne: number, se: number, sw: number,
+  elevationMm: number, x: number, y: number, size: number): PointMm {
+  switch (edge) {
+    case 0: return { x: x + Math.round((elevationMm - nw) / (ne - nw) * size), y }
+    case 1: return { x: x + size, y: y + Math.round((elevationMm - ne) / (se - ne) * size) }
+    case 2: return { x: x + Math.round((elevationMm - sw) / (se - sw) * size), y: y + size }
+    case 3: return { x, y: y + Math.round((elevationMm - nw) / (sw - nw) * size) }
+  }
 }
 
 function* marchContours(hf: TerrainHeightfieldV2, samples: Int32Array, stepMm: number,
@@ -843,7 +854,6 @@ function* marchContours(hf: TerrainHeightfieldV2, samples: Int32Array, stepMm: n
       const first = (Math.floor(Math.min(nw, ne, se, sw) / stepMm) + 1) * stepMm
       const last = Math.max(nw, ne, se, sw)
       if (first > last) continue
-      const corners = [nw, ne, se, sw]
       const x = originMm.x + col * size, y = originMm.y + row * size
       for (let elevationMm = first; elevationMm <= last; elevationMm += stepMm) {
         const major = elevationMm % INDEX_CONTOUR_STEP_MM === 0
@@ -857,8 +867,8 @@ function* marchContours(hf: TerrainHeightfieldV2, samples: Int32Array, stepMm: n
           edges = determinant >= 0 ? saddleAroundRightAndLeft : saddleAroundTopLeftAndBottomRight
         }
         for (let j = 0; j < edges.length; j += 2) {
-          const a = contourCrossing(edges[j], corners, elevationMm, x, y, size)
-          const b = contourCrossing(edges[j + 1], corners, elevationMm, x, y, size)
+          const a = contourCrossing(edges[j], nw, ne, se, sw, elevationMm, x, y, size)
+          const b = contourCrossing(edges[j + 1], nw, ne, se, sw, elevationMm, x, y, size)
           if (a.x !== b.x || a.y !== b.y) yield { elevationMm, major, a, b }
         }
       }
@@ -936,9 +946,15 @@ function* drawHeightfield(ctx: Context, hf: TerrainHeightfieldV2 | undefined, st
         ctx.fillRect(x, y, size, size)
         continue
       }
-      const normal = sampleHeightfieldNormal(hf, x + size / 2, y + size / 2, samples)
+      // The centre of this cell has a known bilinear weight of 1/2. Read
+      // its four vertices directly instead of locating them again in mm.
+      const i = row * cols + col
+      const a = samples[i], b = samples[i + 1], c = samples[i + cols], d = samples[i + cols + 1]
+      const dx = (b - a + d - c) / (2 * size), dz = (c - a + d - b) / (2 * size)
+      if (!dx && !dz) continue
+      const length = Math.hypot(dx, 1, dz)
       // Light from the upper left, with the illumination of level ground subtracted.
-      const light = (normal.y - normal.x - normal.z - 1) / Math.sqrt(3)
+      const light = (1 / length + dx / length + dz / length - 1) / Math.sqrt(3)
       if (Math.abs(light) < 0.02) continue
       ctx.fillStyle = light < 0 ? palette.ink : palette.paper
       ctx.globalAlpha = Math.min(0.15, 0.18 * Math.abs(light))
@@ -3481,7 +3497,7 @@ function visibleSurfaces(view: WorldViewV2, visible: BoundsMm, pixel: number, gr
 
 type VisibleSurfaces = ReturnType<typeof visibleSurfaces>
 
-function drawBackdrop(ctx: Context, viewport: Viewport2D, style: ArtStyle2D, bounds: BoundsMm, surface?: SurfaceAppearance2D): void {
+function drawBackdrop(ctx: Context, viewport: Viewport2D, style: ArtStyle2D, bounds: BoundsMm | undefined, surface?: SurfaceAppearance2D): void {
   let paint: string | CanvasGradient = surface?.table ?? palettes[style].table
   if (style === 'original' && !surface) {
     const wash = ctx.createLinearGradient(0, 0, viewport.widthPx * 0.75, viewport.heightPx)
@@ -3492,7 +3508,7 @@ function drawBackdrop(ctx: Context, viewport: Viewport2D, style: ArtStyle2D, bou
   }
   ctx.fillStyle = paint
   ctx.fillRect(0, 0, viewport.widthPx, viewport.heightPx)
-  if (surface === originalSurfaces.light) {
+  if (surface === originalSurfaces.light && bounds) {
     // Keep the shadow in screen space, including when the board is a cached bitmap.
     const { x, y } = worldMmToScreen(bounds, viewport)
     const scale = viewport.zoomPxPerM / 1000
@@ -3641,7 +3657,13 @@ export interface CameraRaster2D {
 export function drawCameraMotion2D(ctx: Context, view: WorldViewV2, viewport: Viewport2D,
   options: Render2DOptions, textures: TextureCache2D, motion: EnvironmentMotion2D, raster?: CameraRaster2D): CameraRaster2D {
   const { widthPx, heightPx, zoomPxPerM, centerMm } = viewport
-  const bounds = view.boundsMm
+  const slice = matchingPlanSlice2D(view, options.planSlice)
+  const bounds = slice?.layers.filter(isSolidPlanLayer).reduce((combined, layer) => {
+    const b = layer.view.boundsMm
+    const x = Math.min(b.x, combined.x), y = Math.min(b.y, combined.y)
+    return { x, y, width: Math.max(b.x + b.width, combined.x + combined.width) - x,
+      height: Math.max(b.y + b.height, combined.y + combined.height) - y }
+  }, view.boundsMm) ?? view.boundsMm
   const scale = zoomPxPerM / 1000
   const board = worldMmToScreen(bounds, viewport)
   const width = bounds.width * scale, height = bounds.height * scale
@@ -3682,7 +3704,7 @@ export function drawCameraMotion2D(ctx: Context, view: WorldViewV2, viewport: Vi
   const style = options.tacticalContrast ? 'lineArt' : view.environment.artStyle2D
   const surface = style === 'original' && options.surfaceTheme ? originalSurfaces[options.surfaceTheme] : undefined
   if (options.transparentBackground) ctx.clearRect(0, 0, widthPx, heightPx)
-  else drawBackdrop(ctx, viewport, style, bounds, surface)
+  else drawBackdrop(ctx, viewport, style, slice ? basePlanBoard(slice) : bounds, surface)
   ctx.drawImage(raster.canvas, center.x - w / 2, center.y - h / 2, w, h)
   ctx.restore()
   return raster
@@ -3699,22 +3721,177 @@ function drawWorldView(...args: Parameters<typeof drawWorldSteps>) {
   for (const _step of drawWorldSteps(...args)) { /* Synchronous interaction or export. */ }
 }
 
-/** The first drawing is isolated from the live canvas until masks and labels
- * are complete. Reuse its sampled tiles for the first animated repaint. */
+const opaquePlanCoverage = new WeakMap<WorldViewV2, ReturnType<typeof planLayerFootprints>>()
+function playerMaskCover(view: WorldViewV2) {
+  let coverage = opaquePlanCoverage.get(view)
+  if (!coverage) {
+    // A glass dome or a tree can have a wide picking footprint and still
+    // leave a view of the lower floor. Only opaque surfaces cover a mask.
+    const surfaces = bindGeologyToView({ ...view, props: [], paths: [], walls: [], enclosures: [],
+      terrainAreas: view.terrainAreas.filter(area => area.kind !== 'water') }, geologyForView(view))
+    coverage = planLayerFootprints(surfaces)
+    opaquePlanCoverage.set(view, coverage)
+  }
+  return coverage
+}
+
+/** Isolate each staged drawing until masks and labels are complete. The
+ * foreground and moving layers can then be published in a single operation. */
 export function* drawOpeningPlan(ctx: Context, view: WorldViewV2, viewport: Viewport2D, options: Render2DOptions,
   textures: TextureCache2D, motion: EnvironmentMotion2D) {
+  // A single-floor project, audience switch or raised deck may have no
+  // speculative work. The fitted editor now knows its exact resolution.
+  if (view.floor.nature && !motion.cache.surface.ground && !options.tacticalContrast) {
+    const pixel = 1000 / viewport.zoomPxPerM
+    const visible = visibleBoardRect(view.boundsMm, viewport, pixel)
+    if (visible.width === view.boundsMm.width && visible.height === view.boundsMm.height) {
+      prewarmPlanSamples(ctx.canvas.ownerDocument, view, pixel)
+    }
+  }
   const sheet = ctx.canvas.ownerDocument.createElement('canvas')
   sheet.width = ctx.canvas.width
   sheet.height = ctx.canvas.height
   const target = sheet.getContext('2d')!
   target.scale(sheet.width / viewport.widthPx, sheet.height / viewport.heightPx)
-  yield* drawWorldSteps(target, view, viewport, options, textures, undefined, undefined, motion, true, undefined, ctx)
+  yield* drawWorldSteps(target, view, viewport, options, textures, undefined, undefined, motion, false, undefined, true)
   return sheet
 }
 
 function* drawWorldSteps(ctx: Context, source: WorldViewV2, viewport: Viewport2D,
   options: Render2DOptions, textureCache: TextureCache2D, prepared?: VisibleSurfaces, replacements?: PositionedReplacements,
-  motion?: EnvironmentMotion2D, interactive = false, cameraOwner?: Context, owner = cameraOwner): Generator<void> {
+  motion?: EnvironmentMotion2D, interactive = false, cameraOwner?: Context, opening = false): Generator<void> {
+  const slice = matchingPlanSlice2D(source, options.planSlice)
+  if (!slice) {
+    yield* drawFloorSteps(ctx, source, viewport, options, textureCache, prepared, replacements, motion, interactive, cameraOwner, opening)
+    return
+  }
+  if (![viewport.zoomPxPerM, viewport.widthPx, viewport.heightPx].every(value => Number.isFinite(value) && value > 0)) return
+  const style = options.tacticalContrast ? 'lineArt' : source.environment.artStyle2D
+  const surface = style === 'original' && options.surfaceTheme ? originalSurfaces[options.surfaceTheme] : undefined
+  const overlay = options.backdropMode === 'transparent-overlay'
+  const transparent = overlay || options.transparentBackground
+  const board = basePlanBoard(slice)
+  ctx.clearRect(0, 0, viewport.widthPx, viewport.heightPx)
+  if (!transparent && !cameraOwner) drawBackdrop(ctx, viewport, style, board, surface)
+  const solid = slice.layers.filter(isSolidPlanLayer)
+  const pixel = 1000 / viewport.zoomPxPerM
+  const frame = { x: viewport.centerMm.x - viewport.widthPx * pixel / 2, y: viewport.centerMm.y - viewport.heightPx * pixel / 2,
+    width: viewport.widthPx * pixel, height: viewport.heightPx * pixel }
+  const cache = motion?.cache.slices ?? new PlanSliceCache2D()
+  const edit = source.audience === 'gm' && !slice.readOnly
+  const plain: Render2DOptions = { backdropMode: options.backdropMode, transparentBackground: options.transparentBackground,
+    tacticalContrast: options.tacticalContrast, surfaceTheme: options.surfaceTheme, showBuildingRoofs: options.showBuildingRoofs,
+    labelMode: options.labelMode, showGrid: false }
+  const cloudBands = !transparent && style !== 'lineArt' ? [...slice.visibleLowClouds]
+    .sort((a, b) => a.baseElevationMm - b.baseElevationMm) : []
+  const sections = !overlay && slice.hostSections.length
+    ? motion?.ground.forSlice(slice) ?? planDisplaySections2D(slice) : []
+  const cutIds = new Set(slice.hostSections.flatMap(host => host.excavationIds))
+  const worldTransform = () => {
+    ctx.translate(viewport.widthPx / 2, viewport.heightPx / 2)
+    ctx.scale(1 / pixel, 1 / pixel)
+    ctx.translate(-viewport.centerMm.x, -viewport.centerMm.y)
+  }
+  const clouds = (elevationMm: number, view: WorldViewV2) => {
+    const firstLater = cloudBands.findIndex(band => band.baseElevationMm > elevationMm)
+    const bands = cloudBands.splice(0, firstLater < 0 ? cloudBands.length : firstLater)
+    paintPlanLowClouds(ctx, view, viewport, bands, options.surfaceTheme, motion, interactive)
+  }
+  let lastView: WorldViewV2 | undefined
+  for (const [i, layer] of solid.entries()) {
+    const active = layer.floorId === slice.activeFloorId
+    const display = layer.floorId === slice.displayFloorId
+    let view = active ? source : visibleLayerView2D(layer.view)
+    if (view.environment.artStyle2D !== source.environment.artStyle2D) {
+      view = bindGeologyToView({ ...view, environment: { ...view.environment, artStyle2D: source.environment.artStyle2D } }, geologyForView(view))
+    }
+    clouds(layer.elevationMm, lastView ?? view)
+    lastView = view
+    const live = display ? motion : undefined
+    const editable = active && edit
+    const layerSurfaces = prepared ? visibleSurfaces(view, visibleBoardRect(view.boundsMm, viewport, pixel), pixel,
+      options.grid ?? getTacticalGrid(view)) : undefined
+    const worldOptions = { ...plain,
+      hideFluidDecorations: editable && options.hideFluidDecorations,
+      showNaturalProtection: editable && options.showNaturalProtection,
+      traceOverlay: editable && options.traceOverlay,
+      terrainAnalysis: editable ? options.terrainAnalysis ?? 'off' as const : 'off' as const,
+      previewOverlay: editable && options.previewOverlay?.terrainDraft ? { terrainDraft: options.previewOverlay.terrainDraft } : undefined,
+      bakedPropThumbnails: active ? options.bakedPropThumbnails : undefined,
+    }
+    const ground: SlicedGround2D = {
+      showOcean: slice.showOcean,
+      cutIds,
+      sections: display ? sections : [],
+      prepared: live?.ground.forView(layer.view),
+    }
+    const floorBoard = i === 0 && !!board
+    if (!overlay) {
+      const pass: PlanFloorPass2D = { kind: 'world', board: floorBoard, ground }
+      if (display || !ctx.canvas?.ownerDocument) {
+        yield* drawFloorSteps(ctx, view, viewport, worldOptions, textureCache, layerSurfaces, editable ? replacements : undefined,
+          live, interactive, cameraOwner, opening, pass)
+      } else {
+        yield* cache.paint(ctx, `floor/${view.floor.id}`, [view, viewport, worldOptions, floorBoard, ground.showOcean, [...cutIds], layer.depthFade], function* (target) {
+          yield* drawFloorSteps(target, view, viewport, worldOptions, textureCache, layerSurfaces, undefined, undefined, interactive, cameraOwner, opening, pass)
+          if (layer.depthFade > 0) {
+            target.save()
+            target.globalCompositeOperation = 'source-atop'
+            target.globalAlpha = layer.depthFade * .8
+            target.fillStyle = style === 'lineArt' ? '#f3f3ef' : options.surfaceTheme === 'light' ? '#cfddd6' : '#95aebc'
+            target.fillRect(0, 0, viewport.widthPx, viewport.heightPx)
+            target.restore()
+          }
+        })
+      }
+    }
+    if (i === solid.length - 1) clouds(Infinity, view)
+    const above = solid.slice(i + 1)
+    ctx.save()
+    try {
+      if (above.length) {
+        const transform = ctx.getTransform()
+        worldTransform()
+        for (const layer of above) clipOutsidePlanFootprints(ctx, frame, planLayerFootprints(visibleLayerView2D(layer.view)))
+        ctx.setTransform(transform.a, transform.b, transform.c, transform.d, transform.e, transform.f)
+      }
+      if (display) {
+        const environment = live?.preview ? { ...view.environment, visuals3D: live.preview } : view.environment
+        yield* paintPlanCues(ctx, viewport, view, slice, options.surfaceTheme, cache, environment, options.labelMode)
+      }
+      const decoration = { ...(editable ? options : plain), showGrid: display && (options.showGrid ?? true), grid: options.grid,
+        gridSizeMm: options.gridSizeMm, entranceOpeningId: display ? options.entranceOpeningId : undefined,
+        terrainAnalysis: overlay && editable ? options.terrainAnalysis : undefined,
+        previewOverlay: editable && options.previewOverlay ? { ...options.previewOverlay,
+          terrainDraft: overlay ? options.previewOverlay.terrainDraft : undefined } : undefined }
+      yield* drawFloorSteps(ctx, view, viewport, decoration, textureCache, layerSurfaces, editable ? replacements : undefined, live,
+        interactive, cameraOwner, false, { kind: 'editor' })
+    } finally { ctx.restore() }
+    if (view.audience === 'player' && view.privacyMasks.length) {
+      const visible = visibleBoardRect(view.boundsMm, viewport, pixel)
+      if (visible.width <= 0 || visible.height <= 0) continue
+      ctx.save()
+      try {
+        ctx.globalAlpha = 1
+        ctx.globalCompositeOperation = 'source-over'
+        ctx.filter = 'none'
+        ctx.shadowColor = 'transparent'
+        worldTransform()
+        ctx.beginPath()
+        ctx.rect(visible.x, visible.y, visible.width, visible.height)
+        ctx.clip()
+        if (overlay) for (const layer of above) clipOutsidePlanFootprints(ctx, frame, playerMaskCover(visibleLayerView2D(layer.view)))
+        drawMasks(ctx, view, queryMasks(view.privacyMasks, visible, 2 * pixel), visible, pixel)
+      } finally { ctx.restore() }
+    }
+  }
+}
+
+type PlanFloorPass2D = { kind: 'world'; board: boolean; ground: SlicedGround2D } | { kind: 'editor' }
+
+function* drawFloorSteps(ctx: Context, source: WorldViewV2, viewport: Viewport2D,
+  options: Render2DOptions, textureCache: TextureCache2D, prepared?: VisibleSurfaces, replacements?: PositionedReplacements,
+  motion?: EnvironmentMotion2D, interactive = false, cameraOwner?: Context, opening = false, pass?: PlanFloorPass2D): Generator<void> {
   const { centerMm, zoomPxPerM, widthPx, heightPx } = viewport
   if (![zoomPxPerM, widthPx, heightPx].every(value => Number.isFinite(value) && value > 0)) return
   const pixel = 1000 / zoomPxPerM
@@ -3733,7 +3910,7 @@ function* drawWorldSteps(ctx: Context, source: WorldViewV2, viewport: Viewport2D
   const originalBounds = view.boundsMm
   const bounds = expansion?.boundsMm ?? originalBounds
   const visible = visibleBoardRect(bounds, viewport, pixel)
-  const overlay = options.backdropMode === 'transparent-overlay'
+  const overlay = pass ? pass.kind === 'editor' : options.backdropMode === 'transparent-overlay'
   const transparent = overlay || options.transparentBackground === true
   const grid = options.grid ?? getTacticalGrid(view)
   const exportTexture = prepared && createExportTextures()
@@ -3780,13 +3957,15 @@ function* drawWorldSteps(ctx: Context, source: WorldViewV2, viewport: Viewport2D
     ctx.shadowOffsetY = 0
     ctx.imageSmoothingEnabled = true
     ctx.imageSmoothingQuality = 'high'
-    ctx.clearRect(0, 0, widthPx, heightPx)
-    if (!transparent && !cameraOwner) drawBackdrop(ctx, viewport, style, bounds, surface)
+    if (!pass) {
+      ctx.clearRect(0, 0, widthPx, heightPx)
+      if (!transparent && !cameraOwner) drawBackdrop(ctx, viewport, style, bounds, surface)
+    }
     ctx.translate(widthPx / 2, heightPx / 2)
     ctx.scale(1 / pixel, 1 / pixel)
     ctx.translate(-centerMm.x, -centerMm.y)
-    if (!transparent) {
-      if (!onPaper || cameraOwner) {
+    if (!transparent && (!pass || pass.kind === 'world' && pass.board)) {
+      if (pass || !onPaper || cameraOwner) {
         ctx.fillStyle = surface?.board ?? palette.board
         ctx.fillRect(bounds.x, bounds.y, bounds.width, bounds.height)
       }
@@ -3794,14 +3973,20 @@ function* drawWorldSteps(ctx: Context, source: WorldViewV2, viewport: Viewport2D
       ctx.lineWidth = 2.6 * pixel
       ctx.strokeRect(originalBounds.x, originalBounds.y, originalBounds.width, originalBounds.height)
     }
-    if (expansion) drawExpansion(ctx, originalBounds, bounds, pixel, onPaper)
+    if (expansion && pass?.kind !== 'world') drawExpansion(ctx, originalBounds, bounds, pixel, onPaper)
     if (visible.width <= 0 || visible.height <= 0) return
     ctx.beginPath()
     ctx.rect(bounds.x, bounds.y, bounds.width, bounds.height)
     ctx.clip()
 
-    const patchOutlines = view.floor.terrainDomain === 'patches' && !preview?.terrainDraft
-      ? geologyForView(source).patchOutlines(view.floor.id) : undefined
+    const terrainPatches = view.floor.terrainDomain === 'patches' ? planPatchOutlines(source) : undefined
+    const patchOutlines = !preview?.terrainDraft ? terrainPatches : undefined
+    const clipPatches = (target: Context) => {
+      if (!terrainPatches) return
+      target.beginPath()
+      tracePlanFootprints(target, terrainPatches)
+      target.clip('evenodd')
+    }
     function* drawRelief(target: Context, field: TerrainHeightfieldV2 | undefined, analysis: TerrainAnalysis | undefined) {
       if (!patchOutlines) {
         yield* drawHeightfield(target, field, style, visible, pixel, analysis)
@@ -3852,9 +4037,24 @@ function* drawWorldSteps(ctx: Context, source: WorldViewV2, viewport: Viewport2D
         ? { ...view, environment: { ...view.environment, visuals3D: motion.preview } } : view
       const settings = resolveVisuals(paintView.environment)
       const sun = mapLight(view.environment, settings.light)
+      const partial = pass?.kind === 'world' && !pass.board
       const local = style !== 'lineArt' && !traceOverlay && !transparent
         ? planEnvironment(source, localEnvironment(paintView, view.audience === 'gm' ? motion?.draft : undefined)) : undefined
       const useNature = view.floor.nature && view.floor.nature.enabled !== false
+      // Resolve visible banks and buildings while the worker samples the
+      // floor. Static and animated water share the exact same flow strokes.
+      // Compositing order, including the final privacy mask, is unchanged.
+      const environmentVisible = !tactical && style !== 'lineArt' && !traceOverlay && !options.showNaturalProtection && !transparent
+      const water = motion && environmentVisible
+        ? yield* prepareWaterPainter(paintView, terrain.filter(area => area.kind === 'water'), visible, pixel, local) : undefined
+      const buildingDetails = !tactical
+        ? rooms.flatMap(room => {
+          if (pixel > 85 && !options.showBuildingRoofs && room.purpose !== 'district-exterior') return []
+          const layout = getBuildingDetails2D(view, room, options.showBuildingRoofs)
+          return layout ? [{ room, layout }] : []
+        }) : []
+      const paving = townPavingMm(view)
+      yield
       let tufts: GrassTuft[] | undefined
       if (useNature) {
         ctx.save()
@@ -3862,10 +4062,11 @@ function* drawWorldSteps(ctx: Context, source: WorldViewV2, viewport: Viewport2D
         ctx.beginPath()
         ctx.rect(x, y, width, height)
         ctx.clip()
+        if (partial) clipPatches(ctx)
         const contactView = replacements?.props.size
           ? { ...view, props: view.props.map(prop => replacements.props.get(prop) ?? prop) } : view
         tufts = yield* drawNaturalGround2D(ctx, contactView, expansion ? visibleBoardRect(originalBounds, viewport, pixel) : visible, pixel,
-          view.audience === 'gm' && options.showNaturalProtection === true, motion?.coarseGround, motion?.deferGround, owner)
+          view.audience === 'gm' && options.showNaturalProtection === true, motion?.coarseGround, motion?.deferGround, motion?.cache.surface)
         const wet = settings.surface.wet
         if (wet && style !== 'lineArt' && !options.showNaturalProtection) {
           ctx.fillStyle = `rgba(10,33,41,${wet * 0.0028})`
@@ -3874,8 +4075,6 @@ function* drawWorldSteps(ctx: Context, source: WorldViewV2, viewport: Viewport2D
         ctx.restore()
         if (!transparent) ctx.strokeRect(x, y, width, height)
       }
-      const environmentVisible = !tactical && style !== 'lineArt' && !traceOverlay && !options.showNaturalProtection && !transparent
-      const paving = townPavingMm(view)
       const paintArea = (area: TerrainAreaV2) => {
         if (paving?.pieces.has(area)) return
         if (!useNature || !usesNaturalSurfaceColor(area)) {
@@ -3902,19 +4101,26 @@ function* drawWorldSteps(ctx: Context, source: WorldViewV2, viewport: Viewport2D
       let trees: ReturnType<EnvironmentMotion2D['prepare']>
       if (environmentVisible) {
         const grass = tufts?.length && !underlayImage ? grassPainter(tufts, view.floor.nature!.grass, style, pixel, local) : undefined
-        if (motion) trees = motion.prepare(ctx, paintView, visible, pixel, terrain.filter(area => area.kind === 'water'), grass, interactive, props, settings, local)
+        if (motion) trees = motion.prepare(ctx, paintView, visible, pixel, water, grass, interactive, props, settings, local)
         else grass?.(ctx, { x: 0, y: 0 }, 0)
       }
       yield
       const field = preview?.terrainDraft ?? view.floor.heightfield
-      const analysis = view.audience === 'gm' ? options.terrainAnalysis : undefined
+      const analysis = view.audience === 'gm' ? options.terrainAnalysis : pass ? 'off' : undefined
       const paintRelief = (target: Context) => drawRelief(target, field, analysis)
       if (motion && !preview?.terrainDraft && field && field.cols * field.rows >= 4096 && !cameraOwner) {
-        yield* motion.cache.relief.steps(ctx, [view.audience, field, style, visible, pixel, analysis, ...(patchOutlines ? [view.floor.terrainDomain, view.terrainAreas] : [])], paintRelief)
+        // The normal plan shades sloped cells even with contours switched
+        // off. Fill that layer beside pending tiles before their redraw.
+        // Active analysis and exports stay synchronous.
+        const defer = opening && motion.refining && (!analysis || analysis === 'off') && hasNonZeroHeightfield(field)
+          ? motion.deferGround : undefined
+        yield* motion.cache.relief.steps(ctx, [view.audience, field, style, visible, pixel, analysis,
+          ...(patchOutlines ? [view.floor.terrainDomain, view.terrainAreas] : [])], paintRelief, undefined, defer)
       } else yield* paintRelief(ctx)
       yield
-      const ground = motion?.ground.forView(source)
-      drawSpatialGround(ctx, source, visible, pixel, style !== 'lineArt' && !traceOverlay && !transparent, ground)
+      const ground = pass?.kind === 'world' ? pass.ground.prepared : motion?.ground.forView(source)
+      drawSpatialGround(ctx, source, visible, pixel, style !== 'lineArt' && !traceOverlay && (!transparent || pass?.kind === 'world'), ground,
+        pass?.kind === 'world' ? pass.ground : undefined)
       const paths = queryPaths(view.paths, visible, 8 * pixel).sort((a, b) => a.elevationMm - b.elevationMm)
       const roads = paths.filter(path => path.kind === 'road' && !paving?.pieces.has(path))
       if (paving) drawTownPaving(ctx, paving, style, pixel, view.packId)
@@ -3937,8 +4143,8 @@ function* drawWorldSteps(ctx: Context, source: WorldViewV2, viewport: Viewport2D
           drawBridge(ctx, path, style, pixel, visible, sun, view.paths, rails, view.packId, surfaceArtwork(path.surfaceAssetRef), isJetty, touchesWater)
         }
       }
-      if (environmentVisible) {
-        paintRainFilm(ctx, view, settings.surface.drying, sun, motion?.deferGround, owner)
+      if (environmentVisible && !partial) {
+        paintRainFilm(ctx, view, settings.surface.drying, sun, motion?.deferGround, motion?.cache.surface)
         const daylight = daylightPainter(ctx, view, props, visible, settings, pixel, trees?.crowns, ground === null)
         if (daylight && motion) motion.daylight(ctx, originalBounds, interactive, daylight)
         else daylight?.draw(0)
@@ -3972,12 +4178,6 @@ function* drawWorldSteps(ctx: Context, source: WorldViewV2, viewport: Viewport2D
         ctx.restore()
       }
 
-      const buildingDetails = !tactical
-        ? rooms.flatMap(room => {
-          if (pixel > 85 && !options.showBuildingRoofs && room.purpose !== 'district-exterior') return []
-          const layout = getBuildingDetails2D(view, room, options.showBuildingRoofs)
-          return layout ? [{ room, layout }] : []
-        }) : []
       const detailsByRoomId = new Map(buildingDetails.map(item => [item.room.id, item.layout]))
       const hasExterior = (room: WorldViewV2['rooms'][number]) => {
         const layout = detailsByRoomId.get(room.id)
@@ -4020,7 +4220,12 @@ function* drawWorldSteps(ctx: Context, source: WorldViewV2, viewport: Viewport2D
       for (const path of paths) if ((path.kind === 'stairs' || path.kind === 'ramp') && !path.centerlineMm.every(underRoof)) {
         drawInclinedPath(ctx, path, style, pixel, surfaceArtwork(path.surfaceAssetRef))
       }
-      if (local) paintEnvironment(ctx, local, view.audience === 'gm' && !!motion?.shelterOverlay, settings.light.lamps)
+      if (local) {
+        ctx.save()
+        if (partial) clipPatches(ctx)
+        paintEnvironment(ctx, local, view.audience === 'gm' && !!motion?.shelterOverlay, settings.light.lamps)
+        ctx.restore()
+      }
       if (traceOverlay && underlay && underlayImage) {
         const { x, y, width, height } = underlay.boundsMm
         ctx.save()
@@ -4030,18 +4235,18 @@ function* drawWorldSteps(ctx: Context, source: WorldViewV2, viewport: Viewport2D
       }
       paintGrid()
 
-      const paint = (prop: PropV2, dx?: number, dy?: number) => {
+      const paint = (prop: PropV2, dx?: number, dy?: number, target = ctx) => {
         if (underRoof(prop.positionMm)) return
         const tokenFootprint = prop.token && getTokenFootprintMm(prop.token, grid)
         const source = texture(prop.textureAssetId, !!prop.token)
-        const image = source && trees?.crowns.has(prop) && 'naturalWidth' in source ? crownImage(ctx, source, prop, pixel) : source
+        const image = source && trees?.crowns.has(prop) && 'naturalWidth' in source ? crownImage(target, source, prop, pixel) : source
         const placing = motion?.placement?.has(prop.id)
         if (placing) {
-          ctx.save()
-          scalePlacement(ctx, motion?.placement, prop.id)
+          target.save()
+          scalePlacement(target, motion?.placement, prop.id)
         }
-        drawProp(ctx, prop, view, options, selectedIds.has(prop.id), pixel, sun, image, tokenFootprint, dx, dy, !!motion, surface)
-        if (placing) ctx.restore()
+        drawProp(target, prop, view, options, selectedIds.has(prop.id), pixel, sun, image, tokenFootprint, dx, dy, !!motion, surface)
+        if (placing) target.restore()
       }
       yield
       if (trees) trees.paint(paint)
@@ -4120,10 +4325,20 @@ function* drawWorldSteps(ctx: Context, source: WorldViewV2, viewport: Viewport2D
         ctx.restore()
       }
       yield
-      if (!tactical) drawAtmosphere(ctx, view, visible, transparent, settings.light, motion, replacements)
+      if (!tactical) {
+        ctx.save()
+        if (partial) {
+          ctx.beginPath()
+          tracePlanFootprints(ctx, planLayerFootprints(source))
+          ctx.clip('evenodd')
+        }
+        drawAtmosphere(ctx, view, visible, transparent, settings.light, motion, replacements)
+        ctx.restore()
+      }
       yield
     }
     if (!overlay) drawEnclosures2D(ctx, view, pixel, style === 'lineArt', selectedIds)
+    if (pass?.kind === 'world') return
     drawHighlights(ctx, view, visible, selectedIds, options.hoveredId, props, pixel, surface, replacements, motion?.placement)
     drawSupportOverlays(ctx, view, props, visible, pixel, options, replacements)
     if (drawers && cssToBitmap) {
@@ -4155,7 +4370,7 @@ function* drawWorldSteps(ctx: Context, source: WorldViewV2, viewport: Viewport2D
     if (options.entranceOpeningId) drawEntrance(ctx, view, options.entranceOpeningId, visible, Math.max(1, Math.max(widthPx, heightPx) / 460) * pixel)
     if (view.audience === 'gm') drawMasks(ctx, view, masks, visible, pixel)
     if (options.labelMode !== 'none') drawNotes(ctx, view, masks, selectedIds, visible, pixel, surface, replacements)
-    if (view.audience === 'player') drawMasks(ctx, view, masks, visible, pixel)
+    if (view.audience === 'player' && !pass) drawMasks(ctx, view, masks, visible, pixel)
     if (view.audience === 'gm') {
       for (const room of rooms) {
         if (room.visibility !== 'gm' || !selectedIds.has(room.id)) continue
@@ -4237,7 +4452,7 @@ function* drawWorldSteps(ctx: Context, source: WorldViewV2, viewport: Viewport2D
   }
 }
 
-export interface Raster2DOptions extends Pick<Render2DOptions, 'grid' | 'showGrid' | 'transparentBackground' | 'tacticalContrast' | 'entranceOpeningId' | 'showBuildingRoofs' | 'labelMode' | 'backdropMode' | 'surfaceTheme'> {
+export interface Raster2DOptions extends Pick<Render2DOptions, 'grid' | 'showGrid' | 'transparentBackground' | 'tacticalContrast' | 'entranceOpeningId' | 'showBuildingRoofs' | 'labelMode' | 'backdropMode' | 'surfaceTheme' | 'planSlice'> {
   boundsMm?: BoundsMm
   longEdgePx?: number
   pixelPerMeter?: number
@@ -4272,35 +4487,46 @@ export async function renderWorldView2DToCanvas(view: WorldViewV2, options: Rast
   const visible = visibleBoardRect(exportView.boundsMm, viewport, pixel)
   const surfaces = visible.width > 0 && visible.height > 0
     ? visibleSurfaces(exportView, visible, pixel, options.grid ?? getTacticalGrid(exportView)) : undefined
-  const ids = new Set<Id | undefined>()
-  if (surfaces && options.backdropMode !== 'transparent-overlay') {
-    if (surfaces.underlay) ids.add(surfaces.underlay.assetId)
+  const planSlice = matchingPlanSlice2D(view, options.planSlice)
+  const assets = new Set<EmbeddedAssetV2>()
+  const rasterFloors = planSlice ? planSlice.layers.filter(isSolidPlanLayer).map(layer =>
+    layer.floorId === exportView.floor.id ? exportView : visibleLayerView2D(layer.view)) : [exportView]
+  if (options.backdropMode !== 'transparent-overlay') for (const floor of rasterFloors) {
+    const floorBounds = visibleBoardRect(floor.boundsMm, viewport, pixel)
+    if (floorBounds.width <= 0 || floorBounds.height <= 0) continue
+    const contents = floor === exportView ? surfaces : visibleSurfaces(floor, floorBounds, pixel, options.grid ?? getTacticalGrid(floor))
+    if (!contents) continue
+    const add = (id?: Id) => {
+      const asset = id && floor.assets[id]
+      if (asset) assets.add(asset)
+    }
+    if (contents.underlay) add(contents.underlay.assetId)
     const lineArt = options.tacticalContrast || exportView.environment.artStyle2D === 'lineArt'
     if (!lineArt) {
-      for (const room of surfaces.rooms) {
-        ids.add(room.floorTextureAssetId)
-        if (room.surfaceAssetRef?.source === 'embedded') ids.add(room.surfaceAssetRef.assetId)
+      for (const room of contents.rooms) {
+        add(room.floorTextureAssetId)
+        if (room.surfaceAssetRef?.source === 'embedded') add(room.surfaceAssetRef.assetId)
       }
-      for (const area of surfaces.terrain) {
-        ids.add(area.textureAssetId)
-        if (area.surfaceAssetRef?.source === 'embedded') ids.add(area.surfaceAssetRef.assetId)
+      for (const area of contents.terrain) {
+        add(area.textureAssetId)
+        if (area.surfaceAssetRef?.source === 'embedded') add(area.surfaceAssetRef.assetId)
       }
-      for (const path of exportView.paths) {
-        if (path.surfaceAssetRef?.source === 'embedded') ids.add(path.surfaceAssetRef.assetId)
+      for (const path of floor.paths) {
+        if (path.surfaceAssetRef?.source === 'embedded') add(path.surfaceAssetRef.assetId)
       }
-      for (const wall of exportView.walls) {
+      for (const wall of floor.walls) {
         for (const opening of wall.openings) {
-          if (opening.assetRef?.source === 'embedded') ids.add(opening.assetRef.textureAssetId)
+          if (opening.assetRef?.source === 'embedded') add(opening.assetRef.textureAssetId)
         }
       }
     }
-    for (const prop of surfaces.props) if (prop.token || !lineArt) ids.add(prop.textureAssetId)
+    for (const prop of contents.props) if (prop.token || !lineArt) add(prop.textureAssetId)
   }
-  await textures.preload(Array.from(ids, id => id === undefined ? undefined : view.assets[id]))
+  await textures.preload(assets)
   // Use the full integer bitmap when one axis ends between pixels at the requested scale.
   ctx.scale(bitmapWidth / widthPx, bitmapHeight / heightPx)
   const { grid, showGrid, transparentBackground, tacticalContrast, entranceOpeningId, showBuildingRoofs, labelMode, backdropMode, surfaceTheme } = options
-  drawWorldView(ctx, exportView, viewport, { grid, showGrid, transparentBackground, tacticalContrast, entranceOpeningId, showBuildingRoofs, labelMode, backdropMode, surfaceTheme }, textures, surfaces)
+  drawWorldView(ctx, exportView, viewport, { grid, showGrid, transparentBackground, tacticalContrast, entranceOpeningId, showBuildingRoofs, labelMode, backdropMode, surfaceTheme, planSlice }, textures, surfaces)
   textures.clear()
   return canvas
 }

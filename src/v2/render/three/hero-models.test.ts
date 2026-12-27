@@ -4,10 +4,10 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 import type { GLTF } from 'three/addons/loaders/GLTFLoader.js'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { PropV2, WorldViewV2 } from '@sceneweave/core'
-import { weatheringStrength } from '@sceneweave/core'
+import { RENDER_PRESETS, resolveRenderFeatures, weatheringStrength } from '@sceneweave/core'
 import type { ThreeThemePack } from './architecture.js'
 import {
-  buildPropNode, clearBuiltinHeroModelCache, clonePackAssetScene, loadPackAssetScene, preloadBuiltinHeroModels,
+  applyPropRenderFeatures, buildPropNode, clearBuiltinHeroModelCache, clonePackAssetScene, loadPackAssetScene, preloadBuiltinHeroModels,
   resolveBuiltinHeroModelUrl, setInstalledAssetPacksForTesting,
 } from './prop-adapter.js'
 import type { HeroModelManifest } from './prop-adapter.js'
@@ -80,6 +80,65 @@ function firstMesh(scene: THREE.Object3D): THREE.Mesh {
 }
 
 describe('built-in hero assets', () => {
+  it('uses a stable procedural fallback for editing and retains full export tessellation', () => {
+    const qualities: string[] = []
+    const pack = fixturePack((_library, _prop, context) => {
+      qualities.push(context.quality)
+      return null
+    })
+    for (const features of [RENDER_PRESETS.high, RENDER_PRESETS.draft, undefined]) {
+      buildPropNode(testProp, view(), pack, newTracker(), features === RENDER_PRESETS.draft ? 'balanced' : 'high',
+        undefined, undefined, undefined, undefined, undefined, features)
+    }
+    expect(qualities).toEqual(['balanced', 'balanced', 'high'])
+  })
+
+  it('defers automatic detail on draft, rejects a late downgrade, and restores the same fallback root', async () => {
+    const cached = await parseModel(await modelBytes('crate.glb'))
+    const fetch = vi.fn().mockResolvedValue(Response.json(manifest))
+    stubBrowser(fetch)
+    let finishLoad!: (gltf: GLTF) => void
+    const loading = new Promise<GLTF>(resolve => { finishLoad = resolve })
+    const load = vi.spyOn(GLTFLoader.prototype, 'loadAsync').mockReturnValue(loading)
+    const pack = fixturePack(() => {
+      const body = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshStandardMaterial())
+      body.name = 'draft-crate'
+      body.castShadow = true
+      return { object: body, castShadow: false, animators: [vi.fn()] }
+    })
+    const tracker = newTracker()
+    const scene = view('cyberpunk-industrial')
+    const draft = resolveRenderFeatures({ preset: 'draft', overrides: { detail: { rockDetail: 'full' } } })
+    const high = resolveRenderFeatures({ preset: 'high', overrides: { detail: { rockDetail: 'basic' } } })
+    await preloadBuiltinHeroModels({ ...scene, props: [testProp] }, pack, undefined, undefined, draft)
+    const node = buildPropNode(testProp, scene, pack, tracker, 'balanced',
+      undefined, undefined, undefined, undefined, undefined, draft)
+    const fallback = node.getObjectByName('draft-crate')
+    expect(fallback?.parent).toBe(node)
+    expect(fetch).not.toHaveBeenCalled()
+    const position = node.position.clone()
+    const animators = node.userData.animators
+    applyPropRenderFeatures([node], high)
+    await vi.waitFor(() => expect(load).toHaveBeenCalledOnce())
+    applyPropRenderFeatures([node], draft)
+    finishLoad(cached)
+    await vi.waitFor(() => expect(tracker.installingModels).toBe(false))
+    expect(node.getObjectByName('hero-crate')).toBeUndefined()
+
+    applyPropRenderFeatures([node], RENDER_PRESETS.high)
+    await vi.waitFor(() => expect(node.getObjectByName('hero-crate')).toBeDefined())
+    const detail = node.getObjectByName('hero-crate')!
+    expect(firstMesh(detail).castShadow).toBe(false)
+    expect(node.userData.animators).toEqual([])
+    applyPropRenderFeatures([node], RENDER_PRESETS.draft)
+    expect(node.getObjectByName('draft-crate')).toBe(fallback)
+    expect(node.userData.animators).toBe(animators)
+    expect(node.position).toEqual(position)
+    applyPropRenderFeatures([node], RENDER_PRESETS.high)
+    expect(node.getObjectByName('hero-crate')).toBe(detail)
+    expect(load).toHaveBeenCalledOnce()
+  })
+
   it('lists the 16 original and individually MIT-licensed models', () => {
     expect(manifest.format).toBe('sceneweave-hero-models')
     expect(manifest.schemaVersion).toBe(1)
@@ -166,6 +225,9 @@ describe('lazy built-in model loading', () => {
     expect(load).toHaveBeenCalledTimes(3)
     expect(meshes[0].material.map!.source).toBe(meshes[1].material.map!.source)
     expect(meshes[2].material.map!.source).not.toBe(meshes[1].material.map!.source)
+    const original = meshes[0].material.map!
+    original.needsUpdate = true
+    const revision = original.source.version
     const owners = [newTracker(), newTracker()]
     const [a, b] = owners.map((owner, i) => {
       const copy = owner.trackObject(clonePackAssetScene(models[i], owner))
@@ -174,6 +236,12 @@ describe('lazy built-in model loading', () => {
     a.wrapS = THREE.RepeatWrapping
     a.colorSpace = THREE.SRGBColorSpace
     expect(a.source).toBe(b.source)
+    expect(a.source.version).toBe(revision)
+    expect(a.version).toBeGreaterThan(0)
+    expect(b.version).toBeGreaterThan(0)
+    a.needsUpdate = true
+    expect(original.source.version).toBe(revision + 1)
+    expect(b.source.version).toBe(revision + 1)
     expect(b.wrapS).not.toBe(a.wrapS)
     expect(b.colorSpace).not.toBe(a.colorSpace)
     const retire = vi.spyOn(b, 'dispose')
