@@ -141,23 +141,23 @@ export function daylightPainter(ctx: Context, view: WorldViewV2, props: readonly
   const live = shadows.filter(s => s.offset)
   const still = shadows.filter(s => !s.offset)
   const moving = !!(cloud && settings.air.drift) || live.length > 0
-  const draw = (time: number) => {
-    ctx.save()
+  const draw = (time: number, target = ctx) => {
+    target.save()
     if (cloud) {
       const shift = cloudOffset(grass?.windAngleDeg, settings, time)
       const span = cloudSpanMm
       const ox = shift.x + span * Math.floor((visible.x - shift.x) / span)
       const oy = shift.y + span * Math.floor((visible.y - shift.y) / span)
-      ctx.globalAlpha = settings.air.clouds * 0.0032 * Math.min(1, settings.light.sun / 100)
-      ctx.translate(ox, oy)
-      ctx.scale(span / cloudSize, span / cloudSize)
-      ctx.fillStyle = cloud
-      ctx.fillRect(0, 0, (visible.width / span + 1) * cloudSize, (visible.height / span + 1) * cloudSize)
+      target.globalAlpha = settings.air.clouds * 0.0032 * Math.min(1, settings.light.sun / 100)
+      target.translate(ox, oy)
+      target.scale(span / cloudSize, span / cloudSize)
+      target.fillStyle = cloud
+      target.fillRect(0, 0, (visible.width / span + 1) * cloudSize, (visible.height / span + 1) * cloudSize)
     }
-    ctx.restore()
-    project(live, time)
+    target.restore()
+    project(target, live, time)
   }
-  function project(trees: typeof shadows, time: number) {
+  function project(ctx: Context, trees: typeof shadows, time: number) {
     for (const tree of trees) {
       const { x, y, width, depth, phase, trunk, base } = tree
       const shift = tree.offset?.(time)
@@ -206,8 +206,8 @@ export function daylightPainter(ctx: Context, view: WorldViewV2, props: readonly
     }
   }
   return { moving, draw, drawStill: (cache?: PlanLayerCache2D['shadows']) => {
-    if (!overview) return project(still, 0)
-    if (!cache || !ctx.canvas.ownerDocument) return project(trees.map(shadow), 0)
+    if (!overview) return project(ctx, still, 0)
+    if (!cache || !ctx.canvas.ownerDocument) return project(ctx, trees.map(shadow), 0)
     cache.draw(ctx, [view.audience, trees, sun, density, shadowHex], target => {
       const opacity = canopyOpacity
       const layer = target !== ctx && trees.length >= 2048 && pixel * Math.max(target.getTransform().a, target.getTransform().d) <= 2

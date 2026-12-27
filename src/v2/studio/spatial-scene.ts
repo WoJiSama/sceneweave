@@ -1,10 +1,10 @@
 import {
-  emptyPlayerView, filterSceneForAudience, filterWorldForAudience, hasNonZeroHeightfield, propFixtureGlow, visibleAudienceFloors,
+  emptyPlayerView, filterSceneForAudience, filterWorldForAudience, freezeSnapshot, hasNonZeroHeightfield, isWorldStoreSnapshot, propFixtureGlow, visibleAudienceFloors,
   type Audience, type AudienceSceneV2, type CameraViewpointV2, type FloorCompositionV2, type Id, type LightingLook, type WorldPointMm,
   type WorldDocumentV2, type WorldViewV2,
 } from '@sceneweave/core'
-import { bindGeologyToView, geologyForView, migrateFloatingShells, prepareSpatialScene, prepareSpatialSceneSteps } from '@sceneweave/terrain'
-import { visibleLayerView2D } from '@sceneweave/render-canvas2d'
+import { bindGeologyToView, editorSupportScene, geologyForView, migrateFloatingShells, prepareSpatialScene, prepareSpatialSceneSteps } from '@sceneweave/terrain'
+import { prewarmPlanClouds, prewarmPlanGround, prewarmPlanSamples, visibleLayerView2D } from '@sceneweave/render-canvas2d'
 import { filterGroups, type LayerGroup } from './map-views.js'
 import { runOpeningSteps } from './opening-steps.js'
 
@@ -74,8 +74,83 @@ function projectedLayer(view: WorldViewV2, publishing: boolean) {
     ? { ...v, name: 'Sceneweave 玩家地图', floor: { ...v.floor, name: `楼层 ${v.floor.index}` } } : v
 }
 
+// A store can retain many snapshots for undo. Keep the two audience
+// projections for only the most recently viewed snapshot. Never memoise
+// mutable drafts, publications or calls involving a dynamic extension.
+interface ProjectionCache {
+  scene?: AudienceSceneV2
+  floor?: { id: Id; view: WorldViewV2 }
+}
+let recent = new WeakMap<WorldDocumentV2, Record<Audience, ProjectionCache>>()
+
+function recentProjection(doc: WorldDocumentV2, audience: Audience, publishing: boolean) {
+  if (publishing || !isWorldStoreSnapshot(doc) || doc.extensions) return
+  let cache = recent.get(doc)
+  if (!cache) {
+    cache = { gm: {}, player: {} }
+    recent = new WeakMap([[doc, cache]])
+  }
+  return cache[audience]
+}
+
+function audienceScene(doc: WorldDocumentV2, audience: Audience, publishing: boolean) {
+  const cache = recentProjection(doc, audience, publishing)
+  if (cache?.scene) return cache.scene
+  const scene = cache && audience === 'gm' ? editorSupportScene(doc) : filterSceneForAudience(doc, audience)
+  // The player projection can also feed GM portal lighting. Neither consumer
+  // may edit a cached mask, floor or entity in place before the next switch.
+  if (cache) cache.scene = freezeSnapshot(scene)
+  return scene
+}
+
+// The filtered scene itself is the key. A hidden layer, a portal-only
+// mask projection or an export has its own input and cannot borrow work.
+const pendingPlayers = new WeakMap<AudienceSceneV2, ReturnType<typeof prepareSpatialSceneSteps>>()
+
+/** The first interactive GM viewport may prepare the corresponding player
+ * geometry in background slices. A real switch can finish the same iterator
+ * synchronously. No partially prepared player scene is ever displayed. */
+export async function preparePlayerSwitch(doc: WorldDocumentV2, signal: AbortSignal) {
+  if (!isWorldStoreSnapshot(doc) || doc.extensions || doc.relations?.spatialVersion === undefined) return
+  await runOpeningSteps((function* () {
+    const input = audienceScene(doc, 'player', false)
+    if (!input.floors.length) return
+    const work = pendingPlayers.get(input) ?? prepareSpatialSceneSteps(input)
+    pendingPlayers.set(input, work)
+    yield
+    while (pendingPlayers.get(input) === work) {
+      if (advancePlayer(input, work)) return
+      yield
+    }
+  })(), signal, true)
+}
+
+function advancePlayer(input: AudienceSceneV2, work: ReturnType<typeof prepareSpatialSceneSteps>) {
+  try {
+    const step = work.next()
+    if (!step.done) return
+    pendingPlayers.delete(input)
+    return freezeSnapshot(step.value)
+  } catch (error) {
+    pendingPlayers.delete(input)
+    throw error
+  }
+}
+
+function preparedWorkspaceScene(input: AudienceSceneV2) {
+  const work = pendingPlayers.get(input)
+  if (!work) {
+    const ready = prepareSpatialScene(input)
+    return input.audience === 'player' && Object.isFrozen(input) ? freezeSnapshot(ready) : ready
+  }
+  for (;;) {
+    const ready = advancePlayer(input, work)
+    if (ready) return ready
+  }
+}
+
 function sceneLayers(doc: WorldDocumentV2, audience: Audience, hidden: LayerGroup[], publishing: boolean) {
-  const projection = filterSceneForAudience(doc, audience)
+  const projection = audienceScene(doc, audience, publishing)
   const plans = projection.floors.map(v => filterGroups(v, hidden))
   const floors = plans.map(v => projectedLayer(v, publishing))
   const filtered = floors.some((v, i) => v !== projection.floors[i])
@@ -94,22 +169,58 @@ export function hasPublicPortalSource(doc: WorldDocumentV2) {
     || doc.props.some(prop => prop.visibility === 'public' && !!propFixtureGlow(prop))
 }
 
-export async function prepareOpeningScene(doc: WorldDocumentV2, startIn3D = false) {
-  if (!Object.isFrozen(doc) || doc.relations?.spatialVersion === undefined || doc.extensions || openings.has(doc)) return
+export function prepareOpeningScene(doc: WorldDocumentV2, startIn3D = false) {
+  return resolveOpeningScene(doc, startIn3D)
+}
+
+async function resolveOpeningScene(doc: WorldDocumentV2, startIn3D: boolean, signal?: AbortSignal,
+  initial?: ReturnType<typeof sceneLayers>) {
+  if (!isWorldStoreSnapshot(doc) || doc.relations?.spatialVersion === undefined || doc.extensions || openings.has(doc)) return
   await runOpeningSteps((function* () {
-    const layers = sceneLayers(doc, 'gm', [], false)
+    const layers = initial ?? sceneLayers(doc, 'gm', [], false)
+    const floorId = !startIn3D && typeof document !== 'undefined' ? openingView(doc).floorId : undefined
+    const floor = floorId && layers.input.floors.find(v => v.floor.id === floorId)
+    // Independent floors keep this exact view while their siblings resolve
+    // support heights. Never lend samples from an unprojected raised deck.
+    if (floor && !floor.floor.surfaceHostFloorId && !floor.rooms.some(room => room.supportElevationMm !== undefined) &&
+        floor.floor.terrainDomain !== 'patches') prewarmPlanSamples(document, floor)
+    if (floorId) {
+      prewarmPlanGround(document, layers.input, floorId, true)
+      prewarmPlanClouds(document, doc.environment)
+    }
     yield
-    yield* prepareSpatialSceneSteps(layers.input)
-    openings.set(doc, layers)
+    const plan = yield* prepareSpatialSceneSteps(layers.input, !startIn3D)
+    if (floorId) prewarmPlanGround(document, plan, floorId)
     yield
     if (startIn3D && hasPublicPortalSource(doc)) {
       const input = publicLayers(doc, [])
       yield
       const ready = yield* prepareSpatialSceneSteps(input)
-      if (ready.audience === 'player') publicOpenings.set(doc, ready as AudienceSceneV2 & { readonly audience: 'player' })
+      if (ready.audience === 'player') publicOpenings.set(doc, freezeSnapshot(ready) as AudienceSceneV2 & { readonly audience: 'player' })
       yield
     }
-  })())
+    openings.set(doc, layers)
+  })(), signal)
+}
+
+/** A navigation-only projection for the initial GM viewport. Always resolve
+ * the exact supported floors before installing edit, capture or pick targets. */
+export function openingNavigation(doc: WorldDocumentV2) {
+  if (!isWorldStoreSnapshot(doc) || doc.relations?.spatialVersion === undefined || doc.extensions || openings.has(doc)) return
+  const layers = sceneLayers(doc, 'gm', [], false)
+  const { projection, plans, floors, input } = layers
+  const project = (floorId: Id) => {
+    const i = projection.floors.findIndex(v => v.floor.id === floorId)
+    if (i < 0) throw new Error('找不到初始楼层')
+    return { authorized: projection.floors[i], plan: plans[i], view: floors[i], scene: input }
+  }
+  return { project, async resolve(floorId: Id, signal: AbortSignal) {
+    await resolveOpeningScene(doc, true, signal, layers)
+    signal.throwIfAborted()
+    const { view, scene } = projectWorkspace(doc, 'gm', floorId, 'world')
+    if (!scene) throw new Error('找不到立体场景')
+    return { view, scene, publicScene: workspacePublicScene(doc, 'gm', hasPublicPortalSource(doc), []) }
+  } }
 }
 
 /** The audience and visible groups determine the complete scene. Choosing an
@@ -117,13 +228,15 @@ export async function prepareOpeningScene(doc: WorldDocumentV2, startIn3D = fals
 export function workspaceProjection(doc: WorldDocumentV2, audience: Audience,
   composition: FloorCompositionV2, hidden: LayerGroup[] = [], publishing = false) {
   if (doc.relations?.spatialVersion === undefined && composition !== 'world') return (floorId: Id) => {
-    const authorized = filterWorldForAudience(doc, audience, floorId)
+    const cache = recentProjection(doc, audience, publishing)
+    const authorized = cache?.floor?.id === floorId ? cache.floor.view : filterWorldForAudience(doc, audience, floorId)
+    if (cache) cache.floor = { id: floorId, view: freezeSnapshot(authorized) }
     const plan = filterGroups(authorized, hidden)
     return { authorized, plan, view: projectedLayer(plan, publishing), scene: undefined }
   }
   const opening = audience === 'gm' && !hidden.length && !publishing ? openings.get(doc) : undefined
   const { projection, plans, floors, input } = opening ?? sceneLayers(doc, audience, hidden, publishing)
-  const scene = prepareSpatialScene(input)
+  const scene = preparedWorkspaceScene(input)
   return (floorId: Id) => {
     const index = projection.floors.findIndex(v => v.floor.id === floorId)
     if (index < 0) {
@@ -152,11 +265,13 @@ export function workspacePublicScene(doc: WorldDocumentV2, audience: Audience, s
   if (audience !== 'gm' || !spatial) return
   const cached = !hidden.length && publicOpenings.get(doc)
   if (cached) return cached
-  return prepareSpatialScene(publicLayers(doc, hidden)) as AudienceSceneV2 & { readonly audience: 'player' }
+  return preparedWorkspaceScene(publicLayers(doc, hidden)) as AudienceSceneV2 & { readonly audience: 'player' }
 }
 
 function publicLayers(doc: WorldDocumentV2, hidden: readonly LayerGroup[]) {
-  const projection = filterSceneForAudience(doc, 'player')
+  // Only the audience projection is shared. The GM's portal masks and
+  // hidden layers must never become the player's visible scene.
+  const projection = audienceScene(doc, 'player', false)
   const hiddenLayers = new Set(doc.layers?.filter(layer => !layer.visible).map(layer => layer.id))
   const showMasks = !hidden.includes('privacyMasks') && !doc.privacyMasks.some(mask => mask.layerId && hiddenLayers.has(mask.layerId))
   const hiddenIds = new Set<Id>()

@@ -48,8 +48,13 @@ function overlap(a: Box, b: Box) {
 const S = 0, D = 1, R = 2
 class Face {
   readonly points: number[] = []
+  constructor(readonly cell = false) {}
   end = 0
   peak = -Infinity
+  left = Infinity
+  right = -Infinity
+  top = Infinity
+  bottom = -Infinity
 
   append(s: number, d: number, r: number) {
     this.points[this.end++] = s
@@ -61,17 +66,27 @@ class Face {
 class FacePool {
   readonly faces: Face[] = []
   count = 0
+  constructor(private readonly cells = false) {}
 
   save(source: Face) {
-    const face = this.faces[this.count++] ??= new Face()
+    const face = this.faces[this.count++] ??= new Face(this.cells)
     face.end = source.end
-    let peak = -Infinity
+    let left = Infinity, right = -Infinity, top = Infinity, bottom = -Infinity, peak = -Infinity
     for (let i = 0; i < source.end; i += 3) {
-      face.points[i] = source.points[i]
-      face.points[i + 1] = source.points[i + 1]
-      face.points[i + 2] = source.points[i + 2]
-      peak = Math.max(peak, source.points[i + 2])
+      const s = source.points[i], d = source.points[i + 1], r = source.points[i + 2]
+      face.points[i] = s
+      face.points[i + 1] = d
+      face.points[i + 2] = r
+      left = Math.min(left, s)
+      right = Math.max(right, s)
+      top = Math.min(top, d)
+      bottom = Math.max(bottom, d)
+      peak = Math.max(peak, r)
     }
+    face.left = left
+    face.right = right
+    face.top = top
+    face.bottom = bottom
     face.peak = peak
     return face
   }
@@ -84,20 +99,27 @@ class Clipper {
 
   private plane(face: Face, axis: number, edge: number, sign: number) {
     const out = face === this.first ? this.second : this.first
-    out.end = 0
-    const p = face.points
+    const p = face.points, q = out.points
+    let end = 0
     let a = face.end - 3
     let da = sign * (p[a + axis] - edge)
     for (let b = 0; b < face.end; b += 3) {
       const db = sign * (p[b + axis] - edge)
       if (da * db < 0) {
         const t = da / (da - db)
-        out.append(mix(p[a], p[b], t), mix(p[a + 1], p[b + 1], t), mix(p[a + 2], p[b + 2], t))
+        q[end++] = mix(p[a], p[b], t)
+        q[end++] = mix(p[a + 1], p[b + 1], t)
+        q[end++] = mix(p[a + 2], p[b + 2], t)
       }
-      if (db >= 0) out.append(p[b], p[b + 1], p[b + 2])
+      if (db >= 0) {
+        q[end++] = p[b]
+        q[end++] = p[b + 1]
+        q[end++] = p[b + 2]
+      }
       a = b
       da = db
     }
+    out.end = end
     return out
   }
 
@@ -226,6 +248,7 @@ function surfaceQuery(input: EdgeEcologyInputV3, geology: GeologyV2) {
       nearby.push(body.index ??= indexMesh(mesh))
     }
     tiles(box, key => {
+      if (neighbourOf && faces.count) return
       for (const index of nearby) for (const chunk of index.get(key) ?? []) {
         if (chunk.stamp === stamp || !overlap(chunk.box, box)) continue
         chunk.stamp = stamp
@@ -237,30 +260,37 @@ function surfaceQuery(input: EdgeEcologyInputV3, geology: GeologyV2) {
             (bounds[j + 1] < box.minX || bounds[j] > box.maxX || bounds[j + 3] < box.minY || bounds[j + 2] > box.maxY)) continue
           const a = 3 * indices[i], b = 3 * indices[i + 1], c = 3 * indices[i + 2]
           add(pos[a], pos[a + 1], pos[a + 2], pos[b], pos[b + 1], pos[b + 2], pos[c], pos[c + 1], pos[c + 2])
+          if (neighbourOf && faces.count) return
         }
       }
     })
+    // Only the obstruction predicate asks about neighbours. The first
+    // fully clipped overlap already answers that predicate.
+    if (neighbourOf && faces.count) return faces
     const bounds = { x: box.minX, y: box.minY, width: 2 * x, height: 2 * y }
     for (const { a, b, c, entityId, cliffId, kind } of geology.facetsIn(input.view.floor.id, bounds, box.minElevationMm - 1)) {
       if (neighbourOf && (kind !== 'floating-rock' || !entityId || entityId === neighbourOf)) continue
       if (rockOnly && kind !== 'floating-rock' && kind !== 'rock' && !cliffId) continue
       if (supportHost && (cliffId ?? entityId) && (cliffId ?? entityId) !== supportHost) continue
       add(a.x, a.y, a.elevationMm, b.x, b.y, b.elevationMm, c.x, c.y, c.elevationMm)
+      if (neighbourOf && faces.count) return faces
     }
     return faces
   }
 }
 
-interface Bin { ready: boolean; parts: Face[]; peak: number }
+interface Bin { parts: Face[]; first: number; peak: number }
+// A clipped edge can round just outside a cell. Pad only the broad phase,
+// then apply the original half-open row test to the actual column slice.
+const clipSlop = 1e-8
 
-// A retry often fails at the collar. Bin the source faces first, then clip
-// only the requested columns and rows, in the original order. Keep each
-// clipped polygon for later partial-cell queries and narrower retries.
+// A branch only needs the upper envelope. Bin projected faces before
+// splitting them, then lazily clip the candidate only if its upper bound
+// can raise that envelope. A retry reuses the exact same clipped cell.
 class DrapeGrid {
   private readonly columns = new Clipper()
   private readonly rows = new Clipper()
-  private readonly clipped = new FacePool()
-  private readonly bins: { ready: boolean; faces: Face[] }[] = []
+  private readonly clipped = new FacePool(true)
   private readonly cells: Bin[] = []
   private stride = 0
   private middle = 0
@@ -269,90 +299,70 @@ class DrapeGrid {
     this.middle = Math.ceil(span / stepS) + 1
     this.stride = 2 * this.middle + 1
     this.clipped.count = 0
-    for (const bin of this.bins) if (bin) {
-      bin.faces.length = 0
-      bin.ready = false
-    }
     for (const cell of this.cells) if (cell) {
-      cell.peak = -Infinity
       cell.parts.length = 0
-      cell.ready = false
+      cell.first = 0
+      cell.peak = -Infinity
     }
     for (let i = 0; i < faces.count; i++) {
       const face = faces.faces[i]
-      let left = Infinity, right = -Infinity
-      for (let j = S; j < face.end; j += 3) {
-        left = Math.min(left, face.points[j])
-        right = Math.max(right, face.points[j])
-      }
-      const first = Math.floor(left / stepS), last = Math.floor(right / stepS)
-      for (let x = first; x <= last; x++) {
-        const bin = this.bins[x + this.middle] ??= { ready: false, faces: [] }
-        bin.faces.push(face)
-      }
-    }
-  }
-
-  private column(x: number, faces: Face[]) {
-    for (const face of faces) {
-      const slice = this.columns.strip(face, S, x * stepS, (x + 1) * stepS)
-      if (!slice.end) continue
-      let top = Infinity, bottom = -Infinity
-      for (let j = D; j < slice.end; j += 3) {
-        top = Math.min(top, slice.points[j])
-        bottom = Math.max(bottom, slice.points[j])
-      }
-      const start = Math.floor(top / stepD), end = Math.floor(bottom / stepD)
-      const retained = slice === face ? face : this.clipped.save(slice)
-      for (let y = start; y <= end; y++) {
-        const key = (y + rowOffset) * this.stride + x + this.middle
-        const cell = this.cells[key] ??= { peak: -Infinity, ready: false, parts: [] }
-        cell.parts.push(retained)
+      const left = Math.floor(face.left / stepS), right = Math.floor(face.right / stepS)
+      const top = Math.floor((face.top - clipSlop) / stepD), bottom = Math.floor((face.bottom + clipSlop) / stepD)
+      for (let y = top; y <= bottom; y++) {
+        const row = (y + rowOffset) * this.stride + this.middle
+        for (let x = left; x <= right; x++) {
+          const cell = this.cells[row + x] ??= { parts: [], first: 0, peak: -Infinity }
+          if (face.peak > cell.peak) {
+            cell.peak = face.peak
+            cell.first = cell.parts.length
+          }
+          cell.parts.push(face)
+        }
       }
     }
-  }
-
-  private row(bin: Bin, y: number) {
-    let count = 0
-    for (const slice of bin.parts) {
-      const part = this.rows.strip(slice, D, y * stepD, (y + 1) * stepD)
-      if (!part.end) continue
-      const retained = part === slice ? slice : this.clipped.save(part)
-      bin.parts[count++] = retained
-      bin.peak = Math.max(bin.peak, retained.peak)
-    }
-    bin.parts.length = count
-    bin.ready = true
   }
 
   peak = (left: number, right: number, top: number, bottom: number) => {
     let peak = -Infinity
     const start = Math.max(-this.middle, Math.floor(left / stepS)), end = Math.min(this.middle, Math.floor(right / stepS))
-    for (let x = start; x <= end; x++) {
-      const bin = this.bins[x + this.middle]
-      if (bin && !bin.ready) {
-        this.column(x, bin.faces)
-        bin.ready = true
-      }
-    }
     for (let y = Math.floor(top / stepD); y <= Math.floor(bottom / stepD); y++) {
-      const cutY = top > y * stepD || bottom < (y + 1) * stepD
+      const y0 = y * stepD, y1 = (y + 1) * stepD
+      const cutY = top > y0 || bottom < y1
       const row = (y + rowOffset) * this.stride + this.middle
       for (let x = start; x <= end; x++) {
         const bin = this.cells[row + x]
-        if (!bin) continue
-        if (!bin.ready) this.row(bin, y)
-        if (bin.peak <= peak) continue
-        const cutX = left > x * stepS || right < (x + 1) * stepS
-        if (!cutX && !cutY) {
-          peak = bin.peak
-          continue
-        }
-        for (const part of bin.parts) {
-          if (part.peak <= peak) continue
-          const f = cutX ? this.columns.strip(part, S, left, right) : part
-          const clipped = cutY ? this.rows.strip(f, D, top, bottom) : f
-          for (let i = R; i < clipped.end; i += 3) peak = Math.max(peak, clipped.points[i])
+        if (!bin || bin.peak < peak - clipSlop) continue
+        const x0 = x * stepS, x1 = (x + 1) * stepS
+        const cutX = left > x0 || right < x1
+        const { parts, first } = bin
+        for (let i = 0; i < parts.length; i++) {
+          const j = i === 0 ? first : i === first ? 0 : i
+          let part = parts[j]
+          if (part.peak < peak - clipSlop || part.right < left - clipSlop || part.left > right + clipSlop ||
+            part.bottom < top - clipSlop || part.top > bottom + clipSlop) continue
+          if (!part.cell && (part.left < x0 || part.right > x1 || part.top < y0 || part.top >= y1 || part.bottom > y1)) {
+            const slice = this.columns.clipRange(part, S, x0, x1, part.left, part.right)
+            if (!slice.end) continue
+            let low = part.top, high = part.bottom
+            if (slice !== part) {
+              low = Infinity
+              high = -Infinity
+              for (let k = D; k < slice.end; k += 3) {
+                low = Math.min(low, slice.points[k])
+                high = Math.max(high, slice.points[k])
+              }
+            }
+            if (low >= y1 || high < y0) continue
+            const result = this.rows.clipRange(slice, D, y0, y1, low, high)
+            if (!result.end) continue
+            part = parts[j] = this.clipped.save(result)
+          }
+          if (!cutX && !cutY) { peak = Math.max(peak, part.peak); continue }
+          const f = cutX ? this.columns.clipRange(part, S, left, right, part.left, part.right) : part
+          if (!f.end) continue
+          const clipped = !cutY ? f : f === part
+            ? this.rows.clipRange(part, D, top, bottom, part.top, part.bottom) : this.rows.strip(f, D, top, bottom)
+          for (let k = R; k < clipped.end; k += 3) peak = Math.max(peak, clipped.points[k])
         }
       }
     }

@@ -6,7 +6,7 @@ import { bakeSkyVisibility, compileRockContacts, compileRockMassPlan, geologyFor
   type RockSurfaceMeshV3, type RockSurfaceSetV3 } from '@sceneweave/terrain'
 import { A4_INSTANCE_SKY_VIS_ATTR, A4_SKY_VIS_ATTR } from './a4-contract.js'
 import { resolveSurfaceAssetMaterial } from './architecture.js'
-import { finishBuild, type BuildSteps } from './build-steps.js'
+import { fillBuildWait, finishBuild, type BuildSteps } from './build-steps.js'
 import { mountEdgeEcology, mountEdgeEcologySteps, type EdgeEcologyMountResult } from './edge-foliage.js'
 import type { SurfaceTextureMode } from './engine.js'
 import type { PackResolver } from './pack-context.js'
@@ -158,7 +158,10 @@ export function* bakeTerrainSkySteps(group: THREE.Group, view: WorldViewV2, scen
     }
   }
   const input = { positionsMm, normals, trianglesMm, proxies }
-  const staged = bake && (yield* bake.sky(input))
+  const staged = bake && (yield* bake.sky(input, [positionsMm.buffer, normals.buffer, trianglesMm.buffer]))
+  // A failed worker or an explicit synchronous capture can interrupt a
+  // transfer. Rebuild only detached scratch data from the same projection.
+  if (!staged && !positionsMm.length) return yield* bakeTerrainSkySteps(group, view, scene, geology, plan, quality, surfaces)
   const { visibility, stats } = staged ?? bakeSkyVisibility(input, { quality }, () => performance.now())
   yield
   group.userData.swSkyVisStats = stats
@@ -195,7 +198,7 @@ function bindInstanceSky(mesh: THREE.InstancedMesh, instances: RockMassInstanceV
 interface RockMountOptions {
   readonly beforeBind?: (surfaces: RockSurfaceSetV3) => void | BuildSteps<void>
   readonly exportStatic?: boolean
-  readonly sky?: ReadonlyMap<string, number>
+  readonly sky?: ReadonlyMap<string, number> | ((mesh: THREE.InstancedMesh, instances: RockMassInstanceV3[]) => void)
 }
 
 function* mountRockMassesSteps(group: THREE.Group, view: WorldViewV2, scene: AudienceSceneV2 | undefined, packFor: PackResolver,
@@ -337,7 +340,8 @@ function* mountRockMassesSteps(group: THREE.Group, view: WorldViewV2, scene: Aud
     yield
     const { archetype, role } = instances[0]
     const mesh = new THREE.InstancedMesh(geometry, material, instances.length)
-    if (sky) bindInstanceSky(mesh, instances, sky)
+    if (typeof sky === 'function') sky(mesh, instances)
+    else if (sky) bindInstanceSky(mesh, instances, sky)
     tracker.trackInstance(mesh)
     mesh.name = archetype
     mesh.castShadow = castsShadow
@@ -431,17 +435,20 @@ interface TerrainRockOptions {
   readonly geology?: GeologyV2
   readonly plan?: RockMassPlanV3
   readonly hostSurfaces?: readonly RockSurfaceMeshV3[]
+  readonly captureHosts?: BuildSteps<void>
   readonly groundContacts?: ReadonlyMap<THREE.MeshStandardMaterial, boolean>
   readonly resolveMaterial?: RockMassMaterialResolver
   readonly exportStatic?: boolean
   readonly sky?: ReadonlyMap<string, number>
+  readonly skySurfaces?: readonly THREE.BufferGeometry[]
 }
 
 /** Shared geological and sampled terrain assembly. Ground shader hooks must
  * see the same completed contact binding as the newly mounted rock batches. */
 export function* mountTerrainRocksSteps(group: THREE.Group, view: WorldViewV2, scene: AudienceSceneV2 | undefined,
   packFor: PackResolver, tracker: ResourceTracker, quality: ThreeQuality, mode: SurfaceTextureMode,
-  { geology, plan, hostSurfaces = [], groundContacts, resolveMaterial, sky, bake, exportStatic = tracker.staticScene }: TerrainRockOptions):
+  { geology, plan, hostSurfaces = [], captureHosts, groundContacts, resolveMaterial, sky, skySurfaces, bake,
+    exportStatic = tracker.staticScene }: TerrainRockOptions):
   BuildSteps<EdgeEcologyMountResult | undefined> {
   let ecologyPlan: ReturnType<typeof planEdgeEcology> | undefined
   const synchronous = yield
@@ -458,13 +465,22 @@ export function* mountTerrainRocksSteps(group: THREE.Group, view: WorldViewV2, s
     const ground: THREE.BufferGeometry[] = []
     for (const node of group.children) {
       if (!(node instanceof THREE.Mesh) || node.name !== 'terrain-ground') continue
-      if (!sky) ground.push(node.geometry)
+      if (!sky && !skySurfaces) ground.push(node.geometry)
       if (node.material instanceof THREE.MeshStandardMaterial) attachGroundSky(node.material, tracker)
     }
-    if (!sky && ground.length) sky = yield* bakeTerrainSkySteps(group, view, scene, geology ?? geologyForView(view), plan, quality, ground, bake)
+    if (ground.length) skySurfaces = ground
   }
-  yield* mountRockMassesSteps(group, view, scene, packFor, tracker, quality, mode, resolveMaterial, plan, {
-    exportStatic, sky,
+  // Sky visibility is a per-draw attribute, independent of every instance
+  // transform and ecology probe. Fill the worker wait with that work, then
+  // bind in draw order before exposing the completed floor to the renderer.
+  const lighting = !exportStatic && !sky && skySurfaces &&
+    bakeTerrainSkySteps(group, view, scene, geology ?? geologyForView(view), plan, quality, skySurfaces, bake)
+  const draws: { mesh: THREE.InstancedMesh; instances: RockMassInstanceV3[] }[] = []
+  const rocks = mountRockMassesSteps(group, view, scene, packFor, tracker, quality, mode, resolveMaterial, plan, {
+    exportStatic, sky: lighting ? (mesh, instances) => {
+      if (sky) bindInstanceSky(mesh, instances, sky)
+      else draws.push({ mesh, instances })
+    } : sky,
     *beforeBind(rockSurfaces) {
       if (exportStatic && !plan && view.floor.terrainDomain !== 'patches') return
       if (bake) yield* bake.prepare(true)
@@ -485,6 +501,16 @@ export function* mountTerrainRocksSteps(group: THREE.Group, view: WorldViewV2, s
       }
     },
   })
+  function* build(): BuildSteps<void> {
+    if (captureHosts) yield* captureHosts
+    yield* rocks
+  }
+  const assembly = build()
+  if (lighting) {
+    sky = yield* fillBuildWait(lighting, assembly)
+    for (const { mesh, instances } of draws) bindInstanceSky(mesh, instances, sky)
+  }
+  yield* assembly
   if (!ecologyPlan) return
   if (synchronous || exportStatic) return mountEdgeEcology(group, ecologyPlan, view, tracker, quality, { exportStatic })
   return yield* mountEdgeEcologySteps(group, ecologyPlan, view, tracker, quality)

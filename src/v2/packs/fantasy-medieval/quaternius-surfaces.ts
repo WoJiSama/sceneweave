@@ -121,7 +121,7 @@ export type QuaterniusSurfaceStore = ReturnType<typeof createQuaterniusSurfaces>
 
 export function createQuaterniusSurfaces() {
   const byThree = new Map<typeof Three, Map<string, Three.Texture>>()
-  const loaders = new Map<typeof Three, Three.TextureLoader>()
+  let loadSurface: ((three: typeof Three, url: string) => Three.Texture) | undefined
   const base = `${import.meta.env?.BASE_URL ?? '/'}assets/packs/fantasy-medieval/textures/surfaces/`
 
   function load(three: typeof Three, file: string, colorSpace: Three.ColorSpace): Three.Texture {
@@ -132,12 +132,7 @@ export function createQuaterniusSurfaces() {
     }
     const existing = textures.get(file)
     if (existing) return existing
-    let loader = loaders.get(three)
-    if (!loader) {
-      loader = new three.TextureLoader()
-      loaders.set(three, loader)
-    }
-    const tex = loader.load(base + file)
+    const tex = loadSurface?.(three, base + file) ?? new three.TextureLoader().load(base + file)
     if (colorSpace === three.NoColorSpace) tex.userData.staticSurface = true
     tex.name = `fantasy-medieval/quaternius/${file}`
     tex.colorSpace = colorSpace
@@ -148,6 +143,9 @@ export function createQuaterniusSurfaces() {
   }
 
   return {
+    setSurfaceTextureLoader(loader: (three: typeof Three, url: string) => Three.Texture) {
+      loadSurface ??= loader
+    },
     isActive: isQuaterniusFantasyInstalled,
     listKeys: () => QUATERNIUS_SURFACE_KEYS,
     getConfig: getQuaterniusSurfaceConfig,
@@ -173,7 +171,6 @@ export function createQuaterniusSurfaces() {
         for (const tex of textures.values()) tex.dispose()
       }
       byThree.clear()
-      loaders.clear()
     },
   }
 }

@@ -1,9 +1,83 @@
+import type { WorldDocumentV2 } from '@sceneweave/core'
+import type { ProjectReadInput, ProjectReadResult } from './project-reader.js'
 import type { StoredMiniatureSummary } from './miniature-library.js'
 import type { MapContainerV2, MapDirectoryV2, MapLinkV2, MapSummaryV2 } from './project-db.js'
 
 export type { MapContainerV2, MapDirectoryV2, MapLinkV2, MapSummaryV2 }
 
 export type HomeMiniatureSummary = StoredMiniatureSummary
+
+export const projectReaderThreshold = 64 * 1024
+let preparedReader: (() => Worker) | undefined
+type ReaderKind = 'document' | 'archive'
+let preparedKind: ReaderKind = 'document'
+
+function takeProjectReader(kind: ReaderKind): Worker | undefined {
+  if (typeof Worker === 'undefined') return undefined
+  try {
+    if (preparedReader && preparedKind === kind) return preparedReader()
+    return kind === 'archive'
+      ? new Worker(new URL('./opening-archive.worker.ts', import.meta.url), { type: 'module' })
+      : new Worker(new URL('./project-reader.worker.ts', import.meta.url), { type: 'module' })
+  } catch { return undefined }
+}
+
+/** Start the validator only on an explicit open, while modules and bytes are
+ * loading. A reader is empty until claimed and belongs to exactly one read. */
+export async function withPreparedProjectReader<T>(read: () => Promise<T>, size?: number, kind: ReaderKind = 'document'): Promise<T> {
+  if (preparedReader || (size !== undefined && size < projectReaderThreshold)) return read()
+  const worker = takeProjectReader(kind)
+  if (!worker) return read()
+  const take = () => {
+    clearTimeout(timer)
+    preparedReader = undefined
+    return worker
+  }
+  const release = () => {
+    if (preparedReader === take) take().terminate()
+  }
+  const timer = setTimeout(release, 30_000)
+  preparedReader = take
+  preparedKind = kind
+  worker.onerror = event => { event.preventDefault(); release() }
+  worker.onmessageerror = release
+  try { return await read() } finally { release() }
+}
+
+type ArchiveResult = { files: Map<string, Uint8Array> } | { error: string }
+
+/** Keep the original input available for downloads and worker startup failures.
+ * A validation failure is final, just as in the synchronous reader. */
+async function requestRead(input: ProjectReadInput | { bytes: Uint8Array; limit: number }, kind: ReaderKind) {
+  const worker = takeProjectReader(kind)
+  if (!worker) return
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    const result = await new Promise<ProjectReadResult | ArchiveResult | undefined>(resolve => {
+      timer = setTimeout(() => resolve(undefined), 30_000)
+      worker.onerror = event => { event.preventDefault(); resolve(undefined) }
+      worker.onmessageerror = () => resolve(undefined)
+      worker.onmessage = ({ data }: MessageEvent<ProjectReadResult | ArchiveResult>) =>
+        resolve(data && typeof data === 'object' ? data : undefined)
+      try { worker.postMessage(input) } catch { resolve(undefined) }
+    })
+    if (result && 'error' in result) throw new Error(result.error)
+    return result
+  } finally {
+    clearTimeout(timer)
+    worker.terminate()
+  }
+}
+
+export async function readInWorker(input: ProjectReadInput, fallback: () => WorldDocumentV2 | Promise<WorldDocumentV2>): Promise<WorldDocumentV2> {
+  const result = await requestRead(input, 'document')
+  return result && 'doc' in result ? result.doc : fallback()
+}
+
+export async function unpackInWorker(bytes: Uint8Array, limit: number) {
+  const result = await requestRead({ bytes, limit }, 'archive')
+  return result && 'files' in result ? result.files : undefined
+}
 
 export function linkedSurvivingMap(link: MapLinkV2, mapId: string): string | undefined {
   if (link.target?.mapId === mapId) return link.source.mapId

@@ -60,6 +60,7 @@ import {
 import type { DerivedRelationRecordV2, RoomFusionModeV2, WorldRelationsConfigV2 } from './relations/types.js'
 import { propModuleKind } from './relations/prop-types.js'
 import { cloneSafeJson, freezeSnapshot, sameJsonValue } from './safe-json.js'
+import { storeSnapshots } from './store-snapshots.js'
 import { constructionSites, inferNewMembers, inferredHost, moveToSpace, type SpaceMemberCollection, type SpatialFloorOptions } from './spatial/edits.js'
 import { footprintInside, matchesConstructionSite } from './spatial/ownership.js'
 import { checkSpatialReferences, protectSpatialVersion } from './spatial/validation.js'
@@ -73,7 +74,7 @@ import {
 import type { AddRoomInput } from './topology.js'
 import {
   assertSafeJsonKeys, environmentPaintSchema, environmentSchema, fluidSettingsSchema, mapTokenAppearanceSchema, naturalSurfaceSchema, parseWorldBlueprint, propSchema, roofSchema, tacticalGridSchema,
-  parseOpeningSteps, parseWorldEdit, terrainHeightfieldSchema, terrainLandformSchema, tokenFootprintSchema,
+  parseOpeningSteps, parseWorldEdit, terrainHeightfieldSchema, terrainLandformSchema, tokenFootprintSchema, type OpeningAssets,
 } from './validate.js'
 import { insertWallJoint, moveWallJoint, removeWallJoint, type WallJointEnd } from './wall-joints.js'
 import { hasNonZeroHeightfield, isTrustedPublicBackdropProp, MAX_TERRAIN_LANDFORM_RUNS, MAX_TERRAIN_LANDFORMS, withFloorHeightfield } from './world.js'
@@ -382,6 +383,27 @@ const SPACE_TRANSFER_REQUIRED = '请通过所属空间单独调整归属'
 // Only a store can supply a validated, frozen snapshot to its own preview.
 const previewSource = Symbol('previewSource')
 const openingSnapshots = new WeakSet<WorldDocumentV2>()
+
+/** A caller can freeze a draft's root while its nested rows remain mutable.
+ * Only snapshots installed by WorldStore can back shared editor projections. */
+export function isWorldStoreSnapshot(doc: WorldDocumentV2): boolean {
+  return storeSnapshots.has(doc)
+}
+
+/** Copy only identity fields on a previously validated, immutable map.
+ * Any editable input, extension payload or changed row requires normal parsing. */
+export function copyWorldIdentity(doc: WorldDocumentV2, id: Id, name: string): WorldDocumentV2 {
+  if (typeof id !== 'string' || !id || typeof name !== 'string') throw new Error('Invalid map identity')
+  const copy = { ...doc, id, name }
+  if (openingSnapshots.has(doc) && !doc.extensions) {
+    // The project ID also participates in the spatial object's namespace.
+    if (id !== doc.id && (['excavations', 'enclosures', 'cameraViewpoints', 'escarpments'] as const)
+      .some(key => doc[key]?.some(item => item.id === id))) throw new Error('空间对象 ID 不能与现有 ID 重复')
+    openingSnapshots.add(Object.freeze(copy))
+  }
+  return copy
+}
+
 export type SupportEntityKind = 'prop' | 'light'
 export type SupportEditRequest = { kind: SupportEntityKind; id: Id; action: 'drop' | 'enable-airborne' }
 export type SupportEditPolicy = (
@@ -471,9 +493,9 @@ function translateEntity<T extends MovableEntity>(doc: WorldDocumentV2, entity: 
 export class WorldStore {
   /** A serialized input is owned by the parser throughout every pause.
    * No caller-provided object can be installed without schema validation. */
-  static *openSteps(text: string, options?: WorldStoreOptions): Generator<void, WorldStore> {
+  static *openSteps(text: string, options?: WorldStoreOptions, embedded?: OpeningAssets): Generator<void, WorldStore> {
     const extensions = resolveExtensionRegistry(options)
-    const doc = yield* parseOpeningSteps(text, extensions)
+    const doc = yield* parseOpeningSteps(text, extensions, embedded)
     yield
     const snapshot = freezeSnapshot(doc)
     openingSnapshots.add(snapshot)
@@ -499,12 +521,14 @@ export class WorldStore {
     this.extensionRegistry = resolveExtensionRegistry(options)
     this.expandFloorBounds = options?.expandFloorBounds === true
     const source = options?.[previewSource]
-    const initial = openingSnapshots.delete(doc) || source && source.getSnapshot() === doc
+    const initial = openingSnapshots.has(doc) && !doc.extensions || source && source.getSnapshot() === doc
       ? doc : freezeSnapshot(parseWorldBlueprint(doc, this.extensionRegistry))
     const prior = options?.restoredGeometry
     const restore = prior && prior.id === initial.id ? freezeSnapshot(parseWorldBlueprint(prior, this.extensionRegistry)) : undefined
     this.history = new UndoStack(restore ?? initial)
     if (restore) this.history.push(initial)
+    storeSnapshots.add(initial)
+    if (restore) storeSnapshots.add(restore)
     this.reservedIds = source ? new Set(source.reservedIds) : worldIdsWithLayers(initial)
   }
 
@@ -575,7 +599,7 @@ export class WorldStore {
         if ('error' in supported) return this.failFalse(supported.error)
         if (supported !== next) {
           if (!preservesLockedEntities(next, supported)) return this.failFalse('操作会影响已锁定图层上的对象')
-          next = parseWorldEdit(next, supported)
+          next = parseWorldEdit(before.extensions === next.extensions ? before : next, supported)
         }
         if (supportRequest && sameJsonValue(before, next)) return false
       } catch (error) {
@@ -595,6 +619,7 @@ export class WorldStore {
       }
     }
     if (!this.preservesLinkedDoors(next) || !this.history.push(freezeSnapshot(next))) return false
+    storeSnapshots.add(next)
     for (const id of worldIdsWithLayers(next)) this.reservedIds.add(id)
     return this.notify()
   }

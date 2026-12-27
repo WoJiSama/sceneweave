@@ -23,7 +23,8 @@ import { resolveExtensionRegistry, type ExtensionOptions } from './extensions.js
 import { isFluidGuideInsideMm, MAX_FLUID_BANK_OVERRIDES, MAX_FLUID_CENTERLINE_POINTS, MAX_FLUID_POLYGON_POINTS, MAX_FLUID_WIDTH_POINTS } from './fluid.js'
 import { MAX_NATURAL_STROKE_POINTS, MAX_NATURAL_STROKES, NATURAL_BIOMES, NATURAL_SEASONS } from './natural-surface.js'
 import { packIdPattern, packModelPath } from './pack-assets.js'
-import { assertSafeJsonKeys, isSafeJsonKey } from './safe-json.js'
+import { assertEditKeys, assertSafeJsonKeys, cloneSafeJson, isSafeJsonKey } from './safe-json.js'
+import { storeSnapshots } from './store-snapshots.js'
 import { distancePointToSegmentMm, WALL_SNAP_MM } from './topology.js'
 import { visualsSchema } from './visuals.js'
 import { createPrivateSpaceTest } from './spatial/edits.js'
@@ -954,7 +955,9 @@ const worldSchema = worldFields.superRefine(checkWorldRelations)
 function checkParsedKeys(value: unknown): void {
   if (!value || typeof value !== 'object') return
   if (Array.isArray(value)) {
-    for (const child of value) checkParsedKeys(child)
+    // A JSON array has only numeric keys. Dense heightfields often have
+    // tens of thousands of primitive entries with no nested keys.
+    for (const child of value) if (child && typeof child === 'object') checkParsedKeys(child)
     return
   }
   for (const key of Object.keys(value)) {
@@ -963,71 +966,142 @@ function checkParsedKeys(value: unknown): void {
   }
 }
 
-/** Validate a serialized opening snapshot in independently schedulable
- * groups, then apply the usual cross-collection rules to the whole world. */
-export function* parseOpeningSteps(text: string, options: ExtensionOptions): Generator<void, WorldDocumentV2> {
+/** JSON text has no inherited data properties, getters or cycles. Check
+ * every key, including unrecognized nested fields, before exposing it. */
+export function parseSafeJsonText(text: string): unknown {
   const raw: unknown = JSON.parse(text)
   checkParsedKeys(raw)
+  return raw
+}
+
+const openingTerrain = { floors: true, terrainAreas: true, escarpments: true } as const
+const openingStructures = { buildings: true, rooms: true, walls: true } as const
+const openingContents = { paths: true, props: true, notes: true, decals: true, lights: true } as const
+const openingSchemas = {
+  terrain: worldFields.pick(openingTerrain),
+  structures: worldFields.pick(openingStructures),
+  contents: worldFields.pick(openingContents),
+  rest: worldFields.omit({ ...openingTerrain, ...openingStructures, ...openingContents }),
+}
+// A first opening touches dozens of schema shapes only once. Avoid
+// compiling a function for each one on the interaction's critical path.
+const openingParse = { jitless: true }
+type EmbeddedUrls = readonly (readonly [string, string])[]
+export type OpeningAssets = EmbeddedUrls | ((metadata: unknown) => EmbeddedUrls)
+
+/** Validate a serialized opening snapshot in independently schedulable
+ * groups, then apply the usual cross-collection rules to the whole world. */
+export function* parseOpeningSteps(text: string, options: ExtensionOptions, embedded?: OpeningAssets): Generator<void, WorldDocumentV2> {
+  const raw = parseSafeJsonText(text)
+  // ZIP media arrives separately so the original world text never has to
+  // be serialized again. Only strings enter our private parse, before the
+  // ordinary asset schema and every cross-collection check.
+  if (embedded) {
+    const assets = (raw as { assets?: Record<string, { dataUrl?: unknown }> })?.assets
+    // Give the archive reader only a copy of the manifest. The original
+    // stays private even if the caller retains or modifies that copy.
+    const urls = typeof embedded === 'function' ? embedded(cloneSafeJson(assets ?? {})) : embedded
+    for (const [id, url] of urls) {
+      if (typeof id !== 'string' || typeof url !== 'string' || !url.startsWith('data:') ||
+          !assets || !Object.hasOwn(assets, id) || !assets[id] || typeof assets[id] !== 'object' ||
+          Object.hasOwn(assets[id], 'dataUrl')) throw new Error('Invalid archived asset')
+      assets[id].dataUrl = url
+    }
+  }
   yield
   const extensions = resolveExtensionRegistry(options).validateDocumentExtensions(
     raw && typeof raw === 'object' ? Object.getOwnPropertyDescriptor(raw, 'extensions')?.value : undefined)
-  const terrain = { floors: true, terrainAreas: true, escarpments: true } as const
-  const structures = { buildings: true, rooms: true, walls: true } as const
-  const contents = { paths: true, props: true, notes: true, decals: true, lights: true } as const
-  const a = worldFields.pick(terrain).parse(raw)
+  const a = openingSchemas.terrain.parse(raw, openingParse)
+  // The schema owns these dense number arrays. Avoid a second allocation
+  // of every sample in the generic deep freeze of the final snapshot.
+  for (const floor of a.floors) if (floor.heightfield) Object.freeze(floor.heightfield.rleMm)
   yield
-  const b = worldFields.pick(structures).parse(raw)
+  const b = openingSchemas.structures.parse(raw, openingParse)
   yield
-  const c = worldFields.pick(contents).parse(raw)
+  const c = openingSchemas.contents.parse(raw, openingParse)
   yield
-  const doc = worldFields.omit({ ...terrain, ...structures, ...contents })
-    .transform(rest => ({ ...rest, ...a, ...b, ...c })).superRefine(checkWorldRelations).parse(raw)
+  const rest = openingSchemas.rest.parse(raw, openingParse)
+  const doc = checkedRelations.parse({ ...rest, ...a, ...b, ...c })
   if (extensions !== undefined) doc.extensions = extensions
   return protectSpatialVersion(doc)
 }
 
-/** Internal command path only. WorldStore owns the frozen, already parsed
- * previous snapshot. Reuse its rows by reference, never by id or value.
- * Reassemble the full array BEFORE the world's cross-entity checks run. */
+// These collections have no array-level refinements or size limits. Other
+// collections (including floors, layers and excavations) retain the complete
+// collection schema whenever the array itself changes.
+const independentRows = ['buildings', 'rooms', 'walls', 'terrainAreas', 'paths', 'props', 'lights', 'privacyMasks', 'notes'] as const
+const worldKeys = Object.keys(worldFields.shape) as (keyof typeof worldFields.shape)[]
+const checkedRelations = z.custom<WorldDocumentV2>().superRefine(checkWorldRelations)
+
+/** Only validated WorldStore snapshots supply unchanged fields and rows.
+ * Reassemble the whole document BEFORE the cross-entity checks run. */
 export function parseWorldEdit(before: WorldDocumentV2, next: WorldDocumentV2): WorldDocumentV2 {
-  const original = next.props === before.props ? undefined : new Set(before.props)
-  const indices: number[] = []
-  const props = next.props
-  const changed = original ? props.filter((prop, i) => {
-    if (original.has(prop)) return false
-    indices.push(i)
-    return true
-  }) : []
-  // Sculpted floors can contain hundreds of thousands of RLE values. Preserve
-  // the validated snapshot by identity only. Replacing even one floor
-  // still takes the complete floor schema and raw descriptor checks.
-  const sameFloors = next.floors === before.floors
-  const input = { ...next, extensions: undefined, props: changed, floors: sameFloors ? [] : next.floors }
-  assertSafeJsonKeys(input)
-  const schema = worldFields.extend({
-    floors: sameFloors ? z.array(floorSchema).transform(() => before.floors) : worldFields.shape.floors,
-    props: z.array(propSchema).transform(rows => {
-      if (!original) return before.props
-      const result = props.slice()
-      for (let i = 0; i < rows.length; i++) result[indices[i]] = rows[i]
-      return result
-    }),
-  }).superRefine(checkWorldRelations)
-  const parsed = schema.parse(input)
-  if (before.extensions !== undefined) parsed.extensions = before.extensions
-  else delete parsed.extensions
-  return protectSpatialVersion(parsed)
+  if (!storeSnapshots.has(before)) {
+    assertSafeJsonKeys(next)
+    const parsed = worldSchema.parse(next)
+    if (before.extensions !== undefined) parsed.extensions = before.extensions
+    else delete parsed.extensions
+    return protectSpatialVersion(parsed)
+  }
+  const trusted = new Set<object>()
+  for (const value of Object.values(before)) if (value && typeof value === 'object') trusted.add(value)
+  const rows = new Map<string, Set<object>>()
+  for (const key of independentRows) {
+    if (Object.getOwnPropertyDescriptor(next, key)?.value === before[key]) continue
+    const original = new Set<object>(before[key])
+    rows.set(key, original)
+    for (const item of original) trusted.add(item)
+  }
+  assertEditKeys(next, trusted)
+  const result = { ...before }
+  for (const key of worldKeys) {
+    if (key === 'extensions' || next[key] === before[key]) continue
+    const schema = worldFields.shape[key]
+    const original = rows.get(key)
+    const value = next[key]
+    let parsed: unknown
+    if (original && Array.isArray(value)) {
+      const indices: number[] = []
+      const changed: object[] = []
+      for (let i = 0; i < value.length; i++) {
+        if (!Object.hasOwn(value, i)) throw new Error('Expected dense collection')
+        if (original.has(value[i])) continue
+        indices.push(i)
+        changed.push(value[i])
+      }
+      // A single gesture usually changes just one row and its walls.
+      // Avoid compiling every nested shape on that first gesture.
+      const updates = schema.parse(changed, changed.length <= 16 ? openingParse : undefined) as object[]
+      const merged: object[] = Array.prototype.slice.call(value)
+      for (const [i, row] of updates.entries()) merged[indices[i]] = row
+      parsed = merged
+    } else parsed = schema.parse(value)
+    if (parsed === undefined && !Object.hasOwn(next, key)) delete result[key]
+    else Object.assign(result, { [key]: parsed })
+  }
+  return protectSpatialVersion(checkedRelations.parse(result))
 }
 
-export function parseWorldBlueprint(input: unknown, options?: ExtensionOptions): WorldDocumentV2 {
-  const value: unknown = typeof input === 'string' ? JSON.parse(input) : input
-  assertSafeJsonKeys(value)
+function parseCheckedWorld(value: unknown, options?: ExtensionOptions): WorldDocumentV2 {
   // Inspect the original namespace map before schema enumeration can discard non-JSON properties.
   const rawExtensions = value !== null && typeof value === 'object' ? Object.getOwnPropertyDescriptor(value, 'extensions')?.value : undefined
   const extensions = resolveExtensionRegistry(options).validateDocumentExtensions(rawExtensions)
   const doc = worldSchema.parse(value)
   if (extensions !== undefined) doc.extensions = extensions
   return protectSpatialVersion(doc)
+}
+
+/** Preserve the original fields needed by archive readers alongside the
+ * schema-owned document. Only a fresh, private JSON parse can use this scan. */
+export function parseWorldBlueprintJson(text: string, options?: ExtensionOptions) {
+  const source = parseSafeJsonText(text)
+  return { source, doc: parseCheckedWorld(source, options) }
+}
+
+export function parseWorldBlueprint(input: unknown, options?: ExtensionOptions): WorldDocumentV2 {
+  if (typeof input === 'string') return parseWorldBlueprintJson(input, options).doc
+  assertSafeJsonKeys(input)
+  return parseCheckedWorld(input, options)
 }
 
 export function serializeWorldBlueprint(doc: WorldDocumentV2, options?: ExtensionOptions): string {

@@ -1,6 +1,7 @@
 ﻿import { BufferGeometry, InstancedMesh, Material, ShaderMaterial, SkinnedMesh, Texture } from 'three'
 import type { Object3D } from 'three'
 import { releaseMaterial } from './material-link.js'
+import { samplerKey } from './texture-sampler.js'
 
 type Drawable = Object3D & { geometry?: BufferGeometry; material?: Material | Material[] }
 let staticBuildDepth = 0
@@ -30,6 +31,7 @@ export class ResourceTracker {
   private readonly instances = new Set<InstancedMesh>()
   private readonly skeletons = new Set<SkinnedMesh['skeleton']>()
   private readonly disposeCallbacks = new Set<() => void>()
+  private pendingModels = 0
   private disposed = false
   private cleanup?: Generator<void>
 
@@ -112,29 +114,57 @@ export class ResourceTracker {
   }
 
   /** Cancel asynchronous owners as soon as retirement starts. */
-  onDispose(callback: () => void): void {
+  onDispose(callback: () => void) {
     if (this.disposed) callback()
     else this.disposeCallbacks.add(callback)
+    return () => this.disposeCallbacks.delete(callback)
   }
 
-  /** Upper bound for retaining packed terrain buffers. Shared pack maps
-   * already belong to the theme. Decline unknown or external images. */
-  fitsBufferBudget(bytes: number): boolean {
-    if (this.disposed) return false
+  /** A detached floor cannot accept a model that still needs the live
+   * scene's lighting or would grow the buffers after the budget check. */
+  trackModel(job: Promise<void>) {
+    this.pendingModels++
+    const settled = () => { this.pendingModels-- }
+    void job.then(settled, settled)
+  }
+
+  get installingModels() { return this.pendingModels > 0 }
+
+  /** Shared pack maps already belong to the theme. A viewport may retain
+   * decoded RGBA images as well as packed data. Allow for mipmaps and
+   * decline unmeasurable images or compressed/cube texture chains. */
+  fitsBufferBudget(bytes: number, includeImages = false): boolean {
+    return this.remainingBufferBudget(bytes, includeImages) >= 0
+  }
+
+  /** A complete composition shares one allowance across all its storeys. */
+  remainingBufferBudget(bytes: number, includeImages: boolean, sources?: Map<Texture['source'], Set<string>>): number {
+    if (this.disposed) return -1
     for (const texture of this.textures) {
       const image = texture.image
-      if (!image || typeof image !== 'object' || !('data' in image) || !ArrayBuffer.isView(image.data)) return false
-      bytes -= image.data.byteLength
+      if (!image || typeof image !== 'object') return -1
+      if (sources && !texture.mipmaps?.length && !texture.isRenderTargetTexture) {
+        const key = samplerKey(texture)
+        let keys = sources.get(texture.source)
+        if (!keys) sources.set(texture.source, keys = new Set())
+        if (keys.has(key)) continue
+        keys.add(key)
+      }
+      if ('data' in image && ArrayBuffer.isView(image.data)) bytes -= image.data.byteLength
+      else if (includeImages && 'width' in image && 'height' in image &&
+        typeof image.width === 'number' && typeof image.height === 'number' && image.width > 0 && image.height > 0 &&
+        !texture.mipmaps?.length) bytes -= image.width * image.height * 6
+      else return -1
     }
     for (const geometry of this.geometries) {
       bytes -= geometry.index?.array.byteLength ?? 0
       for (const attribute of Object.values(geometry.attributes)) bytes -= attribute.array.byteLength
-      if (bytes < 0) return false
+      if (bytes < 0) return -1
     }
     for (const instance of this.instances) {
       bytes -= instance.instanceMatrix.array.byteLength + (instance.instanceColor?.array.byteLength ?? 0)
     }
-    return bytes >= 0
+    return bytes
   }
 
   disposeGeometry(geometry: BufferGeometry): void {

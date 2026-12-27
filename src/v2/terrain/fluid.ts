@@ -68,6 +68,15 @@ export interface FluidProfile {
   unmatchedBankOverrides: number[]
   /** All parts must match before reusing samples within a filtered floor. */
   sampleKey(): readonly string[] | undefined
+  /** Isolate changes that affect current and wakes but never depth or visibility. */
+  sampleInputs?(): {
+    field: readonly string[]
+    wakes: readonly { key: string; bounds: BoundsMm }[]
+    /** Requires the same field and the exact original sample coordinates. */
+    updateWake(xMm: number, yMm: number, previous: FluidSample): FluidSample
+  } | undefined
+  /** Additional inputs for placement within a matching field, including dry contacts. */
+  decorationKey(reachMm: number): string | undefined
   sample(xMm: number, yMm: number): FluidSample
   /** Land-side lookup for local brush effects without sampling water flow or depth. */
   nearestBank(point: PointMm, reachMm: number): FluidBoundarySegment | undefined
@@ -146,7 +155,23 @@ function sameFluid(a: FluidRegion, b: FluidRegion): boolean {
   return a.elevationMm === b.elevationMm && a.settings.liquid === b.settings.liquid
 }
 
+interface GeologicalShore {
+  area: TerrainAreaV2
+  level: number
+  segment: Pick<FluidBoundarySegment, 'startMm' | 'endMm' | 'lengthMm' | 'outward' | 'kind' | 'hard'>
+}
+
+/** Ground grading uses the same filtered boundaries and hard contacts as
+ * rendering, without sampling the current or fitting the decorative banks. */
+export function geologicalShores(view: WorldViewV2) {
+  return fluidGeometry(view, {}).shores()
+}
+
 export function createFluidField(view: WorldViewV2, options: FluidFieldOptions = {}): FluidField {
+  return fluidGeometry(view, options)
+}
+
+function fluidGeometry(view: WorldViewV2, options: FluidFieldOptions) {
   const terrainAreas = view.terrainAreas.filter(area => !isLayerHidden(view.layers, area.layerId))
   const sculpted = hasNonZeroHeightfield(view.floor.heightfield)
   const effective = view.derivedRelations?.waterRegions
@@ -233,28 +258,35 @@ export function createFluidField(view: WorldViewV2, options: FluidFieldOptions =
     return highest
   }
 
+  function solidContacts() {
+    // A river's contact profile precedes its cross-floor landing. Reading
+    // a whole view here would force every deferred spill before the plan.
+    const { grid, floor, environment, relations, derivedRelations, excavations } = view
+    return contacts ??= createFluidContacts({ grid, floor, environment, relations, derivedRelations, excavations,
+      terrainAreas, props: view.props.filter(visibleLayer), rooms: view.rooms.filter(visibleLayer),
+      paths: view.paths.filter(visibleLayer), walls: view.walls.filter(visibleLayer) }, {
+      nearby: bounds => waterIndex.search(padBounds(bounds, fluidContactMarginMm), () => true), isFullyMasked, pierBottomMm, flatGroundHeightMm,
+      bridgeGroundHeightMm: options.bridgeGroundHeightMm,
+      liquidLevelsAt(bounds, low, high) {
+        const levels = new Set<number>()
+        waterIndex.search(bounds, region => {
+          if (region.elevationMm >= low && region.elevationMm <= high) levels.add(region.elevationMm)
+        })
+        return [...levels]
+      },
+    })
+  }
+
   function getProfile(region: FluidRegion) {
     let cached = profileCache.get(region)
     if (!cached) {
-      const solids = contacts ??= createFluidContacts({ ...view, terrainAreas, props: view.props.filter(visibleLayer), rooms: view.rooms.filter(visibleLayer),
-        paths: view.paths.filter(visibleLayer), walls: view.walls.filter(visibleLayer) }, {
-        nearby: bounds => waterIndex.search(padBounds(bounds, fluidContactMarginMm), () => true), isFullyMasked, pierBottomMm, flatGroundHeightMm,
-        bridgeGroundHeightMm: options.bridgeGroundHeightMm,
-        liquidLevelsAt(bounds, low, high) {
-          const levels = new Set<number>()
-          waterIndex.search(bounds, region => {
-            if (region.elevationMm >= low && region.elevationMm <= high) levels.add(region.elevationMm)
-          })
-          return [...levels]
-        },
-      })
-      cached = buildProfile(region, solids)
+      cached = buildProfile(region, solidContacts())
       profileCache.set(region, cached)
     }
     return cached
   }
 
-  function buildProfile(region: FluidRegion, solids: ReturnType<typeof createFluidContacts>) {
+  function boundaries(region: FluidRegion, solids: ReturnType<typeof createFluidContacts>, shores?: GeologicalShore[]) {
     const { area, ring, settings, elevationMm } = region
     const waterfall = spatialIndex(fallsBySource.get(area.id) ?? [], span => segmentBounds(span.startMm, span.endMm))
     const guide = guideProfile(area)
@@ -359,6 +391,14 @@ export function createFluidField(view: WorldViewV2, options: FluidFieldOptions =
         const response = bankResponses[bank]
         const protectedShore = contact?.protected === true || kind === 'interface'
         const hard = protectedShore || (patch.hard ?? response.hard)
+        if (shores) {
+          if (visible) shores.push({ area, level: elevationMm, segment: {
+            startMm: advance(edge.startMm, edge.flow, start), endMm: advance(edge.startMm, edge.flow, end),
+            lengthMm: end - start, outward: edge.outward, kind, hard,
+          } })
+          start = end
+          continue
+        }
         const phase = settings.seed % 97
         const drift = Math.sin(station * 0.00165 + phase) * 0.46 + Math.sin(station * 0.0052 + phase * 0.83) * 0.27
           + Math.cos(station * 0.011 + phase * 1.42) * 0.17 + Math.sin(station * 0.021 + phase * 1.11) * 0.10
@@ -388,6 +428,12 @@ export function createFluidField(view: WorldViewV2, options: FluidFieldOptions =
       }
     }
 
+    return { intervals, joined, editing, flowGuide, hasReliableFlow, overrideMatches, matchedOverrides }
+  }
+
+  function buildProfile(region: FluidRegion, solids: ReturnType<typeof createFluidContacts>) {
+    const { area, ring, settings, elevationMm } = region
+    const { intervals, joined, editing, flowGuide, hasReliableFlow, overrideMatches, matchedOverrides } = boundaries(region, solids)
     const physicalShore = spatialIndex(intervals.filter(segment => segment.visible && segment.bank !== 'open'), segment => segment.bounds)
     const seams = spatialIndex(intervals.filter(segment => segment.kind === 'seam'), segment => segment.bounds)
     const project = (segment: EffectiveBoundary, point: PointMm) => ({ segment, ...projectFluidCenterlineSegmentMm(segment, point) })
@@ -439,49 +485,81 @@ export function createFluidField(view: WorldViewV2, options: FluidFieldOptions =
         const seamDistance = seams.nearest(point, segment => project(segment, point), 650)?.separationMm
         if (seamDistance !== undefined) speedMmPerSec *= mix(0.28, 1, smoothstep01(seamDistance / 650))
       }
-      const reaction = visible && depth01 > 0 ? solids.reaction(point, elevationMm, flow) : undefined
-      if (reaction?.turn) flow = unit({ x: flow.x - flow.y * reaction.turn, y: flow.y + flow.x * reaction.turn })
-      const obstacle01 = reaction?.obstacle01 ?? 0, wake01 = reaction?.wake01 ?? 0
-      speedMmPerSec *= (1 - obstacle01 * 0.93) * (1 - wake01 * 0.3)
       const depthMm = depth01 * settings.depthMm
-      return { inside, visible, distanceToBankMm: separationMm, bankPointMm: nearest?.pointMm, bank: bank?.bank ?? 'open',
+      const sample: FluidSample = { inside, visible, distanceToBankMm: separationMm, bankPointMm: nearest?.pointMm, bank: bank?.bank ?? 'open',
         bankHard: bank?.hard ?? false, bankWidthMm: bank?.bankWidthMm ?? 0, bedReachMm: bank?.bedReachMm ?? 0, wetWidthMm: bank?.wetWidthMm ?? 0,
-        depthMm, depth01, flow, alongMm, acrossMm, speedMmPerSec, obstacle01, wake01 }
+        depthMm, depth01, flow, alongMm, acrossMm, speedMmPerSec, obstacle01: 0, wake01: 0 }
+      return visible && depth01 > 0 ? applyWake(sample, solids.reaction(point, elevationMm, flow)) : sample
+    }
+
+    function applyWake(sample: FluidSample, { turn, obstacle01, wake01 }: ReturnType<typeof solids.reaction>) {
+      const { flow } = sample
+      if (turn) sample.flow = unit({ x: flow.x - flow.y * turn, y: flow.y + flow.x * turn })
+      sample.obstacle01 = obstacle01
+      sample.wake01 = wake01
+      sample.speedMmPerSec *= (1 - obstacle01 * 0.93) * (1 - wake01 * 0.3)
+      return sample
+    }
+
+    function updateWake(x: number, y: number, previous: FluidSample) {
+      if (!previous.visible || previous.depth01 <= 0) return previous
+      // Never undo a velocity change by division or inverse rotation. Only
+      // an undisturbed sample still has the exact centreline velocity.
+      if (previous.obstacle01 || previous.wake01) return samplePoint({ x, y })
+      const reaction = solids.reaction({ x, y }, elevationMm, previous.flow)
+      return reaction.obstacle01 || reaction.wake01 ? applyWake({ ...previous }, reaction) : previous
+    }
+
+    function sampleInputs() {
+      if (masks.length) return
+      const bounds = padBounds(ring.bounds, 1)
+      if (effective) {
+        // A distant tributary can change the global rank without changing the
+        // winning polygon or physical bank anywhere in this piece.
+        const candidates: FluidRegion[] = []
+        waterIndex.search(padBounds(bounds, 6000), other => { candidates.push(other) })
+        candidates.sort((a, b) => a.rank - b.rank)
+        const neighbours = candidates.filter(other => joined.has(other))
+        const input = JSON.stringify([area.id, area.polygonMm, elevationMm, settings.mode, settings.widthMm, settings.centerlineMm,
+          settings.reversed, settings.seed, settings.depthMm, settings.speedMmPerSec,
+          candidates.map(basin => [basin.area.id, basin.area.polygonMm, basin.elevationMm, basin.settings.liquid])])
+        return { field: [input, bankKey(region), ...neighbours.map(bankKey)], wakes: solids.obstacleInputs(bounds, elevationMm), updateWake }
+      }
+      const adjacent = joined.size || waterIndex.search(bounds, other => other !== region)
+      if (adjacent && regions.length > 32) return
+      // The winning polygon and the order in which equidistant banks are
+      // visited depend on the whole ordered water index. Only direct
+      // neighbours contribute their banks. There is no recursive key walk.
+      if (adjacent) waterOrder ??= JSON.stringify(regions.map(r => [r.area.id, r.area.polygonMm]))
+      // Keep the shared strings intact. Serializing a long bank again
+      // for every tributary can cost more than sampling the water.
+      const neighbours = [...joined]
+      const inputs = JSON.stringify([area.polygonMm, elevationMm, settings.mode, settings.widthMm, settings.centerlineMm,
+        settings.reversed, settings.seed, settings.depthMm, settings.speedMmPerSec,
+        adjacent && [region.rank, neighbours.map(r => r.rank)]])
+      return { field: [inputs, bankKey(region), adjacent ? waterOrder! : '', ...neighbours.map(bankKey)],
+        wakes: solids.obstacleInputs(bounds, elevationMm), updateWake }
     }
 
     const profile: FluidProfile = {
       area, boundsMm: ring.bounds, surfaceElevationMm: elevationMm, settings, hasReliableFlow, boundaries: intervals,
       nearestBank: (point, reachMm) => nearestLocalBank(point, reachMm)?.segment,
       unmatchedBankOverrides: overrideMatches.flatMap((_, index) => matchedOverrides.has(index) ? [] : [index]),
+      sampleInputs,
       sampleKey() {
+        const parts = sampleInputs()
+        return parts && [...parts.field, JSON.stringify(parts.wakes.map(wake => wake.key))]
+      },
+      decorationKey(reachMm) {
         if (masks.length) return
-        const bounds = padBounds(ring.bounds, 1)
-        if (effective) {
-          // A distant tributary can change the global rank without changing the
-          // winning polygon or physical bank anywhere in this piece.
-          const candidates: FluidRegion[] = []
-          waterIndex.search(padBounds(bounds, 6000), other => { candidates.push(other) })
-          candidates.sort((a, b) => a.rank - b.rank)
-          const neighbours = candidates.filter(other => joined.has(other))
-          const input = JSON.stringify([area.id, area.polygonMm, elevationMm, settings.mode, settings.widthMm, settings.centerlineMm,
-            settings.reversed, settings.seed, settings.depthMm, settings.speedMmPerSec,
-            candidates.map(basin => [basin.area.id, basin.area.polygonMm, basin.elevationMm, basin.settings.liquid]),
-            solids.obstacleInputs(bounds, elevationMm)])
-          return [input, bankKey(region), ...neighbours.map(bankKey)]
-        }
-        const adjacent = joined.size || waterIndex.search(bounds, other => other !== region)
-        if (adjacent && regions.length > 32) return
-        // The winning polygon and the order in which equidistant banks are
-        // visited depend on the whole ordered water index. Only direct
-        // neighbours contribute their banks. There is no recursive key walk.
-        if (adjacent) waterOrder ??= JSON.stringify(regions.map(r => [r.area.id, r.area.polygonMm]))
-        // Keep the shared strings intact. Serializing a long bank again
-        // for every tributary can cost more than sampling the water.
-        const neighbours = [...joined]
-        const inputs = JSON.stringify([area.polygonMm, elevationMm, settings.mode, settings.widthMm, settings.centerlineMm,
-          settings.reversed, settings.seed, settings.depthMm, settings.speedMmPerSec,
-          adjacent && [region.rank, neighbours.map(r => r.rank)], solids.obstacleInputs(bounds, elevationMm)])
-        return [inputs, bankKey(region), adjacent ? waterOrder! : '', ...neighbours.map(bankKey)]
+        const bounds = padBounds(ring.bounds, reachMm)
+        const neighbours: unknown[] = []
+        // An exterior stone can enter another pond outside the sample grid.
+        waterIndex.search(bounds, other => {
+          if (other !== region) neighbours.push([other.rank < region.rank, other.area.polygonMm])
+        })
+        return JSON.stringify([settings.liquid, settings.bankWidthMm, settings.erosion,
+          intervals.map(s => [s.outward.x, s.outward.y, s.decorationDensity]), neighbours, solids.decorationInputs(bounds)])
       },
       sample: (x, y) => samplePoint({ x, y }),
       sampleBoundary: (segment, t) => samplePoint(mixPoint(segment.startMm, segment.endMm, clamp01(t)), segment as EffectiveBoundary),
@@ -499,7 +577,13 @@ export function createFluidField(view: WorldViewV2, options: FluidFieldOptions =
     return { profile, nearestLocalBank, intervals }
   }
 
-  return { areas: regions.map(region => region.area), profile(area) {
+  function shores() {
+    const result: GeologicalShore[] = []
+    for (const region of regions) if (region.settings.liquid === 'water') boundaries(region, solidContacts(), result)
+    return result
+  }
+
+  return { areas: regions.map(region => region.area), shores, profile(area: TerrainAreaV2) {
     const region = areaMap.get(area.id)
     return region && getProfile(region).profile
   } }

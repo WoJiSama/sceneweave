@@ -32,7 +32,7 @@ import { createAssetLibraryStorage, createPropAndAssetsFromPersonalItem, exportA
 import { createTemplateLibraryStorage, exportTemplateLibraryZip, extractGroupTemplate, importTemplateLibraryZip, stampTemplateOntoStore } from '../storage/template-library.js'
 import { loadShowcase } from './StudioApp.js'
 import type { ShowcaseProgress } from './studio-showcases.js'
-import { readShowcaseBytes } from './open-project.js'
+import { readShowcaseBytes } from './studio-showcases.js'
 import { captureAppliedView, getStackedFloorViews, parsePreviewLookOverride, readWorkspaceLayout, withPreviewLook } from './StudioWorkspace.js'
 import { prepareOpeningFloatingShells, projectWorkspace, workspaceProjection, workspaceProjectionWithLook, workspacePublicScene } from './spatial-scene.js'
 import { CREATION_THEME_LABELS, isCreationThemeId, isKnownStudioPackId, loadThemePacks, STUDIO_PACK_LABELS, WEATHERING_LABELS, WEATHERING_LEVELS } from './pack-registry.js'
@@ -781,6 +781,27 @@ describe('Studio native projects and reusable assets', () => {
       await expect(loadShowcase('ruins', undefined, cache)).rejects.toThrow()
       expect(cache.size).toBe(0)
     } finally { fetchArchive.mockRestore() }
+  })
+
+  it('starts validation alongside the download and releases the idle worker if opening fails', async () => {
+    const started = vi.fn()
+    const stop = vi.fn()
+    vi.stubGlobal('Worker', class {
+      constructor() { started() }
+      terminate = stop
+    })
+    const fetchArchive = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null, { status: 404 }))
+    try {
+      const opening = loadShowcase('ruins')
+      expect(started).toHaveBeenCalledOnce()
+      expect(fetchArchive).toHaveBeenCalledOnce()
+      await expect(opening).rejects.toThrow('404')
+      expect(fetchArchive.mock.calls[0][1]?.signal?.aborted).toBe(true)
+      expect(stop).toHaveBeenCalledOnce()
+    } finally {
+      vi.unstubAllGlobals()
+      fetchArchive.mockRestore()
+    }
   })
 
   it('compares the same river and streets with a public bridge and furnished shop in each creation theme', async () => {

@@ -8,6 +8,7 @@ import { fluidRing } from './fluid-geometry.js'
 import { effectiveBridgeDeck, terrainPathSpans } from './provider.js'
 import { compileEditingSupportQuery, prepareSpatialScene } from './spatial-query.js'
 import { finishTerrain } from './steps.js'
+import { pendingGround } from './terrain-projection.js'
 import { waterSupportAt } from './water-support.js'
 
 export type SupportEntity = PropV2 | LightV2 | RoomV2 | WallV2 | PathV2
@@ -127,10 +128,15 @@ export function stagedSupportIndex(scene: AudienceSceneV2, placed: ReadonlyMap<I
 function buildSupportIndex(input: AudienceSceneV2, placed?: ReadonlyMap<Id, PropV2 | LightV2>) {
   const scene = prepareSpatialScene(input)
   const views = new Map(scene.floors.map(view => [view.floor.id, view]))
-  const raw = new Map(input.floors.flatMap(view => [...supportEntities(view)].map(entity => [entity.id, entity] as const)))
-  const entities = new Map(scene.floors.flatMap(view => [
-    ...supportEntities(view), ...view.walls,
-  ].map(entity => [entity.id, entity] as const)))
+  // A scene without foundation offsets already contains the authored poses.
+  // Only a genuinely reprojected scene needs a second lookup for draft checks.
+  const raw = scene === input ? undefined : new Map<Id, SupportEntity>()
+  if (raw) for (const view of input.floors) for (const entity of supportEntities(view)) raw.set(entity.id, entity)
+  const entities = new Map<Id, SupportEntity>()
+  for (const view of scene.floors) {
+    for (const entity of supportEntities(view)) entities.set(entity.id, entity)
+    for (const wall of view.walls) entities.set(wall.id, wall)
+  }
   const cuts = new Map(scene.excavations.map(cut => [cut.id, cut]))
   const geology = compileGeology(scene)
   const query = compileEditingSupportQuery(scene)
@@ -157,6 +163,7 @@ function buildSupportIndex(input: AudienceSceneV2, placed?: ReadonlyMap<Id, Prop
       : geology.groundAt(view.floor.id, p, spaceId, hint)
 
   function projected<T extends SupportEntity>(item: T): T {
+    if (!raw) return item
     const original = raw.get(item.id)
     const projectedItem = entities.get(item.id)
     return projectedItem && original && sameJsonValue(item, original) ? projectedItem as T : item
@@ -224,26 +231,33 @@ function buildSupportIndex(input: AudienceSceneV2, placed?: ReadonlyMap<Id, Prop
           floorId: view.floor.id, entityId: host.id, normal: up }
       }
     }
+    // The rotated support radius cannot exceed half the footprint diagonal.
+    // Reject distant walls before projecting, sampling terrain or testing openings.
+    const prop = 'sizeMm' in item ? item : undefined
+    const clearance = prop?.pinnedMount ? 500 : mount || isFixture(item) ? fixtureClearanceMm : 0
+    const radius = prop ? Math.ceil(Math.hypot(prop.sizeMm.width, prop.sizeMm.depth) * (prop.scale ?? 1) / 2) + clearance : 110
+    const { x, y } = item.positionMm
+    const { cos, sin } = propRotationAxes(prop?.rotationDeg ?? 0)
     for (const wall of view.walls) {
+      const { startMm: a, endMm: b } = wall
+      const pad = wall.thicknessMm / 2 + radius
+      if (x < Math.min(a.x, b.x) - pad || x > Math.max(a.x, b.x) + pad ||
+          y < Math.min(a.y, b.y) - pad || y > Math.max(a.y, b.y) + pad) continue
       if (isLayerHidden(view.layers, wall.layerId) || (item.spaceId && wall.spaceId && item.spaceId !== wall.spaceId)) continue
       if (mount && mount.hostId !== wall.id && !wall.openings.some(opening => opening.id === mount.hostId)) continue
-      const { startMm: a, endMm: b } = wall
       const distance = distancePointToSegmentMm(item.positionMm, a, b)
       const length = Math.hypot(b.x - a.x, b.y - a.y) || 1
       const normal = { x: (b.y - a.y) / length, y: (a.x - b.x) / length, z: 0 }
       let extent = 110
-      if ('sizeMm' in item) {
-        const { cos, sin } = propRotationAxes(item.rotationDeg)
-        extent = (Math.abs(normal.x * cos + normal.y * sin) * item.sizeMm.width +
-          Math.abs(normal.x * sin - normal.y * cos) * item.sizeMm.depth) * (item.scale ?? 1) / 2
-        if (item.pinnedMount) extent += 500
-        else if (mount || isFixture(item)) extent += fixtureClearanceMm
+      if (prop) {
+        extent = (Math.abs(normal.x * cos + normal.y * sin) * prop.sizeMm.width +
+          Math.abs(normal.x * sin - normal.y * cos) * prop.sizeMm.depth) * (prop.scale ?? 1) / 2 + clearance
       }
+      if (distance.distMm > wall.thicknessMm / 2 + extent) continue
       const base = baseAt(item)
       const top = base + ('sizeMm' in item ? item.sizeMm.height * (item.scale ?? 1) : 0)
       const head = Math.max(wall.elevationMm + wall.heightMm, ...wall.roomIds.map(id => wallTop.get(id) ?? -Infinity))
-      if (distance.distMm > wall.thicknessMm / 2 + extent || top < wall.elevationMm ||
-          base > head + legacyPropContactMm) continue
+      if (top < wall.elevationMm || base > head + legacyPropContactMm) continue
       const opening = wall.openings.find(opening => (!opening.secret || opening.revealed)
         && Math.abs(distance.offsetMm - opening.centerOffsetMm) < opening.widthMm / 2
         && item.elevationMm >= wall.elevationMm + opening.sillMm
@@ -512,6 +526,7 @@ function buildSupportIndex(input: AudienceSceneV2, placed?: ReadonlyMap<Id, Prop
 
   return {
     scene, entities, projected, baseAt, status, placement, planeAt,
+    prepareSolids: query.prepareSolids,
     waterline: (item: PropV2) => waterSupportAt(scene, query, item, Infinity, Infinity),
   }
 }
@@ -535,27 +550,48 @@ export function resolveSupportPlacement(scene: AudienceSceneV2, entity: PropV2 |
   return supportIndex(scene).placement(entity, false, pickedGround)
 }
 
-const diagnosis = new WeakMap<AudienceSceneV2, SupportDiagnostic[]>()
+const diagnosis = new WeakMap<AudienceSceneV2, {
+  issues: SupportDiagnostic[]
+  contacts?: WeakMap<PropV2 | LightV2, SupportEvaluation>
+}>()
+
+/** Only top-level contacts for a complete, immutable previous projection.
+ * A staged edit can move other supports and must always run a fresh query. */
+export function inspectedSupport(scene: AudienceSceneV2, item: PropV2 | LightV2) {
+  return diagnosis.get(scene)?.contacts?.get(item) ?? supportIndex(scene).status(item)
+}
+
 export function collectSupportDiagnostics(scene: AudienceSceneV2): SupportDiagnostic[] {
   return finishTerrain(supportDiagnosticSteps(scene))
 }
 
 /** An interrupted inspection must never publish a partial issue list. */
-export function* supportDiagnosticSteps(scene: AudienceSceneV2): Generator<void, SupportDiagnostic[]> {
+export function* supportDiagnosticSteps(scene: AudienceSceneV2, retainContacts = false): Generator<void, SupportDiagnostic[]> {
   const cached = diagnosis.get(scene)
-  if (cached) return cached
+  if (cached) return cached.issues
+  const pending = pendingGround.get(scene)
+  if (pending) yield* pending()
   const index = supportIndex(scene)
   const result: SupportDiagnostic[] = []
+  const contacts = retainContacts ? new WeakMap<PropV2 | LightV2, SupportEvaluation>() : undefined
+  let prepared = false
   for (const view of index.scene.floors) {
     for (const item of supportEntities(view)) {
       yield
-      if (isLayerHidden(view.layers, item.layerId) || index.status(item).supported) continue
+      if (isLayerHidden(view.layers, item.layerId) || 'airborne' in item && item.airborne) continue
+      if (!prepared) {
+        yield* index.prepareSolids()
+        prepared = true
+      }
+      const status = index.status(item)
+      if ('positionMm' in item) contacts?.set(item, status)
+      if (status.supported) continue
       const positionMm = 'positionMm' in item ? item.positionMm : 'polygonMm' in item ? item.polygonMm[0]
         : 'startMm' in item ? item.startMm : item.centerlineMm[0]
-      result.push({ id: item.id, kind: supportEntityKind(item), floorId: item.floorId, positionMm,
+      result.push({ id: item.id, kind: supportEntityKind(item), floorId: item.floorId, positionMm: { ...positionMm },
         elevationMm: 'positionMm' in item ? index.baseAt(item) : item.elevationMm })
     }
   }
-  diagnosis.set(scene, result)
+  diagnosis.set(scene, { issues: result, contacts })
   return result
 }

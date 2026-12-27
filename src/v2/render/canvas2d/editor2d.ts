@@ -1010,11 +1010,18 @@ export class SceneweaveCanvas2DEditor {
   private stagePaint?: ReturnType<typeof prepareEditorStage>
   private sweep?: InkSweep2D
   private readonly observer: ResizeObserver | undefined
-  private firstPlan = true
+  private planStart?: number
   private opening?: Generator<void, HTMLCanvasElement>
-  // Image and terrain completions during the initial drawing are collected
-  // by the normal repaint scheduled immediately after publishing the sheet.
-  private assetReady = () => { if (!this.opening) this.invalidate() }
+  private repaintAfterOpening = false
+  private assetReady = () => {
+    // A completed background fill requests its own repaint. Let it publish
+    // any arriving textures or section too, without cancelling the fill to
+    // draw the same coarse ground a second time.
+    this.cameraRaster = undefined
+    if (this.planStart !== undefined && this.motion?.fillingGround && !this.hasActiveGesture() && this.wheelEnd === undefined) return
+    if (this.opening) this.repaintAfterOpening = true
+    else this.requestRender()
+  }
   private readonly textures = createTextureCache2D(this.assetReady)
   private readonly controller = new AbortController()
   private readonly originalTouchAction: string
@@ -1066,6 +1073,7 @@ export class SceneweaveCanvas2DEditor {
   private rotationDeg = 0
   private space = false
   private frame: number | undefined
+  private openingQueued = false
   private awaitingSize = false
   private wheelEnd?: number
   private fitOnResize = false
@@ -1079,8 +1087,10 @@ export class SceneweaveCanvas2DEditor {
     if (this.host?.requestAnimationFrame) {
       this.motion = new EnvironmentMotion2D(this.host, this.assetReady, callbacks.planLayers)
       canvas.ownerDocument.addEventListener('visibilitychange', () => {
-        if (canvas.ownerDocument.hidden) this.motion?.cancel()
-        else this.invalidate()
+        if (canvas.ownerDocument.hidden) {
+          this.cancelOpening()
+          this.motion?.cancel()
+        } else this.invalidate()
       }, { signal: this.controller.signal })
     }
     const { surfaceTheme, ...renderOptions } = callbacks.renderOptions ?? {}
@@ -1135,6 +1145,12 @@ export class SceneweaveCanvas2DEditor {
       this.finishTransition()
       this.sweep = new InkSweep2D(snapshot2D(this.canvas))
     }
+    if (this.motion && (!this.view || scopeChanged)) {
+      this.planStart = this.host!.performance.now()
+      this.canvas.removeAttribute('data-first-plan-ms')
+      this.canvas.removeAttribute('data-complete-plan-ms')
+      this.canvas.toggleAttribute('data-refining', true)
+    }
     // A remounted editor can inherit a GM bitmap. Clear it before yielding
     // any part of the first player drawing to the browser.
     if (view.audience === 'player' && (!this.view || scopeChanged)) {
@@ -1180,7 +1196,11 @@ export class SceneweaveCanvas2DEditor {
         || !samePoint(current.positionMm, gesture.origins.get(item.id)!)
     }))) this.cancelDraft(false)
     this.view = view
-    this.motion?.ground.prepare(view, scene, this.canvas.ownerDocument, this.assetReady)
+    this.motion?.ground.prepare(view, scene, this.canvas.ownerDocument, drewWhilePending => {
+      // A result arriving before the staged drawing reaches the coast and
+      // sky is consumed in that same drawing. No second sheet is needed.
+      if (!this.opening || drewWhilePending) this.assetReady()
+    })
     this.reportPointDraft()
     const remaining = scopeChanged ? [] : selection.filter(item => !isMovable(item) || this.movables.get(item.id)?.kind === item.kind)
     if (remaining.length !== selection.length || (scopeChanged && this.options.selectedId)) {
@@ -1497,7 +1517,11 @@ export class SceneweaveCanvas2DEditor {
     this.finishTransition()
     this.cancelOpening()
     this.cameraRaster = undefined
-    if (this.motion) this.canvas.removeAttribute('data-refining')
+    if (this.motion) {
+      this.canvas.removeAttribute('data-refining')
+      this.canvas.removeAttribute('data-first-plan-ms')
+      this.canvas.removeAttribute('data-complete-plan-ms')
+    }
     this.textures.clear()
     this.options = { ...this.options, overlayDrawers: undefined }
     this.controller.abort()
@@ -1561,8 +1585,23 @@ export class SceneweaveCanvas2DEditor {
   }
 
   private requestRender(): void {
-    if (this.disposed || this.awaitingSize || this.frame !== undefined) return
+    if (this.disposed || this.awaitingSize || this.frame !== undefined || this.openingQueued) return
     this.cancelOpening()
+    // ResizeObserver already ran after layout and this frame's rAF callbacks.
+    // Start the first drawing in the next task without forcing a second layout.
+    if (this.callbacks.cssSized && this.planStart !== undefined && !this.canvas.hasAttribute('data-first-plan-ms')) {
+      const scheduler = (this.host as Window & { scheduler?: {
+        postTask(callback: () => void, options: { priority: 'user-blocking' }): Promise<void>
+      } }).scheduler
+      if (scheduler?.postTask) {
+        this.openingQueued = true
+        void scheduler.postTask(() => {
+          this.openingQueued = false
+          if (!this.disposed && !this.canvas.ownerDocument.hidden) this.render()
+        }, { priority: 'user-blocking' })
+        return
+      }
+    }
     if (this.host?.requestAnimationFrame) this.frame = this.host.requestAnimationFrame(this.render)
     else this.render()
   }
@@ -1571,14 +1610,31 @@ export class SceneweaveCanvas2DEditor {
     if (!this.opening) return
     this.opening.return(undefined as never)
     this.opening = undefined
-    this.firstPlan = true
+    this.motion?.cancel()
     this.motion?.cache.relief.clear()
+  }
+
+  private publishPlan(redraw = false) {
+    if (!this.motion) return
+    const preview = this.planStart !== undefined && (this.hasActiveGesture() || this.wheelEnd !== undefined || !!this.motion.placement)
+    const refining = redraw || this.motion.refining || this.textures.pending || preview
+    this.canvas.toggleAttribute('data-refining', refining)
+    if (this.planStart !== undefined) {
+      const elapsed = (this.host!.performance.now() - this.planStart).toFixed(2)
+      if (!this.canvas.hasAttribute('data-first-plan-ms')) this.canvas.setAttribute('data-first-plan-ms', elapsed)
+      if (!refining) {
+        this.canvas.setAttribute('data-complete-plan-ms', elapsed)
+        this.planStart = undefined
+      }
+    }
+    if (redraw) this.requestRender()
   }
 
   private paintOpening(steps: Generator<void, HTMLCanvasElement>) {
     const host = this.host!
     const scheduler = (host as Window & { scheduler?: { postTask(callback: () => void): Promise<void> } }).scheduler
     this.opening = steps
+    this.repaintAfterOpening = false
     this.canvas.toggleAttribute('data-refining', true)
     const advance = () => {
       if (steps !== this.opening) return
@@ -1586,10 +1642,10 @@ export class SceneweaveCanvas2DEditor {
       do {
         const step = steps.next()
         if (step.done) {
-          this.opening = undefined
           this.ctx.setTransform(1, 0, 0, 1, 0, 0)
-          this.ctx.drawImage(step.value, 0, 0)
-          this.requestRender()
+          this.motion!.finish(this.ctx, step.value)
+          this.opening = undefined
+          this.publishPlan(this.repaintAfterOpening && !this.motion!.fillingGround)
           return
         }
       } while (host.performance.now() < deadline)
@@ -1674,12 +1730,12 @@ export class SceneweaveCanvas2DEditor {
         && (this.toolConfig.naturalBrush?.kind === 'lock' || this.toolConfig.naturalBrush?.kind === 'unlock'),
     }
     const navigating = gesture?.kind === 'pan' || !!this.pinch || (!gesture && this.wheelEnd !== undefined)
-    if (this.firstPlan) {
-      this.firstPlan = false
-      if (this.motion?.ground.pending && !navigating && !gesture && !this.fluidEditor && !options.previewOverlay &&
-        options.backdropMode !== 'transparent-overlay' && !options.transparentBackground && this.canvas.width * this.canvas.height <= 4_000_000) {
-        return this.paintOpening(drawOpeningPlan(this.ctx, view, this.viewport, options, this.textures, this.motion))
-      }
+    if (this.planStart !== undefined && this.motion && !this.motion.placement && !navigating && !gesture && !this.fluidEditor &&
+      !options.previewOverlay && options.backdropMode !== 'transparent-overlay' && !options.transparentBackground &&
+      (this.motion.ground.pending || view.floor.nature || view.props.length >= 256 || view.walls.length >= 128 ||
+        (view.floor.heightfield && view.floor.heightfield.cols * view.floor.heightfield.rows >= 4096)) &&
+      this.canvas.width * this.canvas.height <= 4_000_000) {
+      return this.paintOpening(drawOpeningPlan(this.ctx, view, this.viewport, options, this.textures, this.motion))
     }
     this.ctx.setTransform(this.canvas.width / this.viewport.widthPx, 0, 0, this.canvas.height / this.viewport.heightPx, 0, 0)
     if (this.motion?.placement?.stage) {
@@ -1726,7 +1782,7 @@ export class SceneweaveCanvas2DEditor {
     }
     if (this.motion?.placement) this.requestRender()
     else this.motion?.finish(this.ctx)
-    if (this.motion) this.canvas.toggleAttribute('data-refining', this.motion.refining)
+    this.publishPlan()
   }
 
   private screenPoint(event: MouseEvent): ScreenPoint {
@@ -3265,6 +3321,7 @@ export class SceneweaveCanvas2DEditor {
     const gesture = this.gesture
     if (gesture && gesture.pointerId !== event.pointerId) return
     const point = this.screenPoint(event)
+    const previousHover = this.cursor ? this.hoveredId : this.options.hoveredId ?? null
     this.cursor = point
     this.lastPointerWorldMm = screenToWorldMm(point, this.viewport)
     this.shift = event.shiftKey
@@ -3314,6 +3371,15 @@ export class SceneweaveCanvas2DEditor {
     if (gesture?.kind === 'marquee') this.marqueePreview(gesture, point)
     if (gesture?.kind === 'sculpt') gesture.stroke.advance(screenToWorldMm(point, this.viewport))
     this.refreshHover()
+    if (!gesture && this.tool === 'select' && !this.districtEdit && !this.fluidEditor && !this.guides && !this.options.overlayDrawers?.length) {
+      if (previousHover === this.hoveredId) return
+      // Crossing a symbol during opening must not throw away the partial
+      // drawing. Gestures and document changes still interrupt immediately.
+      if (this.opening) {
+        this.repaintAfterOpening = true
+        return
+      }
+    }
     if (gesture?.kind === 'pan') this.requestRender()
     else this.invalidate()
   }

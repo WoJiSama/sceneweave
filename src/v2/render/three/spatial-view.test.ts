@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { Vector3 } from 'three'
 import { addRoomWithSharedWalls, createBlankWorld, filterSceneForAudience, type WorldDocumentV2 } from '@sceneweave/core'
 import { compileSpatialQuery, prepareSpatialScene } from '@sceneweave/terrain'
-import { changedExcavationBounds, OrbitBoundary, spatialEdit } from './spatial-view.js'
+import { changedExcavationBounds, OrbitBoundary, sameSingleFloorPrivacy, spatialEdit } from './spatial-view.js'
 
 const box = (x: number, y: number, end: number, top = end) => [{ x, y }, { x: end, y }, { x: end, y: top }, { x, y: top }]
 function mine() {
@@ -16,6 +16,22 @@ const context = (doc: WorldDocumentV2) => ({
 })
 
 describe('spatial edit dependencies', () => {
+  it('permits a single GM projection upgrade and its undo only within unchanged disclosure boundaries', () => {
+    const { scene } = context(mine())
+    const single = { scene, composition: 'single' as const }
+    const active = scene.floors[0]
+    const before = { ...active, excavations: [] }
+    expect(sameSingleFloorPrivacy(before, active, undefined, single)).toBe(true)
+    expect(sameSingleFloorPrivacy(active, before, single)).toBe(true)
+    expect(sameSingleFloorPrivacy(before, { ...active, audience: 'player' }, undefined, single)).toBe(false)
+    expect(sameSingleFloorPrivacy(before, { ...active, sourceId: 'different' }, undefined, single)).toBe(false)
+    expect(sameSingleFloorPrivacy(before, active, undefined, { scene, composition: 'world' })).toBe(false)
+    expect(sameSingleFloorPrivacy(before, active, undefined,
+      { ...single, scene: { ...scene, floors: [active, active] } })).toBe(false)
+    const masked = { ...active, privacyMasks: [{ id: 'hidden', floorId: active.floor.id, outerMm: box(0, 0, 1200), holesMm: [] }] }
+    expect(sameSingleFloorPrivacy(masked, masked, undefined, single)).toBe(false)
+  })
+
   it('keeps remote architecture on a local cut, including undo, but never a touched footing or host transition', () => {
     const { doc } = addRoomWithSharedWalls(mine(), { floorId: 'ground', name: 'House', polygonMm: box(14500, 14500, 17500),
       elevationMm: 0, wallStyle: 'plaster-timber' })

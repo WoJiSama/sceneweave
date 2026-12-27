@@ -36,7 +36,7 @@ import {
 } from '@sceneweave/storage'
 import { ExtensionSlotRender, ExtensionsTabPanel, useStudioExtensions, type InstalledStudioExtension, type StudioExtensionHost } from './extension-host.js'
 import { defaultExtensions } from './extension-catalog.js'
-import { CREATION_THEME_LABELS, DEFAULT_CREATION_THEME, creationThemeChoices, isCreationThemeId, isKnownStudioPackId, loadThreeThemePack, loadThemePacks,
+import { CREATION_THEME_LABELS, DEFAULT_CREATION_THEME, creationThemeChoices, isCreationThemeId, isKnownStudioPackId, loadThreeThemePack, loadThemePacks, prefetchThreeThemePack,
   studioPackLabel as packLabel, WEATHERING_LABELS, WEATHERING_LEVELS } from './pack-registry.js'
 import { getPropCatalogItem, PROP_CATALOG, PROP_GROUP_LABELS, PROP_MODULE_PRESETS } from './prop-catalog.js'
 import { districtCanConfirm, districtFooterHints } from './district-session.js'
@@ -112,7 +112,7 @@ import { bindingKey, inControl, keyLabel, useMapNavigation } from './use-map-nav
 import { controlPreference, controlPresets, isOrthoPlanQuality, planPreference, planQualities, type ControlPreset, type PlanQuality } from './viewport-preferences.js'
 import { Check as SpatialCheck, Metres, SpaceField } from './SpatialFields.js'
 import type { SpatialTool } from './spatial-tools-model.js'
-import { escarpmentPlacementSupport, hasPublicPortalSource, openingView, projectWorkspace, workspaceProjection, workspaceProjectionWithLook, workspacePublicScene,
+import { escarpmentPlacementSupport, hasPublicPortalSource, openingNavigation, openingView, preparePlayerSwitch, projectWorkspace, workspaceProjection, workspaceProjectionWithLook, workspacePublicScene,
   type ViewpointRequest } from './spatial-scene.js'
 import { aids, filterGroups, groups, hitGroup, makeGuides, mapViews, presets, type Aid, type LayerGroup, type MapView } from './map-views.js'
 
@@ -416,7 +416,8 @@ export function resolveDistrictCategoryAction(
   isDrawingDistrict: boolean,
 ): 'draw' | 'keep-drawing' | 'edit' {
   if (hasSelectedDistrict) return 'edit'
-  return isDrawingDistrict ? 'keep-drawing' : 'draw'
+  if (isDrawingDistrict) return 'keep-drawing'
+  return 'draw'
 }
 
 function sameExceptLook(a: WorldDocumentV2, b: WorldDocumentV2) {
@@ -631,10 +632,11 @@ interface ThreeRuntime {
   resolveSurfacePlacementWithReason: typeof resolveSurfacePlacementWithReason
   framing?: string
   lastPlan?: string
+  openingNavigation?: { readonly moved: boolean; request?: ViewpointRequest; preset: CameraPreset }
 }
 
 async function startThree(host: HTMLDivElement, options: ConstructorParameters<typeof SceneweaveThreeEngine>[1],
-  packId?: string, signal?: AbortSignal): Promise<ThreeRuntime> {
+  packId?: string, signal?: AbortSignal, presentingPlan = true): Promise<ThreeRuntime> {
   const [{ SceneweaveThreeEngine: Engine, resolveSurfacePlacementWithReason: resolvePlacement,
     projectRayToAxis, projectRayToHorizontalPlane }, three, pack] = await Promise.all([
     import('@sceneweave/render-three'), import('three'), packId && loadThreeThemePack(packId),
@@ -647,7 +649,7 @@ async function startThree(host: HTMLDivElement, options: ConstructorParameters<t
     signal?.throwIfAborted()
     // Allow the plan to present between evaluating the lazy modules and
     // synchronously initializing the WebGL context and driver extensions.
-    if (options?.interactive) {
+    if (options?.interactive && presentingPlan) {
       // The first callback can still run in the import's long frame.
       await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
       signal?.throwIfAborted()
@@ -1079,6 +1081,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const fromPlan = useRef<string | null>(null)
   const fromSandTable = useRef<{ scope: string; runtime: ThreeRuntime; centerMm: PointMm; zoomPxPerM: number } | null>(null)
   const [audience, setAudience] = useState<Audience>('gm')
+  const [switching3D, setSwitching3D] = useState<Audience>()
   const [allowAirborne, setAllowAirborne] = useState(false)
   const [blocked3D, setBlocked3D] = useState<string>()
   const [showAirborne, setShowAirborne] = useState(true)
@@ -1091,6 +1094,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   }, [store, audience])
   const [temporaryNoticeDismissed, setTemporaryNoticeDismissed] = useState(false)
   const [initialView] = useState(() => openingView(doc, atlas?.arrival?.floorId))
+  const [openingDocument] = useState(() => new WeakRef(doc))
   const [floorId, setFloorId] = useState(initialView.floorId)
   const arrival = useRef(atlas?.arrival)
   const [assemblyFocus, setAssemblyFocus] = useState<ReturnType<typeof getAssemblyFocus> | null>(null)
@@ -1223,7 +1227,8 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const [newLayerName, setNewLayerName] = useState('')
   const [showSightlines, setShowSightlines] = useState(false)
   const [sightlineEditPropId, setSightlineEditPropId] = useState<Id | null>(null)
-  const [templates, setTemplates] = useState<TemplateItemV2[]>([])
+  const [templateItems, setTemplates] = useState<TemplateItemV2[]>()
+  const templates = templateItems ?? []
   const [quarterTurns, setQuarterTurns] = useState<QuarterTurns>(0)
   const templateRevision = useRef(0)
   const templateInput = useRef<HTMLInputElement>(null)
@@ -1319,6 +1324,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const [importing, setImporting] = useState(false)
   const [runtime, setRuntime] = useState<ThreeRuntime | null>(null)
   const [readyThree, setReadyThree] = useState<{ runtime: ThreeRuntime; pack: ThreeThemePack; scope: string }>()
+  const [overview, setOverview] = useState<{ runtime: ThreeRuntime; view: WorldViewV2; scope: string }>()
   const extraPacksRef = useRef(new Map<string, ThreeThemePack>())
   const [packLoadKey, setPackLoadKey] = useState('')
   const [loadedExtraPacks, setLoadedExtraPacks] = useState<Map<string, ThreeThemePack>>(() => new Map())
@@ -1330,7 +1336,8 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const [category, setCategory] = useState<Category>(() => categoryOf(tool))
   const [thumbnail, setThumbnail] = useState<{ key: string; url: string | null } | null>(null)
   const toolbar = useRef<HTMLElement>(null)
-  const drawer = useRef<HTMLElement>(null)
+  const drawerBody = useRef<HTMLDivElement>(null)
+  const [scrolledBodies] = useState(() => new WeakSet<HTMLDivElement>())
   const extendPath = useRef<Id | null>(null)
   const editor = useRef<SceneweaveCanvas2DEditor | null>(null)
   const canvas = useRef<HTMLCanvasElement>(null)
@@ -1379,11 +1386,34 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const preparing = show3D && !activeThreePack && !threeError
   // Keep the interactive plan on screen for a 2D → 3D handoff. A direct
   // 3D open has no previous plan: avoid creating a second animated canvas.
-  const directOpen = preparing && viewMode === '3d' && startIn3D && !fromPlan.current && !outgoing
-  const show2D = viewMode !== '3d' || (preparing && !directOpen)
+  const initial3D = preparing && viewMode === '3d' && startIn3D && isGM && !fromPlan.current && !outgoing
+  const projectionDocRef = useRef(doc)
+  if (!sameExceptLook(projectionDocRef.current, doc)) projectionDocRef.current = doc
+  const projectionDoc = projectionDocRef.current
+  const activeLookStyle = previewLookStyle ?? doc.environment.lookStyle
+  // A changed document, inspector, dialog or tool must use exact support
+  // heights even if the user opens it during the first navigation frame.
+  const deferGeometry = initial3D && openingDocument.deref() === doc && !hidden.length && !orthoPreview &&
+    !previewLookStyle && !sceneRevision && !modal && !selectedItems.length && !drawerOpen &&
+    !atlas?.arrival && !atlas?.returnToken && tool === 'select' && !spatialTool
+  const navigation = useMemo(() => deferGeometry ? openingNavigation(projectionDoc) : undefined, [deferGeometry, projectionDoc])
+  const baseProjectedFloor = useMemo(() => navigation?.project ?? workspaceProjection(projectionDoc, audience, projectionMode, hidden),
+    [projectionDoc, audience, projectionMode, hidden, registryRevision, navigation])
+  const projectedFloor = useMemo(() => workspaceProjectionWithLook(baseProjectedFloor), [baseProjectedFloor])
+  const fullProjection = useMemo(() => projectedFloor(activeFloor.id, activeLookStyle), [projectedFloor, activeFloor.id, activeLookStyle])
+  const projection = useMemo(() => hideAirborne ? groundProjection(fullProjection) : fullProjection, [fullProjection, hideAirborne])
+  const { authorized: authorizedView, plan: floorView, view, scene } = projection
+  // No plan is mounted when changing audiences in a 3D-only viewport.
+  // A masked player view keeps its opaque, fully filtered plan fallback.
+  const directOpen = initial3D || preparing && switching3D === audience && viewMode === '3d' && !orthoPreview &&
+    !fromPlan.current && !outgoing && (isGM || floors.length > 0 &&
+      !(scene?.floors ?? [view]).some(v => v.privacyMasks.length || v.privacyVolumes?.length))
+  const navigating = preparing && overview?.runtime === runtime && overview?.scope === runtimeScope &&
+    overview.view === view && !orthoPreview
+  const show2D = viewMode !== '3d' || (preparing && !directOpen && !navigating)
   const keepThree = needsThree || (warmScope === runtimeScope && !threeError)
   const anticipating = keepThree && !needsThree && !runtime
-  const fading = outgoing?.scope === runtimeScope && animateMap && !preparing && !threeError &&
+  const fading = outgoing?.scope === runtimeScope && animateMap && (!preparing || navigating) && !threeError &&
     viewMode !== 'split' && viewMode !== outgoing.pane ? outgoing.pane : undefined
   const ownsTerrain = activeFloor.terrainDomain !== 'none'
   const unavailableBrush = tool === 'terrain-sculpt' && !ownsTerrain
@@ -1401,30 +1431,27 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const editingNature = isGM && show2D && !modal && !!activeNature && tool === 'nature-brush'
   const editingLocal = isGM && show2D && !modal && paintingLocal && tab === 'scene' && tool === 'select'
   const canvasTool = editingLocal ? 'nature-brush' : !isGM || unavailableBrush || (tool === 'nature-brush' && !editingNature) ? 'select' : tool
-  const projectionDocRef = useRef(doc)
-  if (!sameExceptLook(projectionDocRef.current, doc)) projectionDocRef.current = doc
-  const projectionDoc = projectionDocRef.current
-  const activeLookStyle = previewLookStyle ?? doc.environment.lookStyle
-  const baseProjectedFloor = useMemo(() => workspaceProjection(projectionDoc, audience, projectionMode, hidden),
-    [projectionDoc, audience, projectionMode, hidden, registryRevision])
-  const projectedFloor = useMemo(() => workspaceProjectionWithLook(baseProjectedFloor), [baseProjectedFloor])
-  const fullProjection = useMemo(() => projectedFloor(activeFloor.id, activeLookStyle), [projectedFloor, activeFloor.id, activeLookStyle])
-  const projection = useMemo(() => hideAirborne ? groundProjection(fullProjection) : fullProjection, [fullProjection, hideAirborne])
-  const { authorized: authorizedView, plan: floorView, view, scene } = projection
   const checks = useMemo(() => placementChecks(doc, fullProjection.view, fullProjection.scene), [doc, fullProjection])
   const [inspection, setInspection] = useState<{ checks: typeof checks; issues: SupportDiagnostic[] }>()
   useEffect(() => {
     if (!checks || directOpen) return
-    // Inspect the immutable GM view in slices after opening. Placement and
-    // commands still validate synchronously, independent of the warning list.
+    // Do not compete with the first plan's foreground and deferred tiles.
+    // Commands still validate synchronously. A slow remote texture must not
+    // indefinitely postpone the warning list.
     let frame = 0
     const timer = window.setTimeout(() => {
-      const steps = checks.diagnostics()
+      let steps: ReturnType<typeof checks.diagnostics> | undefined
+      const limit = performance.now() + 1000
       const inspect = () => {
+        if ((canvas.current?.hasAttribute('data-refining') || editor.current?.hasActiveGesture()) && performance.now() < limit) {
+          frame = requestAnimationFrame(inspect)
+          return
+        }
+        steps ??= checks.diagnostics()
         const deadline = performance.now() + 4
         let result = steps.next()
         while (!result.done && performance.now() < deadline) result = steps.next()
-        if (result.done) setInspection({ checks, issues: result.value })
+        if (result.done) setInspection(result.value.length ? { checks, issues: result.value } : undefined)
         else frame = requestAnimationFrame(inspect)
       }
       inspect()
@@ -1434,7 +1461,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const supportIssues = useMemo(() => checks && inspection?.checks === checks
     ? inspection.issues.filter(issue => issue.floorId === activeFloor.id) : [], [checks, inspection, activeFloor.id])
   const supportWarnings = useMemo(() => supportIssues.map(issue => issue.id), [supportIssues])
-  const spatialViewport = keepThree && !!scene && hasPublicPortalSource(projectionDoc)
+  const spatialViewport = !navigation && keepThree && !!scene && hasPublicPortalSource(projectionDoc)
   const publicScene = useMemo(() => workspacePublicScene(projectionDoc, audience, spatialViewport, hidden),
     [projectionDoc, audience, spatialViewport, hidden, registryRevision])
   const roomCaves = view.excavations?.filter(c => c.floorId === activeFloor.id) ?? []
@@ -1470,7 +1497,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const followPackChoice = { '': `跟随地图主题（${packLabel(doc.packId)}）` }
   const packChoices = { ...followPackChoice, ...CREATION_THEME_LABELS }
   const choicesForPack = (packId?: string) => ({ ...followPackChoice, ...creationThemeChoices(packId) })
-  const missingViewPacks = [...collectViewPackIds([view])].filter(id => !isKnownStudioPackId(id))
+  const missingViewPacks = useMemo(() => collectViewPackIds([view]).filter(id => !isKnownStudioPackId(id)), [view])
   const missingViewPackNotice = missingViewPacks.length
     ? `当前地图含有无法加载的主题（${missingViewPacks.join('、')}）。受影响对象暂用可用主题显示，保存时保留原主题。`
     : null
@@ -1483,9 +1510,9 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     return scene.floors.filter(v => v.floor.id !== activeFloor.id).sort((a, b) => a.floor.index - b.floor.index)
       .map(v => ({ view: v, relative: v.floor.index < activeFloor.index ? 'below' : 'above' }))
   }, [keepThree, stackFloors, scene, doc, previewLookStyle, audience, activeFloor, hidden, hideAirborne])
-  const neededPackIdsKey = JSON.stringify(keepThree
+  const neededPackIdsKey = useMemo(() => JSON.stringify(keepThree
     ? collectViewPackIds(composition === 'world' && scene ? scene.floors : [view, ...stackedViews.map(s => s.view)])
-      .filter(id => id !== threePackId).sort() : [])
+      .filter(id => id !== threePackId).sort() : []), [keepThree, composition, scene, view, stackedViews, threePackId])
   const neededPackIds = useMemo(() => JSON.parse(neededPackIdsKey) as string[], [neededPackIdsKey])
   const waitingForPacks = composition === 'world' && neededPackIds.length > 0 && packLoadKey !== neededPackIdsKey
   const extraPacks = useMemo(() => new Map(neededPackIds.flatMap(id => {
@@ -1662,11 +1689,12 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const clearance = useMemo(() => showClearance ? computeClearanceWarnings(view) : [], [view, showClearance])
   const furnitureEntries = useMemo(() => furnitureSets.map(furnitureCatalogEntry), [])
   const showSets = tool !== 'prop-scatter' && (propGroup === 'all' || propGroup === 'interior')
-  const propCatalogEntries = useMemo(() => [
+  const showPropCatalog = (tool === 'prop' || tool === 'prop-scatter') && propsViewMode === 'catalog'
+  const propCatalogEntries = useMemo(() => showPropCatalog ? [
     ...(showSets ? furnitureEntries : []),
     ...[...PROP_CATALOG, ...PROP_MODULE_PRESETS].map(item => propFacetEntry(item, catalogPackId))
       .filter(entry => propGroup === 'all' || propItemForEntry(entry)?.group === propGroup),
-  ], [propGroup, furnitureEntries, showSets, catalogPackId])
+  ] : [], [showPropCatalog, propGroup, furnitureEntries, showSets, catalogPackId])
   const placementCatalogId = tokenStamp ? tokenCatalogIds.current.get(tokenStamp)
     : furniture ? furnitureEntries[furnitureSets.indexOf(furniture)]?.id
       : armedAsset?.id ?? propAssetCatalogId(propCatalogKey(stamp))
@@ -2345,6 +2373,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     tokenRequest.current++
     setCamera(undefined)
     setTopDown(false)
+    setSwitching3D(viewMode === '3d' && activeThreePack ? next : undefined)
     setAudience(next)
     setRoomSite('')
     const nextFloors = visibleAudienceFloors(doc, next)
@@ -3346,13 +3375,16 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   async function refreshLibrary() {
     const revision = ++libraryRevision.current
     const items = await library.listAssets()
-    if (revision === libraryRevision.current) setLibraryItems(items)
+    if (revision === libraryRevision.current) setLibraryItems(current => !current.length && !items.length ? current : items)
   }
 
   useEffect(() => {
+    // Reading the personal library also validates its embedded binaries.
+    // Do this once on first use of a catalog, outside the opening viewport.
+    if (!catalogActivated) return
     void refreshLibrary().catch(() => {})
     return () => { libraryRevision.current++ }
-  }, [])
+  }, [catalogActivated])
 
   async function savePersonalProp(prop: PropV2, previewAsset?: PersonalAssetBinaryV2) {
     const assets = store.getSnapshot().assets
@@ -3378,9 +3410,11 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   }
 
   useEffect(() => {
-    void refreshTemplates().catch(() => { if (currentScope.current?.gm) setEditError('无法读取模板库。') })
-    return () => { templateRevision.current++ }
-  }, [])
+    if (!isGM || category !== 'houses' || templateItems) return
+    let cancelled = false
+    void refreshTemplates().catch(() => { if (!cancelled && currentScope.current?.gm) setEditError('无法读取模板库。') })
+    return () => { cancelled = true }
+  }, [isGM, category, templateItems])
 
   function changeTemplates(change: () => Promise<unknown>) {
     return libraryAction(async () => { await change(); await refreshTemplates() }, '模板库')
@@ -3539,7 +3573,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
 
   function beginThreeDrag(event: ReactPointerEvent<HTMLDivElement>) {
     threePress.current = null
-    if (event.altKey || nav.space.current || orthoPreview) return
+    if (preparing || event.altKey || nav.space.current || orthoPreview) return
     if (drawing3D && tool === 'terrain-sculpt' && (dragTerrain || event.shiftKey || event.altKey)) return
     if (drawing3D && !nav.space.current && !event.shiftKey && !modal && event.isPrimary && event.button === 0) {
       threePress.current = { id: event.pointerId, x: event.clientX, y: event.clientY }
@@ -3813,7 +3847,10 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   }, [viewMode, saveStatus.kind, audience])
 
   useLayoutEffect(() => {
-    drawer.current?.querySelector('.sw-drawer-body')?.scrollTo({ top: 0 })
+    // A newly mounted inspector starts at zero. Calling scrollTo (or even
+    // reading scrollTop) here forces layout before the canvas can paint.
+    const body = drawerBody.current
+    if (body && scrolledBodies.delete(body)) body.scrollTo({ top: 0 })
   }, [hit?.kind, hit?.id])
 
   useLayoutEffect(() => {
@@ -4087,7 +4124,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       if (pose && !Object.hasOwn(floorView.assets, pose.textureAssetId)) {
         preview = tokenStamp?.assets.find(asset => asset.id === pose.textureAssetId)
       } else if (armedAsset?.source === 'personal' && armedAsset.personalItemId) {
-        const personal = libraryItems.find(item => item.id === armedAsset.personalItemId)
+        const personal = personalStamp
         const previewId = `personal-preview-${armedAsset.personalItemId}`
         if (personal?.textureAsset && !Object.hasOwn(floorView.assets, previewId)) {
           preview = { id: previewId, ...personal.textureAsset }
@@ -4098,7 +4135,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     const scoped = audience === 'gm' && tool === 'terrain-sculpt' && sculptFloor !== activeFloor
       ? { ...editorView, floor: { ...editorView.floor, boundsMm: sculptFloor.boundsMm } } : editorView
     editor.current?.setView(previewFloor === floorView ? scoped : previewFloor, audience === 'gm' ? doc.privacyMasks : undefined, planScene)
-  }, [show2D, floorView, previewFloor, planScene, audience, doc.privacyMasks, extensionHost, tool, pose, tokenStamp, armedAsset, libraryItems, sculptFloor, activeFloor, lockedGroups])
+  }, [show2D, floorView, previewFloor, planScene, audience, doc.privacyMasks, extensionHost, tool, pose, tokenStamp, armedAsset, personalStamp, sculptFloor, activeFloor, lockedGroups])
 
   useLayoutEffect(() => {
     editor.current?.setDistrictEdit(districtEdit.preview?.overlay)
@@ -4258,8 +4295,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     if (!show3D || !activeThreePack || !runtime || !isGM || tool !== 'room') return
     const id = requestAnimationFrame(() => {
       try {
-        activeThreePack.getWallMaterials(runtime.three, wallStyle)
-        activeThreePack.getSurfaceMaterial(runtime.three, roomMaterial)
+        runtime.engine.prepareRoomMaterials(activeThreePack, wallStyle, roomMaterial)
       } catch (error) { setEditError(detail(error)) }
     })
     return () => cancelAnimationFrame(id)
@@ -4330,7 +4366,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       }
       onThreeSelection.current({ kind: picked.kind, id: picked.id }, picked, additive)
     },
-  }, threePackId, signal))
+  }, threePackId, signal, !directOpen))
   // A deliberate hover can load Three and the theme into a paused canvas.
   // Preparing the scene and its rock maps starts on entry to 3D.
   function anticipateView(next: StudioViewMode | null) {
@@ -4344,6 +4380,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     window.clearTimeout(warmTimer.current)
     if (next === '2d' && !activeThreePack) setWarmScope(undefined)
     if (next === viewMode) return
+    setSwitching3D(undefined)
     setTopDown(false)
     if (next !== '2d' && !show3D) setThreeError(null)
     setOutgoing(!isOrthoPlanQuality(planQuality) && animateMap && viewMode !== 'split' && next !== 'split' && !preparing && !threeError
@@ -4360,7 +4397,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   // already routed to the new editor, and a gesture ends the blend immediately.
   useLayoutEffect(() => {
     if (!outgoing) return
-    if (outgoing.scope === runtimeScope && preparing && animateMap) return
+    if (outgoing.scope === runtimeScope && preparing && !navigating && animateMap) return
     if (!fading) {
       setOutgoing(undefined)
       return
@@ -4376,11 +4413,19 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       window.removeEventListener('keydown', end, true)
       window.removeEventListener('wheel', end, true)
     }
-  }, [outgoing, runtimeScope, preparing, animateMap, fading])
-  const prepareViewport = useEffectEvent((engine: SceneweaveThreeEngine, pack: ThreeThemePack, signal: AbortSignal) =>
-    engine.prepareViewport(view, pack, camera, signal,
+  }, [outgoing, runtimeScope, preparing, navigating, animateMap, fading])
+  const prepareViewport = useEffectEvent((owner: ThreeRuntime, pack: ThreeThemePack, signal: AbortSignal) =>
+    owner.engine.prepareViewport(view, pack, camera, signal,
       !show3D || fromPlan.current === runtimeScope ? session.manualView(viewScope, editor.current) : undefined,
-      { packs: extraPacks, publicScene, spatial: scene && { scene, composition,
+      // A placement or drawing tool needs real hit targets on its first
+      // click. Keep the plan usable until those targets exist.
+      { packs: extraPacks, publicScene, resolveOpening: navigation && (signal => navigation.resolve(activeFloor.id, signal)),
+        onOverview: show3D && !orthoPreview && (directOpen ||
+        tool === 'select' && !spatialTool && !editor.current?.hasActiveGesture()) ? orbit => {
+        if (signal.aborted || editor.current?.hasActiveGesture()) return
+        owner.openingNavigation = { get moved() { return orbit.moved }, request: viewpointRequest, preset: camera }
+        setOverview({ runtime: owner, view, scope: runtimeScope })
+      } : undefined, spatial: scene && { scene, composition,
         openingPose: viewpointRequest ? scene.cameraViewpoints.find(v => v.id === viewpointRequest.id) : undefined } }))
 
   // A brief trip to the plan should keep the camera, compiled shaders and
@@ -4427,6 +4472,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       setLoadedExtraPacks(new Map())
       setPackLoadKey('')
       setReadyThree(undefined)
+      setOverview(undefined)
       setRuntime(null)
     }
   }, [keepThree, threeAttempt])
@@ -4435,6 +4481,8 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     if (!keepThree || !runtime || activeThreePack || waitingForPacks) return
     const cached = runtime.registry.getPack(threePackId)
     setReadyThree(undefined)
+    setOverview(undefined)
+    runtime.openingNavigation = undefined
     let cancelled = false
     const controller = new AbortController()
     setThreeError(null)
@@ -4445,13 +4493,37 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       }
       if (!cached) runtime.registry.registerPack(pack)
       if (!needsThree) return
-      await prepareViewport(runtime.engine, pack, controller.signal)
+      await prepareViewport(runtime, pack, controller.signal)
       // Never unmount the plan in the middle of a pointer stroke.
       while (!cancelled && editor.current?.hasActiveGesture()) await new Promise(requestAnimationFrame)
-      if (!cancelled) setReadyThree({ runtime, pack, scope: runtimeScope })
+      if (!cancelled) {
+        setOverview(undefined)
+        setSwitching3D(undefined)
+        setReadyThree({ runtime, pack, scope: runtimeScope })
+      }
     }).catch((error: unknown) => { if (!cancelled) setThreeError(detail(error)) })
     return () => { cancelled = true; controller.abort() }
   }, [keepThree, needsThree, runtime, threePackId, activeThreePack, runtimeScope, waitingForPacks])
+
+  // Use idle slices during full model loading after the first GM overview.
+  // Portal lighting already prepares its own player projection, and edits
+  // must not keep scheduling speculative geometry for changing snapshots.
+  const preparePlayers = isGM && show3D && !!scene && !threeError && !modal && !hidden.length &&
+    openingDocument.deref() === projectionDoc && (!!activeThreePack || navigating && !hasPublicPortalSource(projectionDoc))
+  useEffect(() => {
+    if (!preparePlayers) return
+    const controller = new AbortController()
+    // A failed speculative pass must leave the regular checked switch available.
+    void preparePlayerSwitch(projectionDoc, controller.signal).catch(() => {})
+    return () => controller.abort()
+  }, [preparePlayers, projectionDoc])
+
+  useEffect(() => {
+    if (!keepThree || runtime) return
+    // Overlap module downloads with WebGL startup. Pack instances remain
+    // owned by the runtime, including retries and missing-pack warnings.
+    for (const id of neededPackIds) if (isKnownStudioPackId(id)) void prefetchThreeThemePack(id).catch(() => {})
+  }, [keepThree, runtime, neededPackIds])
 
   useEffect(() => {
     if (!keepThree || !runtime || !neededPackIds.length) return
@@ -4536,8 +4608,8 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       hover3D.current = null
       runtime.engine.setPlacementPreview(null)
       if (!needsThree) return
-      host.style.visibility = 'hidden'
-      if (applied.current) runtime.engine.clearViewport()
+      host.style.visibility = navigating ? '' : 'hidden'
+      if (applied.current) runtime.engine.clearViewport(previewView)
       applied.current = null
       return
     }
@@ -4583,7 +4655,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     } finally {
       syncingSelection.current = false
     }
-  }, [needsThree, runtime, activeThreePack, previewDocument, previewView, previewScene, previewPublicScene, audience, composition, stackedViews,
+  }, [needsThree, runtime, activeThreePack, navigating, previewDocument, previewView, previewScene, previewPublicScene, audience, composition, stackedViews,
     effectiveWeathering, extraPacks, hidden, hideAirborne, registryRevision, selectedProp?.id, selectedFluid?.id])
 
   useLayoutEffect(() => {
@@ -4664,11 +4736,14 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     if (!viewpointRequest && runtime.framing === framing && !moved) return
     runtime.framing = framing
     const pose = viewpointRequest && scene?.cameraViewpoints.find(v => v.id === viewpointRequest.id)
-    if (pose) {
+    const navigation = runtime.openingNavigation
+    runtime.openingNavigation = undefined
+    const keepOrbit = navigation?.moved && navigation.preset === camera && navigation.request === viewpointRequest
+    if (!keepOrbit && pose) {
       if (!runtime.engine.applyViewpoint(pose, viewpointRequest.arrive)) {
         notifyToast(viewpointRequest.arrive ? '抵达处缺少落脚面或净空。' : '请先结束漫游或镜头播放，再切换机位。', { tone: 'warning' })
       }
-    } else runtime.engine.setCameraPreset(camera, plan)
+    } else if (!keepOrbit) runtime.engine.setCameraPreset(camera, plan)
     if (viewpointRequest) requestViewpoint(undefined)
     // Lock the opening preset so editing grass or drawing a bridge cannot move the camera mid-stroke.
     setCamera(current => current ?? camera)
@@ -5818,7 +5893,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
               <MousePointer2 size={14} aria-hidden="true" />选择/移动
             </button>
           </header>
-          {show3D && !furniture && <SelectField label="3D 放置面" choices={placementModes} value={placementMode} onChange={setPlacementMode} />}
+          {show3D && activeThreePack && !furniture && <SelectField label="3D 放置面" choices={placementModes} value={placementMode} onChange={setPlacementMode} />}
           {viewMode === '3d' && <button type="button" className="sw-button sw-button-primary" onClick={() => placeAtCenter(buildCatalogProp(stamp))}>
             <Plus size={15} aria-hidden="true" /> 放到中心 · {stampName}
           </button>}
@@ -5896,7 +5971,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
             </div>
             {!catalog.items.length && !catalog.sets.length && <p className="sw-muted">没有匹配的物件</p>}
           </div>
-          {show3D && !furniture && <SelectField label="3D 放置面" choices={placementModes} value={placementMode} onChange={setPlacementMode} />}
+          {show3D && activeThreePack && !furniture && <SelectField label="3D 放置面" choices={placementModes} value={placementMode} onChange={setPlacementMode} />}
           {viewMode === '3d' && <button type="button" className="sw-button sw-button-primary" onClick={() => placeAtCenter(buildCatalogProp(stamp))}>
             <Plus size={15} aria-hidden="true" /> 放到中心 · {stampName}
           </button>}
@@ -7461,8 +7536,8 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       onRoomPreview: show3D && activeThreePack && !threeError ? setRoomPreview : undefined,
       roomPreview: outlining ? roomPreview : undefined,
     } : undefined
-  return <main className="sw-workspace" data-view={preparing ? '2d' : viewMode} data-layout={layout} data-clean={cleanView || undefined}
-    data-opening={preparing ? viewMode : anticipating ? '3d' : undefined}
+  return <main className="sw-workspace" data-view={preparing && !navigating ? '2d' : viewMode} data-layout={layout} data-clean={cleanView || undefined}
+    data-opening={preparing && !navigating ? viewMode : anticipating ? '3d' : undefined}
     data-scene-tone={atmospherePeriod(view.environment, clock.minute) === 'night' ? 'night' : undefined}
     data-left={isGM && leftOpen} data-gm={isGM} data-drawer={drawerOpen && isGM} data-saving={saveStatus.kind === 'saving' || undefined}>
     {isGM && <>
@@ -7475,7 +7550,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
           <button type="button" className="sw-icon-button" aria-label="收起工具设置" onClick={() => toggleToolSettings(false)}>‹</button>
         </header>
         <div className="sw-drawer-body" key={viewsOpen ? 'views' : tab + category} data-tab={tab}>
-          {tab === 'inspect' && !viewsOpen && !show2D && <SelectField<Tool2D> label="3D 工具" choices={threeTools}
+          {tab === 'inspect' && !viewsOpen && !show2D && !preparing && <SelectField<Tool2D> label="3D 工具" choices={threeTools}
             value={drawing3D ? tool : 'select'} onChange={chooseRailTool} />}
           {!show2D && drawing3D && tool !== 'prop' && <button className="sw-button" type="button"
             onClick={() => chooseRailTool('select')}>结束绘制</button>}
@@ -7495,7 +7570,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       {!isGM && !floors.length && <div className="sw-canvas-message" role="status">
         <strong>当前没有公开楼层</strong><p>主持人公开楼层后，地图会显示在这里。</p>
       </div>}
-      {directOpen && <div className="sw-canvas-message" role="status">正在准备 3D 场景…</div>}
+      {directOpen && !navigating && <div className="sw-canvas-message" role="status">正在准备 3D 场景…</div>}
       {(show2D || fading === '2d') && <section className="sw-viewport-pane sw-viewport-2d" aria-label={isGM ? '2D 战术编辑' : '2D 玩家视图'}
         onPointerDownCapture={() => nav.setActiveViewport('2d')} onWheelCapture={() => nav.setActiveViewport('2d')}
         onClickCapture={() => nav.setActiveViewport('2d')} onFocusCapture={() => nav.setActiveViewport('2d')}
@@ -7528,9 +7603,10 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         onClickCapture={() => nav.setActiveViewport('3d')} onFocusCapture={() => nav.setActiveViewport('3d')}
         hidden={!needsThree && !anticipating && fading !== '3d'} data-preparing={preparing || anticipating || (orthoPlan && !overlay)}
         data-projection={orthoPlan ? 'ortho-plan' : orthoPreview ? 'ortho-topdown' : 'perspective'} data-leaving={fading === '3d' || undefined}
-        inert={!show3D || preparing} aria-hidden={!show3D || preparing}>
+        data-overview={navigating || undefined} inert={!show3D || preparing && !navigating} aria-hidden={!show3D || preparing && !navigating}>
+        {navigating && <span className="sw-pane-label" role="status">可转动、缩放 · 正在加载细节</span>}
         <div className="sw-three-host" ref={threeHost} inert={orthoPreview} data-sculpt={drawing3D && tool === 'terrain-sculpt' && dragTerrain}
-          onDoubleClick={() => { if (tool === 'select') focusSelection() }}
+          onDoubleClick={() => { if (!preparing && tool === 'select') focusSelection() }}
           onPointerDownCapture={beginThreeDrag} onPointerMove={updateThreeDrag}
           onPointerUp={event => { updateThreeDrag(event); stopThreeDrag(event, true) }}
           onPointerCancel={event => stopThreeDrag(event)} onLostPointerCapture={event => stopThreeDrag(event)} />
@@ -7553,7 +7629,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     </div>
 
     <WorkspaceTopBar ref={toolbar} hideHudButtonRef={hideHudButton} layout={layout} viewMode={viewMode}
-      audience={audience} preparing={preparing} linked={nav.linked} theme={uiTheme} projectName={doc.name}
+      audience={audience} preparing={preparing && !navigating} linked={nav.linked} theme={uiTheme} projectName={doc.name}
       drawerOpen={drawerOpen} drawerId={controlsId} menus={menus}
       canUndo={pointDraft ? canUndoPoint : store.canUndo()} canRedo={pointDraft ? pointDraft.canRedo : store.canRedo()}
       onHome={returnHome} onRename={name => apply(() => store.setName(name))} onUndo={undoEdit} onRedo={redoEdit}
@@ -7618,7 +7694,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       <Eye size={19} aria-hidden="true" />
     </button>}
 
-    {isGM && drawerOpen && <aside ref={drawer} className="sw-drawer" id={controlsId}
+    {isGM && drawerOpen && <aside className="sw-drawer" id={controlsId}
       aria-label={drawerPage === 'map' ? '地图属性' : drawerPage === 'spatial' ? '世界建造' : '对象属性'}>
       <header className="sw-pane-head">
         <strong>{drawerPage === 'map' ? '地图属性' : drawerPage === 'spatial' ? '世界建造' : '对象属性'}</strong>
@@ -7626,7 +7702,8 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         {visibleSelection.length > 0 && <button type="button" className="sw-button" onClick={focusSelection}>聚焦 {keyLabel(nav.bindings.focus)}</button>}
         <button type="button" className="sw-icon-button" aria-label="收起属性" onClick={() => setDrawerOpen(false)}>›</button>
       </header>
-      <div className="sw-drawer-body" key={drawerPage} data-tab="inspect">{drawerPage === 'map' ? renderAtmosphere()
+      <div className="sw-drawer-body" key={drawerPage} data-tab="inspect" ref={drawerBody}
+        onScroll={event => scrolledBodies.add(event.currentTarget)}>{drawerPage === 'map' ? renderAtmosphere()
         : spatialProps ? <Suspense fallback={<p className="sw-muted">正在打开世界建造…</p>}>
             <SpatialTools {...spatialProps} doc={doc} composition={composition} onComposition={switchComposition}
               onVisit={visitViewpoint} onOpen3D={() => switchView('3d')} roofMode={roofMode}

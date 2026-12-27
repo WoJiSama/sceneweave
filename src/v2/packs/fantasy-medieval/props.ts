@@ -2,6 +2,7 @@ import type * as Three from 'three'
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js'
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
 import type { BuiltProp3D, BuiltPropLight, PropBuildContext, PropCategory, PropV2 } from '@sceneweave/core'
+import { prepareVertexDeformation } from '@sceneweave/core'
 import { seededVariant } from './seeded-palette.js'
 import { getDefaultFantasyPropTextures, type FantasyPropTextures, type PropSurfaceKind } from './prop-textures.js'
 
@@ -85,9 +86,9 @@ const lanternGlass = new WeakMap<Three.BufferGeometry, Three.MeshStandardMateria
 // Warp each distinct point once, preserving the original face order, normals
 // and UV seams. No live mesh or GPU buffer is shared between views.
 interface OrganicTemplate {
-  positions: Float32Array
+  length: number
   uv: Float32Array
-  first: Uint16Array
+  deform: ReturnType<typeof prepareVertexDeformation>
 }
 const organicTemplates = new WeakMap<typeof Three, Map<number, OrganicTemplate>>()
 
@@ -99,16 +100,7 @@ function organicTemplate(three: typeof Three, detail: number) {
   const shape = new three.IcosahedronGeometry(0.5, detail)
   const positions = shape.getAttribute('position').array as Float32Array
   const uv = shape.getAttribute('uv').array as Float32Array
-  const first = new Uint16Array(positions.length / 3)
-  const offsets = new Map<string, number>()
-  const bits = new Uint32Array(positions.buffer, positions.byteOffset, positions.length)
-  for (let i = 0; i < positions.length; i += 3) {
-    const key = `${bits[i]}/${bits[i + 1]}/${bits[i + 2]}`
-    const previous = offsets.get(key)
-    if (previous === undefined) offsets.set(key, i)
-    first[i / 3] = previous ?? i
-  }
-  const template = { positions, uv, first }
+  const template = { length: positions.length, uv, deform: prepareVertexDeformation(positions) }
   templates.set(detail, template)
   return template
 }
@@ -276,22 +268,13 @@ class Sculpt {
   organic(size: Point, at: Point, color: string, topColor: string, detail = 0, warp = 0.16, softness = detail > 0 ? 0.53 : 0): Three.Mesh {
     const template = organicTemplate(this.three, detail)
     const geometry = new this.three.BufferGeometry()
-    const vertices = new Float32Array(template.positions.length)
+    const vertices = new Float32Array(template.length)
     const colors = new Float32Array(vertices.length)
     const phase = this.rand() * TAU
     const base = new this.three.Color(color)
     const top = new this.three.Color(topColor)
     const tint = base.clone()
-    for (let i = 0; i < vertices.length; i += 3) {
-      const first = template.first[i / 3]
-      if (first !== i) {
-        for (let k = 0; k < 3; k++) {
-          vertices[i + k] = vertices[first + k]
-          colors[i + k] = colors[first + k]
-        }
-        continue
-      }
-      const x = template.positions[i], y = template.positions[i + 1], z = template.positions[i + 2]
+    template.deform(vertices, colors, (i, x, y, z) => {
       const pattern = Math.sin(x * 17 + z * 13 + y * 9 + phase)
       const variation = 1 + pattern * warp + Math.cos(z * 15 - x * 7 + phase) * warp * 0.33
       vertices[i] = x * variation
@@ -300,7 +283,7 @@ class Sculpt {
       const amount = this.three.MathUtils.clamp(y * 1.12 + 0.51 + pattern * 0.14, 0, 1)
       tint.copy(base).lerp(top, amount).multiplyScalar(0.92 + 0.15 * (pattern + 1) / 2)
       tint.toArray(colors, i)
-    }
+    })
     geometry.setAttribute('position', new this.three.BufferAttribute(vertices, 3))
     geometry.setAttribute('uv', new this.three.BufferAttribute(template.uv.slice(), 2))
     geometry.setAttribute('color', new this.three.BufferAttribute(colors, 3))

@@ -23,6 +23,59 @@ export function architecturalShape(geometry: BufferGeometry): Shape {
   return shape
 }
 
+// One sharp box always has the same six faces and UV seams. Build only
+// its local coordinates and face directions, without a temporary Three
+// geometry, index, groups and UV buffer for every beam and tower segment.
+const cube = architecturalShape(new BoxGeometry(2, 2, 2))
+// Opposite faces supply all eight corners. Resolve the remaining seams
+// once so a tilted beam transforms each position exactly once.
+const cornerOffsets = new Uint8Array(cube.vertices.length / 3)
+for (let i = 0; i < cube.vertices.length; i += 3) {
+  let j = 0
+  while (cube.vertices[i] !== cube.vertices[j] || cube.vertices[i + 1] !== cube.vertices[j + 1] ||
+    cube.vertices[i + 2] !== cube.vertices[j + 2]) j += 3
+  cornerOffsets[i / 3] = j
+}
+const identity = new Matrix3()
+export function boxShape([width, height, depth]: Point, rotation?: Matrix4) {
+  const vertices = new Float32Array(cube.vertices.length)
+  const x = Math.fround(width / 2), y = Math.fround(height / 2), z = Math.fround(depth / 2)
+  const point = rotation && new Vector3()
+  for (let i = 0; i < vertices.length; i += 3) {
+    if (rotation && point) {
+      const j = cornerOffsets[i / 3]
+      if (i === j) {
+        point.set(x * cube.vertices[i], y * cube.vertices[i + 1], z * cube.vertices[i + 2]).applyMatrix4(rotation)
+        vertices[i] = point.x
+        vertices[i + 1] = point.y
+        vertices[i + 2] = point.z
+      } else {
+        vertices[i] = vertices[j]
+        vertices[i + 1] = vertices[j + 1]
+        vertices[i + 2] = vertices[j + 2]
+      }
+    } else {
+      vertices[i] = x * cube.vertices[i]
+      vertices[i + 1] = y * cube.vertices[i + 1]
+      vertices[i + 2] = z * cube.vertices[i + 2]
+    }
+  }
+  if (!rotation || !point) return { ...cube, vertices }
+  const normal = new Matrix3().getNormalMatrix(rotation)
+  const normals = new Float32Array(cube.normals.length)
+  for (let i = 0; i < normals.length; i += 12) {
+    point.fromArray(cube.normals, i).applyNormalMatrix(normal)
+    // Match the second normalization after Float32 rounding in translate().
+    point.set(Math.fround(point.x), Math.fround(point.y), Math.fround(point.z)).applyNormalMatrix(identity)
+    for (let j = i; j < i + 12; j += 3) {
+      normals[j] = point.x
+      normals[j + 1] = point.y
+      normals[j + 2] = point.z
+    }
+  }
+  return { vertices, normals, uvs: cube.uvs, indices: cube.indices }
+}
+
 /** Preserve the original bevel, face normals and UV seams. RoundedBoxGeometry
  * expands a grid to triangle soup, with many bit-identical repeated vertices.
  * Only fold duplicates within a template. Never snap different dimensions. */
@@ -59,18 +112,21 @@ function roundedShape(geometry: RoundedBoxGeometry): Shape {
 }
 
 export function architecturalBox(tracker: ResourceTracker, size: Point, at: Point, angle: number,
-  axis: 'x' | 'y', radius = 0): ArchitecturalPart {
+  axis: 'x' | 'y' | 'z', radius = 0): ArchitecturalPart {
   let cache = caches.get(tracker)
   if (!cache) caches.set(tracker, cache = new Map())
-  const key = [axis, angle, radius, ...size].join('/')
+  const key = axis + '/' + angle + '/' + radius + '/' + size[0] + '/' + size[1] + '/' + size[2]
   let shape = cache.get(key)
   if (!shape) {
-    const box = radius ? new RoundedBoxGeometry(...size, 1, radius) : new BoxGeometry(...size)
-    if (axis === 'x') box.rotateX(angle)
-    else box.rotateY(angle)
-    // Match the final normal normalization performed by .translate().
-    box.translate(0, 0, 0)
-    shape = box instanceof RoundedBoxGeometry ? roundedShape(box) : architecturalShape(box)
+    const rotation = new Matrix4()
+    if (axis === 'x') rotation.makeRotationX(angle)
+    else if (axis === 'y') rotation.makeRotationY(angle)
+    else rotation.makeRotationZ(angle)
+    if (radius) {
+      const box = new RoundedBoxGeometry(...size, 1, radius)
+      box.applyMatrix4(rotation).translate(0, 0, 0)
+      shape = roundedShape(box)
+    } else shape = boxShape(size, angle ? rotation : undefined)
     if (cache.size >= 384) cache.delete(cache.keys().next().value!)
     cache.set(key, shape)
   }
@@ -87,7 +143,10 @@ function reflectedNormals(shape: Shape) {
     normals = new Float32Array(shape.normals)
     const direction = new Vector3()
     for (let i = 0; i < normals.length; i += 3) {
-      direction.fromArray(normals, i).applyNormalMatrix(reflection).toArray(normals, i)
+      direction.fromArray(normals, i).applyNormalMatrix(reflection)
+      normals[i] = direction.x
+      normals[i + 1] = direction.y
+      normals[i + 2] = direction.z
     }
     reflected.set(shape, normals)
   }
@@ -105,7 +164,8 @@ export function assembleArchitecture(parts: ArchitecturalPart[], mirrorX = false
   }
   const p = new Float32Array(vertices * 3), n = new Float32Array(vertices * 3), uv = new Float32Array(vertices * 2)
   const indices = vertices > 65535 ? new Uint32Array(count) : new Uint16Array(count)
-  const bounds = new Box3(), { min, max } = bounds
+  let minX = Infinity, minY = Infinity, minZ = Infinity
+  let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity
   let vertex = 0, cursor = 0
   for (const { shape, at: [x, y, z] } of parts) {
     const positions = shape.vertices, ids = shape.indices
@@ -113,9 +173,9 @@ export function assembleArchitecture(parts: ArchitecturalPart[], mirrorX = false
       p[j] = mirrorX ? -Math.fround(positions[i] + x) + 0 : positions[i] + x
       p[j + 1] = positions[i + 1] + y
       p[j + 2] = positions[i + 2] + z
-      min.x = Math.min(min.x, p[j]); max.x = Math.max(max.x, p[j])
-      min.y = Math.min(min.y, p[j + 1]); max.y = Math.max(max.y, p[j + 1])
-      min.z = Math.min(min.z, p[j + 2]); max.z = Math.max(max.z, p[j + 2])
+      minX = Math.min(minX, p[j]); maxX = Math.max(maxX, p[j])
+      minY = Math.min(minY, p[j + 1]); maxY = Math.max(maxY, p[j + 1])
+      minZ = Math.min(minZ, p[j + 2]); maxZ = Math.max(maxZ, p[j + 2])
     }
     n.set(mirrorX ? reflectedNormals(shape) : shape.normals, vertex * 3)
     uv.set(shape.uvs, vertex * 2)
@@ -131,7 +191,7 @@ export function assembleArchitecture(parts: ArchitecturalPart[], mirrorX = false
     vertex += positions.length / 3
   }
   const geometry = new BufferGeometry()
-  setGeometryBounds(geometry, p, bounds)
+  setGeometryBounds(geometry, p, new Box3(new Vector3(minX, minY, minZ), new Vector3(maxX, maxY, maxZ)))
   geometry.setAttribute('position', new BufferAttribute(p, 3))
   geometry.setAttribute('normal', new BufferAttribute(n, 3))
   geometry.setAttribute('uv', new BufferAttribute(uv, 2))

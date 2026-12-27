@@ -8,7 +8,8 @@ import { ResourceTracker } from './resource-tracker.js'
 
 // Keep new footprints visible while their clipped ground, banks and decks are
 // being built. The overlay lives outside the selectable/exportable world.
-export function previewFootprints(before: WorldViewV2, view: WorldViewV2, terrain?: TerrainProviderV2, flatRelief = false) {
+export function previewFootprints(before: WorldViewV2, view: WorldViewV2, terrain?: TerrainProviderV2, flatRelief = false,
+  firstNewRoom?: number) {
   if (view.audience !== 'gm') return
   const root = new THREE.Group()
   root.name = 'pending-footprints'
@@ -31,6 +32,32 @@ export function previewFootprints(before: WorldViewV2, view: WorldViewV2, terrai
     const mesh = new THREE.Mesh(geometry, material)
     mesh.renderOrder = 2
     root.add(tracker.trackObject(mesh))
+  }
+  if (firstNewRoom !== undefined) {
+    // Keep the snapped ground and actual wall elevations visible while
+    // the replacement materials, shared walls and roof are being prepared.
+    const ids = new Set<string>()
+    for (const room of view.rooms.slice(firstNewRoom)) {
+      ids.add(room.id)
+      add(room.polygonMm, room.elevationMm / 1000, '#ffdf85')
+    }
+    const lines: number[] = []
+    for (const wall of view.walls) {
+      if (!wall.roomIds.some(id => ids.has(id))) continue
+      const { startMm: a, endMm: b, elevationMm: base, heightMm } = wall
+      const top = base + heightMm
+      lines.push(a.x, base, a.y, a.x, top, a.y, a.x, top, a.y, b.x, top, b.y, b.x, top, b.y, b.x, base, b.y)
+    }
+    if (lines.length) {
+      const geometry = new THREE.BufferGeometry()
+      geometry.setAttribute('position', new THREE.Float32BufferAttribute(lines, 3))
+      geometry.scale(0.001, 0.001, 0.001)
+      const outline = new THREE.LineSegments(geometry, new THREE.LineBasicMaterial({
+        color: '#fff9e6', depthTest: false, depthWrite: false, transparent: true, toneMapped: false,
+      }))
+      outline.renderOrder = 3
+      root.add(tracker.trackObject(outline))
+    }
   }
   const areas = new Map(before.terrainAreas.map(a => [a.id, a]))
   for (const area of view.terrainAreas) {

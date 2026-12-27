@@ -5,11 +5,11 @@ import {
 } from '@sceneweave/core'
 import { prepareCavity } from './excavation.js'
 import { advance, clamp01, mix, mixPoint } from './fluid-geometry.js'
-import { compileGeology, geologyForView, type GeologyV2 } from './geology.js'
+import { compileGeology, geologyForView, slopeGroundSampler, type GeologyV2 } from './geology.js'
 import { decodeHeightfieldRle } from './heightfield.js'
 import { areaBiome } from './natural-contacts.js'
 import { effectiveBridgeDeck, terrainPathSpans } from './provider.js'
-import { contactRaster, perimeterDistance, segmentDistance, segmentParameter, type ContactRaster } from './rock-contact-raster.js'
+import { contactFootprint, contactRaster, perimeterDistance, segmentDistance, segmentParameter, type ContactRaster } from './rock-contact-raster.js'
 import { SLOPE_SEED, slopeRiseSquared } from './rock-mass-eligibility.js'
 import type { RockMassPlanV3 } from './rock-mass-types.js'
 import { rockActualCrownMm, rockActualToeMm, rockPhysicalSizeMm } from './rock-shape-contract.js'
@@ -112,7 +112,7 @@ function toes(raster: ContactRaster, view: WorldViewV2, geology: GeologyV2, plan
     raster.visit([a, b], reach + pad, (i, p) => {
       const t = segmentParameter(p, a, b), q = mixPoint(a, b, t)
       const distance = Math.hypot(p.x - q.x, p.y - q.y)
-      if (distance > reach + pad) return
+      if (!raster.toeProximity(i, distance, pressure)) return
       const z = mix(za, zb, t)
       if (raster.masked(q, z, z + 350)) return
       const support = column(i, p).find(s => Math.abs(s.topElevationMm - z) < 200 + distance * .72 &&
@@ -153,9 +153,10 @@ function toes(raster: ContactRaster, view: WorldViewV2, geology: GeologyV2, plan
     const { cols, rows, cellSizeMm: step, originMm } = hf, z = decodeHeightfieldRle(hf)
     const threshold = (step * SLOPE_SEED) ** 2
     const point = (k: number) => ({ x: originMm.x + k % cols * step, y: originMm.y + Math.floor(k / cols) * step })
+    const ground = slopeGroundSampler(geology, id)
     const exposed = (p: PointMm) => {
-      const s = intervals(p).at(-1)
-      if (s?.top === 'ground' && !s.topCliffId && (!s.entityId || valid.has(s.entityId))) return s
+      const s = ground(p)
+      if (s && (!s.entityId || valid.has(s.entityId))) return s
     }
     const exit = (a: number, b: number, fall: number) => {
       if (fall <= 0) return
@@ -194,7 +195,7 @@ function toes(raster: ContactRaster, view: WorldViewV2, geology: GeologyV2, plan
     const low = p.elevationMm + rockActualToeMm(archetype, size, pitch, roll)
     const high = p.elevationMm + rockActualCrownMm(archetype, size, pitch, roll)
     if (raster.masked(p, low, high)) continue
-    const sin = Math.sin(yaw), cos = Math.cos(yaw)
+    const sin = Math.sin(yaw), cos = Math.cos(yaw), tiltX = Math.sin(roll), tiltY = Math.sin(pitch)
     const pressure = Math.max(.035, clamp01(Math.min(width, depth) / 4300))
     const reach = 500 + 1500 * pressure
     const radius = Math.max(width, depth) * .5
@@ -203,14 +204,16 @@ function toes(raster: ContactRaster, view: WorldViewV2, geology: GeologyV2, plan
       const u = x * cos - y * sin, v = x * sin + y * cos
       const r = Math.hypot(u * 2 / width, v * 2 / depth)
       const length = Math.hypot(x, y)
-      if (r > 1 && length * (1 - 1 / r) > reach) return
+      // Even the widest horizontal slice cannot improve the current
+      // interval if its best possible proximity is already covered.
+      if (!raster.toeProximity(i, r > 1 ? length * (1 - 1 / r) : 0, pressure)) return
       for (const s of column(i, q)) {
         const z = s.topElevationMm
         if (z < low - 45 || z > high - 20 || s.top !== 'ground' && s.top !== 'excavation-floor' ||
           (s.topNormal?.z ?? 1) < .58) continue
         // A horizontal slice through a tilted, half-buried stone. Narrow the
         // footprint near either extremum instead of projecting the proxy box.
-        const dy = z - p.elevationMm - u * Math.sin(roll) + v * Math.sin(pitch)
+        const dy = z - p.elevationMm - u * tiltX + v * tiltY
         const scale = Math.sqrt(Math.max(0, 1 - (2 * dy / height) ** 2))
         if (!scale && Math.abs(dy) > height / 2 + 45) continue
         const distance = r ? Math.max(0, length * (1 - scale / r)) : 0
@@ -229,9 +232,11 @@ function waterfall(raster: ContactRaster, lip: PointMm[], top: number, bottom: n
   const speed = Math.hypot(offset.x, offset.y)
   // Invert the quadratic drop at each elevation and keep the actual
   // width of the translated lip. Reuse the offsets for every column.
+  // Every slice of a vertical sheet has the same footprint. Its two
+  // endpoints alone supply the full interval and the same maximum.
   const slices = Math.min(128, Math.max(1, Math.ceil(drop / 300), Math.ceil(speed / 200)))
-  const trajectory = Array.from({ length: slices + 1 }, (_, k) => {
-    const z = top - drop * k / slices
+  const trajectory = Array.from({ length: speed ? slices + 1 : 2 }, (_, k) => {
+    const z = top - drop * (speed ? k : k * slices) / slices
     const tau = Math.sqrt(clamp01((top - z) / drop))
     return { z, dx: tau * offset.x, dy: tau * offset.y }
   })
@@ -239,12 +244,17 @@ function waterfall(raster: ContactRaster, lip: PointMm[], top: number, bottom: n
   for (let j = 1; j < lip.length; j++) {
     const a = lip[j - 1], b = lip[j], endA = landing(a), endB = landing(b)
     const impact = Math.min(2500, 1000 + .045 * drop + .12 * Math.hypot(a.x - b.x, a.y - b.y))
+    const pad = spray + 1e-5
+    const left = Math.min(a.x, b.x) - pad, right = Math.max(a.x, b.x) + pad
+    const front = Math.min(a.y, b.y) - pad, back = Math.max(a.y, b.y) + pad
     raster.visit([a, b, endA, endB], Math.max(2000, impact), (i, p) => {
       const lipWet = .98 * clamp01(1 - segmentDistance(p, a, b) / 2000)
       const splash = .94 * clamp01(1 - segmentDistance(p, endA, endB) / impact)
       let low = Infinity, high = -Infinity, peak = top, strength = 0
       for (const { z, dx, dy } of trajectory) {
-        const amount = clamp01(1 - segmentDistance({ x: p.x - dx, y: p.y - dy }, a, b) / spray)
+        const x = p.x - dx, y = p.y - dy
+        if (x < left || x > right || y < front || y > back) continue
+        const amount = clamp01(1 - segmentDistance({ x, y }, a, b) / spray)
         if (!amount) continue
         low = Math.min(low, z)
         high = Math.max(high, z)
@@ -266,25 +276,30 @@ function waterfall(raster: ContactRaster, lip: PointMm[], top: number, bottom: n
 function moisture(raster: ContactRaster, view: WorldViewV2, floors: readonly WorldViewV2[], scene?: AudienceSceneV2) {
   const ocean = view.environment.globalWaterLevelMm
   if (ocean !== undefined) {
+    const low = ocean - 850, high = ocean + 850
     const enclosures = (scene?.enclosures ?? view.enclosures ?? []).filter(e => {
+      // Every contact ray spans the same waterline band. Omit chambers
+      // wholly above or below it once, before sampling thousands of pixels.
+      if (!e.sealMedium || e.baseElevationMm > high || e.baseElevationMm + e.shape.heightMm < low) return false
       const source = scene ? floors.find(f => f.floor.id === e.floorId) : view
-      return source && e.sealMedium && visible(source, e) &&
+      return source && visible(source, e) &&
         !raster.masked(e.centerMm, e.baseElevationMm, e.baseElevationMm + e.shape.heightMm)
     })
     const field = compileEnclosures(enclosures, ocean)
     const { x, y, width, height } = view.boundsMm
     raster.visit([{ x, y }, { x: x + width, y: y + height }], 0, (i, p) => {
       if (enclosures.length && (field.mediumAt({ ...p, elevationMm: ocean - 1 }) !== 'water' ||
-        field.mediumIntervals({ ...p, elevationMm: ocean - 850 }, { ...p, elevationMm: ocean + 850 })
+        field.mediumIntervals({ ...p, elevationMm: low }, { ...p, elevationMm: high })
           .some(part => part.medium === 'sealed-air'))) return
-      raster.wet(i, p, ocean - 850, ocean + 850, ocean, .82)
+      raster.wet(i, p, low, high, ocean, .82)
     })
   }
   function shore(ring: PointMm[], holes: PointMm[][], level: number) {
     if (ring.length < 3 || ring.some(p => raster.masked(p, level, level))) return
+    const distance = contactFootprint(ring, 1500)
     raster.visit(ring, 1500, (i, p) => {
       const hole = holes.find(h => pointInPolygonMm(p, h))
-      const d = !hole && pointInPolygonMm(p, ring) ? 0 : perimeterDistance(p, hole ?? ring)
+      const d = hole ? perimeterDistance(p, hole, 1500) : distance(p)
       if (d < 1500) raster.wet(i, p, level - 620, level + 760, level, 1 - d / 1500)
     })
   }
@@ -326,8 +341,9 @@ function architecture(raster: ContactRaster, floor: WorldViewV2, geology: Geolog
   const rooms = new Set<Id>()
   function panel(polygon: PointMm[], low: number, high: number, roof: number, eaves = 0) {
     if (polygon.length < 3 || polygon.some(p => raster.masked(p, low, high))) return
+    const distance = contactFootprint(polygon, Math.max(430, 520 + eaves) + 1)
     raster.visit(polygon, 520 + eaves, (i, p) => {
-      const d = pointInPolygonMm(p, polygon) ? 0 : perimeterDistance(p, polygon)
+      const d = distance(p)
       const occlusion = .78 * clamp01(1 - d / 430)
       const cover = roof * clamp01(1 - (d - eaves) / 520)
       if (cover || occlusion) raster.shade(i, p, low, high, occlusion, cover)
@@ -359,10 +375,12 @@ function architecture(raster: ContactRaster, floor: WorldViewV2, geology: Geolog
     if (!visible(floor, wall) || wall.roomIds.length && wall.roomIds.every(id => !rooms.has(id))) continue
     const { startMm: a, endMm: b, elevationMm: z, thicknessMm, heightMm } = wall
     if (raster.masked(a, z, z + heightMm) || raster.masked(b, z, z + heightMm)) continue
+    const length = Math.hypot(a.x - b.x, a.y - b.y)
     raster.visit([a, b], 480 + thicknessMm / 2, (i, p) => {
-      const d = Math.max(0, segmentDistance(p, a, b) - thicknessMm / 2)
+      const t = segmentParameter(p, a, b)
+      const d = Math.max(0, segmentDistance(p, a, b, t) - thicknessMm / 2)
       if (d >= 480) return
-      const along = segmentParameter(p, a, b) * Math.hypot(a.x - b.x, a.y - b.y)
+      const along = t * length
       const gap = wall.openings.find(o => (!o.secret || o.revealed || floor.audience === 'gm') &&
         Math.abs(along - o.centerOffsetMm) < o.widthMm / 2)
       const low = gap ? z + gap.sillMm + gap.heightMm : z - 150
@@ -401,7 +419,7 @@ function architecture(raster: ContactRaster, floor: WorldViewV2, geology: Geolog
       const points = [start.left, start.right, end.right, end.left]
       if (points.some(p => raster.masked(p, Math.min(a, b), Math.max(a, b)))) continue
       raster.visit(points, 400, (i, p) => {
-        const d = pointInPolygonMm(p, points) ? 0 : perimeterDistance(p, points)
+        const d = pointInPolygonMm(p, points) ? 0 : perimeterDistance(p, points, 400)
         const deck = mix(a, b, segmentParameter(p, start.center, end.center))
         if (d < 400) raster.shade(i, p, deck - 900, deck + 160, .71 * (1 - d / 400), 1 - d / 400)
       })

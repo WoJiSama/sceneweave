@@ -4,6 +4,24 @@ import type { GeologyV2 } from './geology.js'
 // Deriving spill paths leaves the entire geological input untouched.
 export const projectionGeology = new WeakMap<Pick<AudienceSceneV2, 'floors' | 'excavations'>, GeologyV2>()
 
+// Only a complete WorldStore GM projection can be shared with edit commands.
+export const editorSceneInputs = new WeakSet<AudienceSceneV2>()
+
+// A token has no reference to either projection. Only a fully verified
+// publication can read the detached, signature-checked numeric tiles.
+export const tilePublication = new WeakMap<GeologyV2, object>()
+
+// Private access to the numeric sample cache. No renderer or public
+// projection can capture or replace a host's height buffer.
+export const gridSamples = new WeakMap<GeologyV2, Map<string, {
+  xs: readonly number[]; ys: readonly number[]; levels: Float64Array
+}>>()
+
+// An opening plan can use the paint union before anyone needs an underside.
+type GroundWork = () => Generator<void, GeologyV2>
+export const pendingGround = new WeakMap<Pick<AudienceSceneV2, 'floors' | 'excavations'>, GroundWork>()
+export const pendingViews = new WeakMap<WorldViewV2, GroundWork>()
+
 // Layout may rebox an ordered list, or materialize an absent list as [].
 // Never accept a changed member, an omitted mask or a different order.
 function sameMembers(a?: readonly unknown[], b?: readonly unknown[]) {

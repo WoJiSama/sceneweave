@@ -66,7 +66,7 @@ export function* samplePixels(field: NaturalField, bounds: TerrainBoundsM, seed:
   const colors = source?.colors.slice() ?? new Uint8Array(width * height * 4)
   const biomes = source?.biomes.slice() ?? new Uint8Array(colors.length)
   const controls = source?.controls.slice() ?? new Uint8Array(colors.length)
-  let sampled: NaturalSample | undefined
+  let css: NaturalSample | undefined, packed: NaturalSample<number> | undefined
   let count = 0
   // Restrict the scan to changed rows and columns. Half a pixel plus the
   // rounding of world millimetres can put a sample on either side of an edge.
@@ -81,9 +81,9 @@ export function* samplePixels(field: NaturalField, bounds: TerrainBoundsM, seed:
     const xM = bounds.minX + (x + 0.5) * spanX / width
     const zM = bounds.minZ + (z + 0.5) * spanZ / height
     const px = Math.round(xM * 1000), py = Math.round(zM * 1000)
-    sampled = field.sample(px, py, sampled)
+    const sampled = field.samplePacked ? packed = field.samplePacked(px, py, packed) : css = field.sample(px, py, css)
     const i = (z * width + x) * 4
-    const hex = Number.parseInt(sampled.color.slice(1), 16)
+    const hex = typeof sampled.color === 'number' ? sampled.color : Number.parseInt(sampled.color.slice(1), 16)
     const grain = terrainNoise(xM * 1.3, zM * 1.3, seed + 451)
     const flecks = terrainNoise(xM * 3.2, zM * 3.2, seed + 651)
     const tone = 0.90 + 0.13 * grain + 0.047 * flecks

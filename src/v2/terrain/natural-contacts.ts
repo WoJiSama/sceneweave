@@ -40,6 +40,7 @@ function ringDistance(ring: FluidRing, point: PointMm, reachMm: number): number 
 }
 
 function ringMask(rings: readonly FluidRing[], falloffMm: number, paddingMm: number) {
+  if (!rings.length) return () => 0
   const reachMm = falloffMm + paddingMm
   const index = spatialIndex(rings, ring => padBounds(ring.bounds, reachMm))
   return (point: PointMm) => {
@@ -150,15 +151,17 @@ function waterContact(view: WorldViewV2) {
   })
   const index = spatialIndex(bodies, body => padBounds(body.ring.bounds, body.profile ? 3200 : body.reachMm))
   const contact = { water: 0, wet: 0, shore: 0, biome: 'sand' as NaturalBiomeV2 }
+  if (!bodies.length && !shapes?.length) return () => contact
   return (point: PointMm) => {
     contact.water = contact.wet = contact.shore = 0
-    inside?.search(pointBounds(point), ({ ring, liquid }) => {
+    const query = pointBounds(point)
+    inside?.search(query, ({ ring, liquid }) => {
       if (!ring.contains(point)) return
       contact.water = 1
       if (liquid !== 'lava') contact.wet = 1
       return true
     })
-    index.search(pointBounds(point), ({ ring, reachMm, profile, settings, bank: shoreIndex }) => {
+    index.search(query, ({ ring, reachMm, profile, settings, bank: shoreIndex }) => {
       const search = profile ? 3200 : reachMm
       const distanceMm = regions
         ? shoreIndex?.nearest(point, edge => projectFluidCenterlineSegmentMm(edge, point), search)?.separationMm ?? Infinity
@@ -189,6 +192,7 @@ function groundContact(view: WorldViewV2) {
       road: area.material === 'path-gravel' || area.material === 'path-cobble' }))
   const index = spatialIndex(areas, area => padBounds(area.ring.bounds, MATERIAL_EDGE_MM))
   const hits: { area: typeof areas[number]; amount: number }[] = []
+  if (!areas.length) return () => hits
   return (point: PointMm) => {
     hits.length = 0
     index.search(pointBounds(point), area => {
@@ -196,7 +200,8 @@ function groundContact(view: WorldViewV2) {
       const amount = smoothstep01(1 - distanceMm / MATERIAL_EDGE_MM)
       if (amount > 0) hits.push({ area, amount })
     })
-    return hits.sort((a, b) => b.area.order - a.area.order)
+    if (hits.length > 1) hits.sort((a, b) => b.area.order - a.area.order)
+    return hits
   }
 }
 
@@ -300,8 +305,10 @@ function contactLookup(props: PropFootprint[]) {
 }
 
 function propContact(view: WorldViewV2) {
-  const lookup = contactLookup(groundPropFootprints(view))
+  const props = groundPropFootprints(view)
   const contact = { wear: 0, rock: 0, mud: 0, ash: 0, block: 0, shade: 0 }
+  if (!props.length) return () => contact
+  const lookup = contactLookup(props)
   return (point: PointMm) => {
     contact.wear = contact.rock = contact.mud = contact.ash = contact.block = contact.shade = 0
     lookup(pointBounds(point), item => {
@@ -427,9 +434,11 @@ export function naturalChanges(before: WorldViewV2, after: WorldViewV2): BoundsM
       !sameJsonValue(before.derivedRelations?.waterfronts, after.derivedRelations?.waterfronts) ||
       !sameJsonValue(before.derivedRelations?.waterRegions, after.derivedRelations?.waterRegions) ||
       before.relations?.autoVegetation !== after.relations?.autoVegetation) return
-  const { heightfield, implicitWaterLevel, nature, environmentPaint } = after.floor
+  // Sculpt handles are editing metadata. Their entire contribution to the
+  // sampled surface is already in the heightfield checked below.
+  const { heightfield, implicitWaterLevel, nature, environmentPaint, terrainLandforms } = after.floor
   const prior = before.floor.nature
-  if (!sameJsonValue({ ...before.floor, heightfield, implicitWaterLevel, nature, environmentPaint }, after.floor) ||
+  if (!sameJsonValue({ ...before.floor, heightfield, implicitWaterLevel, nature, environmentPaint, terrainLandforms }, after.floor) ||
       !sameJsonValue(prior && { ...prior, strokes: nature?.strokes }, nature)) return
   const changes = reliefChanges(before, after)
   if (!changes) return

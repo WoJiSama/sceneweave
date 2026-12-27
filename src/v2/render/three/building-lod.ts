@@ -25,7 +25,7 @@ export class BuildingPartLod {
       mesh.computeBoundingBox()
       if (mesh.boundingBox) entry.bounds.union(mesh.boundingBox)
     } else {
-      mesh.geometry.computeBoundingBox()
+      if (!mesh.geometry.boundingBox) mesh.geometry.computeBoundingBox()
       if (mesh.geometry.boundingBox) entry.bounds.union(mesh.geometry.boundingBox)
     }
     entry.parts.push({ mesh, near: mesh.geometry, medium, fine })

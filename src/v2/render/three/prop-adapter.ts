@@ -14,6 +14,7 @@ import type { ThreeThemePack } from './architecture.js'
 import { colorBuiltinMaterial } from './builtin-material-color.js'
 import { buildContactGrowth } from './contact-growth.js'
 import { immutablePackImages } from './pack-layers.js'
+import { cloneSurfaceTexture } from './surface-image.js'
 import { makePackResolver } from './pack-context.js'
 import { buildPropRelationModel } from './prop-relation-model.js'
 import { ResourceTracker } from './resource-tracker.js'
@@ -844,10 +845,10 @@ function mountUnsharedGlb(group: PropNode3D, gltf: GLTF, prop: PropV2, authored:
   return model
 }
 
-function cloneResource<T extends { clone(): T }>(source: T, copies: WeakMap<T, T>): T {
+function cloneResource<T extends { clone(): T }>(source: T, copies: WeakMap<T, T>, clone?: (value: T) => T): T {
   const existing = copies.get(source)
   if (existing) return existing
-  const copy = source.clone()
+  const copy = clone ? clone(source) : source.clone()
   copies.set(source, copy)
   return copy
 }
@@ -880,7 +881,7 @@ export function clonePackAssetScene(scene: THREE.Group, tracker: ResourceTracker
       if (!(texture instanceof THREE.Texture)) continue
       // The view owns the texture copy. Its decoded image still belongs to the cached scene.
       tracker.trackSharedTexture(texture)
-      Reflect.set(copy, key, cloneResource(texture, textures))
+      Reflect.set(copy, key, cloneResource(texture, textures, immutablePackImages.has(texture.source) ? cloneSurfaceTexture : undefined))
     }
     materialCopies.set(source, copy)
     return copy
@@ -987,7 +988,7 @@ function mountBuiltinHeroModel(
     ? `${packAssetsDirectory}${explicit.packId}/${explicit.file}` : undefined
   if (!packRequest && !manifestRequest && !directPackModelUrl) return
   const seed = prop.modelSeed ?? prop.id
-  void Promise.all([packRequest ?? Promise.resolve(null), manifestRequest ?? Promise.resolve(null)]).then(async ([overlay, manifest]) => {
+  tracker.trackModel(Promise.all([packRequest ?? Promise.resolve(null), manifestRequest ?? Promise.resolve(null)]).then(async ([overlay, manifest]) => {
     if (tracker.isDisposed() || retired.has(group)) return
     if (manifestRequest && builtinHeroManifest !== manifestRequest) return
     if (packRequest && packManifestRequests.get(targetPackId) !== packRequest) return
@@ -1031,7 +1032,7 @@ function mountBuiltinHeroModel(
     group.userData.entity.tier = 'A'
   }).catch(() => {
     // Keep the procedural geometry if the model cannot be installed.
-  })
+  }))
 }
 
 type StaticModel = BuiltProp3D<THREE.Object3D>
@@ -1211,7 +1212,7 @@ export function buildPropNode(
     group.add(mounted)
   } else if (embedded) {
     const removePlaceholder = addGlbPlaceholder(group, prop.sizeMm, tracker)
-    void mountEmbeddedGlb(group, embedded, prop, tracker, cacheKey).then(model => {
+    tracker.trackModel(mountEmbeddedGlb(group, embedded, prop, tracker, cacheKey).then(model => {
       if (tracker.isDisposed()) return
       if (retired.has(group)) return removePlaceholder()
       if (model) {
@@ -1225,7 +1226,7 @@ export function buildPropNode(
       }
     }).catch(() => {
       // Retain the placeholder if the pack's fallback also fails to build.
-    })
+    }))
   } else if (built) {
     detailModel?.(built.object, !!texture)
     built.object.traverse(node => {

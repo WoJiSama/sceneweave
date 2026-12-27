@@ -321,6 +321,27 @@ export function surfaceDetailInstanceColor(material: THREE.Material) {
   if (same) return color
 }
 
+function installSurfaceShader(source: Standard, material: Standard, hasWater: boolean, uniforms: object) {
+  const previous = source.onBeforeCompile, previousKey = source.customProgramCacheKey
+  const defaultKey = previousKey === THREE.Material.prototype.customProgramCacheKey ? previous.toString() : undefined
+  material.customProgramCacheKey = () => (defaultKey ?? previousKey.call(source)) + (hasWater ? '/sw-surface/water' : '/sw-surface/dry')
+  material.onBeforeCompile = (shader, renderer) => {
+    previous.call(material, shader, renderer)
+    Object.assign(shader.uniforms, uniforms)
+    shader.vertexShader = vertex + shader.vertexShader.replace('#include <project_vertex>', '#include <project_vertex>\n' + vertexPosition)
+    shader.fragmentShader = (hasWater ? '#define SW_SURFACE_WATER\n' : '') + fragment + shader.fragmentShader.replace(
+      '#include <clearcoat_normal_fragment_begin>', finish + '\n#include <clearcoat_normal_fragment_begin>')
+  }
+}
+
+/** Compile-only samples never draw. Use the exact editable shader without
+ * preparing noise textures or a projection of the floor's waterline. */
+export function stageSurfaceShader(sample: Standard, recipe?: SurfaceDetailRecipe) {
+  if (recipe && (recipe.relief || recipe.staining || recipe.moss) && !sample.transparent && !sample.emissive.getHex()) {
+    installSurfaceShader(sample, sample, true, {})
+  }
+}
+
 /** Clone the assigned lit material, retain upstream GLSL and all authored PBR textures. */
 export function attachSurfaceDetail(source: Standard, tracker: ResourceTracker, options: SurfaceDetailOptions): Standard {
   const { kind, recipe, quality, water, waterLayer, imported, localGrain, mossTint } = options
@@ -352,8 +373,6 @@ export function attachSurfaceDetail(source: Standard, tracker: ResourceTracker, 
   const material = tracker.trackMaterial(source.clone(), true)
   material.onBeforeRender = source.onBeforeRender
   if (source.defines) material.defines = { ...source.defines }
-  const previous = source.onBeforeCompile, previousKey = source.customProgramCacheKey
-  const defaultKey = previousKey === THREE.Material.prototype.customProgramCacheKey ? previous.toString() : undefined
   const hasWater = Boolean(waterLayer || water)
   const frame = frameUniform(tracker, quality)
   const uniforms = {
@@ -368,14 +387,7 @@ export function attachSurfaceDetail(source: Standard, tracker: ResourceTracker, 
       swShoreRect: { value: water.region }, swShoreElevations: { value: water.elevations },
     }),
   }
-  material.customProgramCacheKey = () => (defaultKey ?? previousKey.call(source)) + (hasWater ? '/sw-surface/water' : '/sw-surface/dry')
-  material.onBeforeCompile = (shader, renderer) => {
-    previous.call(material, shader, renderer)
-    Object.assign(shader.uniforms, uniforms)
-    shader.vertexShader = vertex + shader.vertexShader.replace('#include <project_vertex>', '#include <project_vertex>\n' + vertexPosition)
-    shader.fragmentShader = (hasWater ? '#define SW_SURFACE_WATER\n' : '') + fragment + shader.fragmentShader.replace(
-      '#include <clearcoat_normal_fragment_begin>', finish + '\n#include <clearcoat_normal_fragment_begin>')
-  }
+  installSurfaceShader(source, material, hasWater, uniforms)
   installed.add(material)
   if (instanceBase && colored) instanceColors.set(material, { base: instanceBase, multiplier: colored.multiplier })
   if (Object.getPrototypeOf(source) === THREE.MeshStandardMaterial.prototype && plainLampShader(source)) {

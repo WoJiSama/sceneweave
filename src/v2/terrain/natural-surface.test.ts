@@ -235,6 +235,34 @@ describe('natural surface sampling', () => {
     }
   })
 
+  it('exposes packed albedo for raster renderers without changing CSS colors', () => {
+    const field = createNaturalField(filterWorldForAudience(fieldWorld(), 'gm'))
+    const packed = field.samplePacked(7123, 8456)
+    const css = field.sample(7123, 8456)
+    expect(packed).toEqual({ ...css, color: Number.parseInt(css.color.slice(1), 16) })
+    const next = field.sample(-300, 1846)
+    expect(field.samplePacked(-300, 1846, packed)).toBe(packed)
+    expect(packed).toEqual({ ...next, color: Number.parseInt(next.color.slice(1), 16) })
+  })
+
+  it.each([
+    ['sand', 'spring', [0xa0875a, 0x92815d, 0x9b8964, 0x9c8356]],
+    ['meadow', 'summer', [0x5e6d3d, 0x6a6c43, 0x707247, 0x5a693b]],
+    ['snow', 'autumn', [0xb1b8b5, 0x9e998d, 0xa9a397, 0xacb5b2]],
+    ['mud', 'winter', [0x6c6150, 0x7a725c, 0x807660, 0x685e4d]],
+    ['rock', 'blight', [0x6b6864, 0x796e61, 0x817567, 0x676460]],
+  ] as const)('preserves the %s palette in %s through painting, partial erasure and sample reuse', (biome, season, expected) => {
+    const doc = fieldWorld()
+    doc.floors[0].nature = { ...createNaturalSurface(), biome, season, seed: 4090, strokes: [
+      { kind: 'biome', biome: 'mud', strength: .5, radiusMm: 2200, pointsMm: [{ x: 4400, y: 4300 }] },
+      { kind: 'erase', strength: .45, radiusMm: 1200, pointsMm: [{ x: 5090, y: 4400 }] },
+    ] }
+    const field = createNaturalField(filterWorldForAudience(doc, 'gm'))
+    const sample = field.samplePacked(0, 0)
+    expect([[0, 0], [4900, 4500], [5222, 5541], [-340, 1000]].map(([x, y]) =>
+      field.samplePacked(x, y, sample).color)).toEqual(expected)
+  })
+
   it('preserves contact samples across dense forest cells, negative coordinates and oversized props', () => {
     const doc = fieldWorld()
     doc.props = [
@@ -292,6 +320,9 @@ describe('natural surface sampling', () => {
     const cells = [{ x: 6000, y: 3000, width: 2000, height: 2000 }]
     expect(naturalChanges(flat, raised)).toEqual(cells)
     expect(naturalChanges(raised, flat)).toEqual(cells)
+    const stamped = { ...raised, floor: { ...raised.floor, terrainLandforms: [] } }
+    expect(naturalChanges(flat, stamped)).toEqual(cells)
+    expect(naturalChanges(stamped, flat)).toEqual(cells)
     field.rleMm = [1, 750, 16, 0, 1, 450, 17, 0]
     expect(naturalChanges(raised, filterWorldForAudience(doc, 'gm'))).toEqual([{ x: 0, y: 0, width: 5000, height: 3000 }])
     field.rleMm = [17, 0, 1, 450, 16, 0, 1, -400]

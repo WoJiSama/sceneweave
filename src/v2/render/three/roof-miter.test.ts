@@ -268,6 +268,45 @@ describe('half-space clipping and valley flashing', () => {
     geometry.dispose()
   })
 
+  it.each([Uint16Array, Uint32Array])('keeps indexed clipping bit-identical to independent faces with %s', ArrayType => {
+    const roof = (id: string, polygon: PlanPolygon, base: number, style: 'flat' | 'gable' | 'hip') =>
+      buildExtendedRoofProfile(polygon, { style, pitchDeg: 38, ridgeAxis: 'x', id }, base).envelope
+    const source = roof('b', rectPoly(-8, -6, 8, 6), 2, 'flat')
+    const gable = roof('a', rectPoly(-5, -3, 1, 4), 3, 'gable')
+    const hip = roof('c', rectPoly(-1, -4, 5, 4), 2, 'hip')
+    hip.holes = [rectPoly(2, 1, 3, 2)[0]]
+    hip.body = { polygon: rectPoly(1, -3, 3, -1), bottom: 0, top: 2 }
+    const deck = roof('d', rectPoly(4, -3, 7, 3), 3, 'flat')
+    const mesh = new THREE.PlaneGeometry(16, 12, 32, 24).rotateX(-Math.PI / 2).translate(0, 3.24, 0)
+    const pos = mesh.attributes.position
+    for (let i = 0; i < pos.count; i++) {
+      const x = pos.getX(i), z = pos.getZ(i)
+      pos.setY(i, x >= 4 ? 3.24 + (i % 5 - 2) * 9e-7 : 2.5 + .9 * Math.cos(x) + .6 * Math.sin(z))
+    }
+    const ids = new ArrayType(mesh.index!.count + 3)
+    ids.set(mesh.index!.array)
+    mesh.setIndex(new THREE.BufferAttribute(ids, 1))
+    mesh.computeVertexNormals()
+    const plain = mesh.toNonIndexed()
+    const neighbours = [hip, deck, gable]
+    const actual = clipRoofGeometryAgainstNeighbours(mesh, source, neighbours)
+    const expected = clipRoofGeometryAgainstNeighbours(plain, source, neighbours)
+    try {
+      expect(actual).not.toBe(mesh)
+      for (const name of ['position', 'normal', 'uv']) {
+        expect(actual.attributes[name].array).toStrictEqual(expected.attributes[name].array)
+      }
+      expect(actual.index!.array).toStrictEqual(Uint32Array.from({ length: expected.attributes.position.count }, (_, i) => i))
+      expect(actual.boundingBox).toEqual(expected.boundingBox)
+      expect(actual.boundingSphere).toEqual(expected.boundingSphere)
+    } finally {
+      actual.dispose()
+      expected.dispose()
+      plain.dispose()
+      mesh.dispose()
+    }
+  })
+
   it('classifies instanced roof tiles as keep-instanced, cull, or clip', () => {
     const main = buildExtendedRoofProfile(rectPoly(0, 0, 10, 6), { style: 'gable', pitchDeg: 40, ridgeAxis: 'x', id: 'main' }, 3)
 

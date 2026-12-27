@@ -1,5 +1,6 @@
 import * as THREE from 'three'
 import { setGeometryBounds } from './geometry-bounds.js'
+import { packedAttribute } from './packed-vertices.js'
 import { finishBuild } from './build-steps.js'
 import { isWorldSurfaceDetailMaterial } from './surface-detail.js'
 import { plainLampShader } from './lamp-shadows.js'
@@ -20,7 +21,12 @@ type Part = {
   sections: Section[]
   index: THREE.BufferAttribute
   indexVersion: number
-  attributes: { name: string; attribute: THREE.BufferAttribute; version: number }[]
+  position: THREE.BufferAttribute
+  normal: THREE.BufferAttribute
+  uv: THREE.BufferAttribute
+  positionVersion: number
+  normalVersion: number
+  uvVersion: number
 }
 type Detail = { part: Part; bounds: THREE.Sphere; height: number; hidden: boolean }
 type RenderBatch = { proxy: THREE.Mesh; sources: WallMesh[] }
@@ -28,7 +34,7 @@ type WallParts = { wall: THREE.Object3D; parts: Part[] }
 type Batch = RenderBatch & WallParts & {
   detail: boolean
   roofCenter?: THREE.Vector3
-  localTransforms: Map<THREE.Object3D, { parent: THREE.Object3D | null; matrix: THREE.Matrix4 }>
+  localTransforms: { node: THREE.Object3D; parent: THREE.Object3D | null; matrix: THREE.Matrix4 }[]
   proxy: WallDrawMesh
 }
 type InstanceBatch = RenderBatch & {
@@ -63,6 +69,15 @@ function opaqueWallMaterial(material: THREE.Material): boolean {
     && material.onBeforeRender === THREE.Material.prototype.onBeforeRender
 }
 
+function opaqueFinishes(materials: THREE.Material[], approved?: Set<THREE.Material>) {
+  for (const material of materials) {
+    if (approved?.has(material)) continue
+    if (!opaqueWallMaterial(material)) return false
+    approved?.add(material)
+  }
+  return true
+}
+
 function ordinaryWallMesh(mesh: WallMesh): boolean {
   return Object.getPrototypeOf(mesh) === THREE.Mesh.prototype && mesh.visible && mesh.layers.mask === 1 && mesh.frustumCulled
     && mesh.userData.buildingPartLod !== true && !mesh.morphTargetInfluences && !mesh.customDepthMaterial && !mesh.customDistanceMaterial
@@ -78,14 +93,9 @@ function wallPart(node: THREE.Object3D): Part | undefined {
   const index = geometry.index, count = index?.count
   if (!count || index?.itemSize !== 1 || index.normalized || count % 3 || geometry.drawRange.start !== 0 || geometry.drawRange.count !== Infinity
     || Object.keys(geometry.attributes).length !== attributes.length || Object.keys(geometry.morphAttributes).length) return
-  const channels: Part['attributes'] = []
-  for (const name of attributes) {
-    const attribute = geometry.getAttribute(name)
-    if (!(attribute instanceof THREE.BufferAttribute) || !(attribute.array instanceof Float32Array) || attribute.normalized
-      || attribute.itemSize !== (name === 'uv' ? 2 : 3)) return
-    channels.push({ name, attribute, version: attribute.version })
-  }
-  if (!channels[0].attribute.count || channels.some(channel => channel.attribute.count !== channels[0].attribute.count)) return
+  const { position, normal, uv } = geometry.attributes
+  if (!packedAttribute(position, 3) || !position.count || !packedAttribute(normal, 3, position.count) ||
+    !packedAttribute(uv, 2, position.count)) return
   const material = source.material
   const materialArray = Array.isArray(material)
   const materials = materialArray ? [...material] : [material]
@@ -98,28 +108,34 @@ function wallPart(node: THREE.Object3D): Part | undefined {
   }
   if (index && next === count) {
     const detail = source.userData.wallDetailLod === true && !source.castShadow
-    return { source, geometry, detail, materials, materialArray, sections, index, indexVersion: index.version, attributes: channels }
+    return { source, geometry, detail, materials, materialArray, sections, index, indexVersion: index.version, position, normal, uv,
+      positionVersion: position.version, normalVersion: normal.version, uvVersion: uv.version }
   }
 }
 
-function matchesPart({ source, geometry, materials, materialArray, sections, index, indexVersion, attributes }: Part): boolean {
-  const sameMaterial = Array.isArray(source.material)
-    ? source.material.length === materials.length && source.material.every((material, index) => material === materials[index])
-    : source.material === materials[0]
-  if (source.geometry !== geometry || Array.isArray(source.material) !== materialArray || !sameMaterial || !ordinaryWallMesh(source)
-    || geometry.index !== index || index.version !== indexVersion || geometry.drawRange.start !== 0 || geometry.drawRange.count !== Infinity
-    || attributes.some(({ name, attribute, version }) => geometry.getAttribute(name) !== attribute || attribute.version !== version)) return false
-  return !materialArray || (geometry.groups.length === sections.length && geometry.groups.every((group, i) => {
-    const section = sections[i]
-    return group.start === section.start && group.count === section.count && group.materialIndex === section.materialIndex
-  }))
+function matchesPart(part: Part): boolean {
+  const { source, geometry, materials, materialArray, sections, index, position, normal, uv } = part
+  const attrs = geometry.attributes
+  if (source.geometry !== geometry || !ordinaryWallMesh(source) || geometry.index !== index || index.version !== part.indexVersion ||
+    geometry.drawRange.start !== 0 || geometry.drawRange.count !== Infinity ||
+    attrs.position !== position || position.version !== part.positionVersion || attrs.normal !== normal || normal.version !== part.normalVersion ||
+    attrs.uv !== uv || uv.version !== part.uvVersion) return false
+  const assigned = source.material
+  if (!Array.isArray(assigned)) return !materialArray && assigned === materials[0]
+  if (!materialArray || assigned.length !== materials.length || geometry.groups.length !== sections.length) return false
+  for (let i = 0; i < assigned.length; i++) if (assigned[i] !== materials[i]) return false
+  for (let i = 0; i < sections.length; i++) {
+    const group = geometry.groups[i], section = sections[i]
+    if (group.start !== section.start || group.count !== section.count || group.materialIndex !== section.materialIndex) return false
+  }
+  return true
 }
 
 function makeBatch({ wall, parts }: WallParts, allowSameDrawCount = false): Batch | undefined {
   const ranges = new Map<THREE.Material, number>()
   let offset = 0, draws = 0, vertices = 0
-  for (const { index, attributes, materials, sections } of parts) {
-    vertices += attributes[0].attribute.count
+  for (const { index, position, materials, sections } of parts) {
+    vertices += position.count
     if (vertices > wallVertexLimit) return
     for (const { count, materialIndex } of sections) {
       const material = materials[materialIndex ?? 0]
@@ -130,14 +146,18 @@ function makeBatch({ wall, parts }: WallParts, allowSameDrawCount = false): Batc
   }
   if (!allowSameDrawCount && draws <= ranges.size) return
 
-  const localTransforms: Batch['localTransforms'] = new Map()
+  const localTransforms: Batch['localTransforms'] = []
+  const visited = new Set<THREE.Object3D>()
   const matrices: THREE.Matrix4[] = []
   for (const { source } of parts) {
     const local = new THREE.Matrix4()
     let node: THREE.Object3D | null = source
     for (; node && node !== wall; node = node.parent) {
       local.premultiply(node.matrix)
-      if (!localTransforms.has(node)) localTransforms.set(node, { parent: node.parent, matrix: node.matrix.clone() })
+      if (!visited.has(node)) {
+        visited.add(node)
+        localTransforms.push({ node, parent: node.parent, matrix: node.matrix.clone() })
+      }
     }
     if (node !== wall || !(local.determinant() > 0)) return
     matrices.push(local)
@@ -463,7 +483,10 @@ export class WallRenderBatches {
     if (fast && !this.fast) finishBuild(this.prepareFast())
     this.fastDirty = false
     const active: RenderBatch[] = []
-    const distant = this.distantDetails(viewport)
+    // Hundreds of parts share finishes. Recheck them once during this
+    // synchronous draw, even if a layer changed them without needsUpdate.
+    const approved = new Set<THREE.Material>()
+    const distant = this.distantDetails(viewport, approved)
     const unbatchedDetails: WallMesh[] = []
     const show = (batch: RenderBatch) => {
       active.push(batch)
@@ -472,15 +495,15 @@ export class WallRenderBatches {
       for (const source of batch.sources) source.layers.mask = 0
     }
     const showOrdinary = (batch: Batch) => {
-      if (!this.matches(batch)) return
+      if (!this.matches(batch, true, false, approved)) return
       batch.proxy.matrixWorld.copy(batch.wall.matrixWorld)
       show(batch)
     }
     try {
       if (this.fast) {
-        for (const batch of this.fast.instances) if (this.prepareInstances(batch)) show(batch)
+        for (const batch of this.fast.instances) if (this.prepareInstances(batch, approved)) show(batch)
         for (const region of this.fast.regions) {
-          if (region.proxy.material.every(opaqueWallMaterial) && region.members.every(({ batch }) => this.matches(batch, false))
+          if (opaqueFinishes(region.proxy.material, approved) && region.members.every(({ batch }) => this.matches(batch, false))
             && updateWallRegion(region)) show(region)
           else for (const batch of region.fallback) showOrdinary(batch)
         }
@@ -502,7 +525,7 @@ export class WallRenderBatches {
     }
   }
 
-  private distantDetails(viewport: WallRenderViewport | undefined): Set<WallMesh> | undefined {
+  private distantDetails(viewport: WallRenderViewport | undefined, approved: Set<THREE.Material>): Set<WallMesh> | undefined {
     if (!viewport || !this.details.length || !(viewport.viewportHeight > 0) || !Number.isFinite(viewport.viewportHeight)) return
     const { camera, viewportHeight } = viewport
     camera.updateWorldMatrix(true, false)
@@ -522,7 +545,7 @@ export class WallRenderBatches {
       const projected = worldHeight * pixelsPerMeter / distance
       const threshold = detail.hidden ? showDetailPixels : hideDetailPixels
       detail.hidden = projected < threshold && source.userData.wallDetailLod === true && !source.castShadow
-        && matchesPart(part) && part.materials.every(opaqueWallMaterial)
+        && matchesPart(part) && opaqueFinishes(part.materials, approved)
       if (detail.hidden) {
         distant ??= new Set()
         distant.add(source)
@@ -531,9 +554,9 @@ export class WallRenderBatches {
     return distant
   }
 
-  private prepareInstances(batch: InstanceBatch): boolean {
+  private prepareInstances(batch: InstanceBatch, approved: Set<THREE.Material>): boolean {
     const { proxy, members } = batch
-    if (!proxy.material.every(opaqueWallMaterial)) return false
+    if (!opaqueFinishes(proxy.material, approved)) return false
     let changed = false
     let valid = true
     for (let index = 0; index < members.length; index++) {
@@ -552,9 +575,9 @@ export class WallRenderBatches {
     return valid
   }
 
-  private matches({ wall, proxy, parts, localTransforms }: Batch, checkMaterials = true, includeHiddenRoof = false): boolean {
-    if (!visibleWall(wall, includeHiddenRoof) || (checkMaterials && !proxy.material.every(opaqueWallMaterial))) return false
-    for (const [node, { parent, matrix }] of localTransforms) {
+  private matches({ wall, proxy, parts, localTransforms }: Batch, checkMaterials = true, includeHiddenRoof = false, approved?: Set<THREE.Material>): boolean {
+    if (!visibleWall(wall, includeHiddenRoof) || (checkMaterials && !opaqueFinishes(proxy.material, approved))) return false
+    for (const { node, parent, matrix } of localTransforms) {
       if (node.parent !== parent || !node.visible || node.renderOrder !== 0 || !node.matrix.equals(matrix)) return false
     }
     for (const part of parts) {

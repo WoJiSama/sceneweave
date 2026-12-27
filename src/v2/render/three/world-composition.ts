@@ -42,7 +42,8 @@ function layerObjects(layer: ResidentFloor) {
 export class WorldComposition {
   readonly group = new THREE.Group()
   readonly tracker = new ResourceTracker()
-  readonly bounds = new THREE.Box3()
+  private readonly siblingBounds = new THREE.Box3()
+  private boundsDirty = false
   readonly architectures: ArchitectureScene[] = []
   readonly terrains: TerrainScene[] = []
   readonly surfaces: MountedSurfaces[] = []
@@ -67,10 +68,24 @@ export class WorldComposition {
     this.group.visible = false
   }
 
+  // A floor activation only changes which layer owns the editor. The full
+  // world's extent is unchanged. Resolve the new sibling-only extent lazily
+  // if an edit actually needs to refit the active layer against it.
+  get bounds(): THREE.Box3 {
+    if (this.boundsDirty) {
+      this.siblingBounds.makeEmpty()
+      for (const { view, group, surfaces, staticBounds } of this.layers) {
+        this.siblingBounds.union(playableBounds(view, group, surfaces.terrain, staticBounds))
+      }
+      this.boundsDirty = false
+    }
+    return this.siblingBounds
+  }
+
   *build(views: readonly WorldViewV2[], pack: ThreeThemePack, quality: ThreeQuality, mode: SurfaceTextureMode,
     lamps?: LampShadows, packs?: ReadonlyMap<string, ThreeThemePack>, staticExport = false,
     rasters?: ReadonlyMap<string, MountedSurfaces['terrain']['naturalPixels']>,
-    queuePrograms?: (samples: THREE.Group) => void): BuildSteps<void> {
+    queuePrograms?: (samples: THREE.Group) => void, queueRockMaps?: (tracker: ResourceTracker) => void): BuildSteps<void> {
     if (this.started || this.retired) throw new Error('整景楼层需要新的装载容器。')
     this.started = true
     let complete = false
@@ -86,7 +101,7 @@ export class WorldComposition {
         this.defaults ??= resolveVisuals(view.environment)
         const floor = yield* mountFloor(view, pack, quality, mode, this.lights, {
           lampShadows: lamps, packs, staticExport, interactive: !staticExport, sharedMasks: true, previous: rasters?.get(view.floor.id),
-          queuePrograms,
+          queuePrograms, queueRockMaps,
         })
         this.layers.push(floor)
         this.park(floor)
@@ -119,15 +134,14 @@ export class WorldComposition {
   }
 
   private reindex() {
-    this.bounds.makeEmpty()
+    this.boundsDirty = true
     this.architectures.length = this.terrains.length = this.surfaces.length = this.propCount = 0
     this.labelFloors = this.layers.map(layer => {
-      const { view, surfaces, props, group, staticBounds } = layer
+      const { view, surfaces, props } = layer
       this.propCount += props.size
       this.architectures.push(surfaces.architecture)
       this.terrains.push(surfaces.terrain)
       this.surfaces.push(surfaces)
-      this.bounds.union(playableBounds(view, group, surfaces.terrain, staticBounds))
       return { view, architecture: surfaces.architecture, terrainProvider: surfaces.terrainProvider }
     })
     this.canopyFloors = this.layers.map(({ view, props, batches }) => ({ view, props, batches }))
@@ -161,6 +175,10 @@ export class WorldComposition {
   *resourceTrackers(): Iterable<ResourceTracker> {
     yield this.tracker
     for (const { tracker, surfaces } of this.layers) yield* [tracker, surfaces.tracker, surfaces.structureTracker]
+  }
+
+  get hasReplacements() {
+    return this.layers.some(layer => layer.replacedProps.length > 0)
   }
 
   stats() {
@@ -216,7 +234,10 @@ export class WorldComposition {
     const rate = visuals.motion.props / 100
     for (const layer of this.layers) {
       const { trees, props, surfaces: { terrain, architecture, tracker, structureTracker } } = layer
-      if (layer.replacedProps.length) this.revision++
+      if (layer.replacedProps.length) {
+        this.boundsDirty = true
+        this.revision++
+      }
       layer.treeShadow.update(visuals.light.canopy, this.sun, wind, sway, effect.elapsed, atlas, view.enclosures,
         view.environment.globalWaterLevelMm)
       setSurfaceDetailFrame(layer.tracker, effect, visuals.surface)
@@ -269,6 +290,7 @@ export class WorldComposition {
     this.labelFloors = []
     this.canopyFloors = []
     this.layers.length = this.architectures.length = this.terrains.length = this.surfaces.length = 0
+    this.siblingBounds.makeEmpty()
     this.lights.length = this.propCount = 0
     this.group.clear()
     if (retire) retire(this.tracker)

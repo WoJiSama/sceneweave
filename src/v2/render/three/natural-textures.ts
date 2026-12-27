@@ -1,7 +1,7 @@
 import * as THREE from 'three'
 import { NATURAL_BIOMES } from '@sceneweave/core'
 import type { BoundsMm, WorldViewV2 } from '@sceneweave/core'
-import { createNaturalField, hasRockMassHosts, naturalChanges, type NaturalField, type TerrainBoundsM } from '@sceneweave/terrain'
+import { createGroundTransfer, createNaturalField, hasRockMassHosts, naturalChanges, type NaturalField, type TerrainBoundsM } from '@sceneweave/terrain'
 import { detailSize, lendDetailSamples, sampleDetails, samplePixels, sampleSize, type NaturalPixels, type Channels, type DetailSamples } from './natural-samples.js'
 import type { BuildSteps } from './build-steps.js'
 
@@ -45,9 +45,9 @@ export function startGroundRasters(views: readonly WorldViewV2[]) {
     if (cursor === jobs.length) return
     const { pixels: { view }, bounds } = jobs[cursor]
     deadline = performance.now() + 1500
-    // Never clone embedded media or extension data into a sampling job.
-    worker!.postMessage({ view: { ...view, assets: {}, notes: [], lights: [], extensions: undefined }, bounds, detail: !!detail && !cursor,
-      extra: cursor === jobs.length - 1 ? extra : undefined })
+    const { pack, runs, buffers } = createGroundTransfer()
+    worker!.postMessage({ view: pack(view), runs, bounds, detail: !!detail && !cursor,
+      extra: cursor === jobs.length - 1 ? extra : undefined }, buffers)
   }
   function write(data: GroundSamples) {
     const target = jobs[cursor].pixels

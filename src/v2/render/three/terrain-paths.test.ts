@@ -11,7 +11,8 @@ import { resolvePickHits3D, SceneweaveThreeEngine } from './engine.js'
 import { pickPropPlacement3D } from './placement.js'
 import { buildPropNode } from './prop-adapter.js'
 import { ResourceTracker } from './resource-tracker.js'
-import { buildTerrain } from './terrain.js'
+import { buildTerrain, type TerrainMeshCache } from './terrain.js'
+import { FluidMeshCache } from './fluid-mesh-cache.js'
 import { surfaceVisuals } from './surface-visuals.js'
 import type { ThreeThemePack } from './architecture.js'
 
@@ -269,6 +270,53 @@ it('batches only like parts of each spatial viewport path, preserving detail, co
 })
 
 describe('3D road ends', () => {
+  it('rechecks drawn support planes before reusing road and verge cuts on a sculpted map', () => {
+    const doc = createBlankWorld({ widthMm: 12000, heightMm: 12000 })
+    const floor = doc.floors[0]
+    doc.paths = [path('r', points([[1400, 3600], [7280, 5580], [9880, 5190]]), { floorId: floor.id })]
+    const field = floor.heightfield = createEmptyHeightfield(floor.boundsMm)
+    const write = (rise: number, corner = 300) => {
+      field.rleMm = encodeHeightfieldRle(Array.from({ length: field.cols * field.rows }, (_, i) =>
+        i === 0 ? corner : 23 * (i % field.cols) + 30 * Math.floor(i / field.cols) + rise))
+    }
+    write(0, 0)
+    let audience: WorldViewV2['audience'] = 'gm'
+    const cache: TerrainMeshCache = { fluid: new FluidMeshCache() }
+    function build(meshes?: TerrainMeshCache) {
+      const tracker = new ResourceTracker()
+      try {
+        const { group } = buildTerrain(filterWorldForAudience(doc, audience), pack, tracker, 'blend-2d', true, undefined, 'balanced', meshes)
+        return meshesNamed(group, 'road-ribbon', 'road-soft-edges').map(({ geometry }) =>
+          [geometry.attributes.position, geometry.attributes.normal, geometry.attributes.uv, geometry.index!].map(a => a.array))
+      } finally { tracker.disposeAll() }
+    }
+    const check = () => {
+      const data = build(cache)
+      expect(data).toEqual(build())
+      return data
+    }
+    const first = check()
+    expect(cache.roads?.ribbons.size).toBe(2)
+    const stored = Array.from(cache.roads!.ribbons.values())
+    for (const road of first) for (const values of road) values[0] = 777
+    write(0)
+    const far = check()
+    for (const [i, item] of [...cache.roads!.ribbons.values()].entries()) expect(item).toBe(stored[i])
+    write(300)
+    const raised = check()
+    expect(raised[0][0]).not.toEqual(far[0][0])
+    for (const item of cache.roads!.ribbons.values()) expect(stored.includes(item)).toBe(false)
+    doc.paths[0].widthMm += 210
+    check()
+    audience = 'player'
+    const before = [...cache.roads!.ribbons.values()]
+    check()
+    for (const item of cache.roads!.ribbons.values()) expect(before.includes(item)).toBe(false)
+    doc.paths[0].centerlineMm[0].x = -700
+    check()
+    expect(cache.roads?.ribbons.size).toBe(0)
+  })
+
   it.each([false, true])('keeps a round material cap above the drawn ground (heightfield %s)', heightfield => {
     const blank = fixtureView([path('road', points([[4200, 5200], [2200, 5200]]))])
     const tracker = new ResourceTracker()

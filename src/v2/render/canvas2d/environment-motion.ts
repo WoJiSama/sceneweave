@@ -2,15 +2,16 @@ import type { BoundsMm, EnvironmentStrokeV2, EnvironmentV2, PointMm, PropV2, Ter
 import { CARTOGRAPHY_STYLES, cartographyHash, pointInPolygonMm, pointInResolvedMask, resolveCartographyStyleId, resolveVisuals, sameJsonValue } from '@sceneweave/core'
 import { grassPhase, groundWind, isWindTree, treeBend, type LocalEnvironment } from '@sceneweave/terrain'
 import { getBuildingDetails2D } from './building-appearance.js'
-import { waterPainter } from './fluid-paint.js'
+import type { WaterPainter } from './fluid-paint.js'
 import type { grassPainter } from './grass-paint.js'
 import { PlanGround2D } from './plan-ground.js'
 import type { PlacementFrame2D } from './stage-motion.js'
+import { PlanSurfaceCache2D } from './natural-paint.js'
 
 type Context = CanvasRenderingContext2D
 type EnvironmentTime = { grass: number; water: number }
-type Painter = (grass: number, water: number) => void
-type PaintProp = (prop: PropV2, dx?: number, dy?: number) => void
+type Painter = (grass: number, water: number, target: Context) => void
+type PaintProp = (prop: PropV2, dx?: number, dy?: number, target?: Context) => void
 export type CrownMotion = (time: number) => { x: number; y: number }
 interface TreeLayer {
   crowns: Map<PropV2, CrownMotion>
@@ -190,7 +191,8 @@ class StaticLayer {
     for (const _step of this.steps(ctx, inputs, paint, board)) { /* synchronous layer */ }
   }
 
-  *steps(ctx: Context, inputs: unknown[], paint: (target: Context) => Generator<void> | void, board?: BoundsMm) {
+  *steps(ctx: Context, inputs: unknown[], paint: (target: Context) => Generator<void> | void, board?: BoundsMm,
+    defer?: (work: Generator<void>) => void) {
     let { width, height } = ctx.canvas
     const { a, b, c, d, e: x, f: y } = ctx.getTransform()
     let e = x, f = y
@@ -210,23 +212,31 @@ class StaticLayer {
     }
     const key = [width, height, a, b, c, d, e, f, ctx.globalCompositeOperation, ...inputs]
     if (!this.image || !sameJsonValue(this.inputs, key)) {
-      this.inputs = undefined
-      const next = this.image = buffer(ctx, this.image, width, height, this.cpu)
-      next.clearRect(0, 0, width, height)
-      next.save()
-      try {
-        next.setTransform(a, b, c, d, e, f)
-        next.globalCompositeOperation = ctx.globalCompositeOperation
-        next.imageSmoothingQuality = ctx.imageSmoothingQuality
-        next.lineJoin = ctx.lineJoin
-        const drawing = paint(next)
-        if (drawing) yield* drawing
-        this.inputs = key
-      } finally { next.restore() }
+      // Record the transform and style before the foreground moves on.
+      // Publish a deferred layer only when all of its contour paths exist.
+      const { globalCompositeOperation, imageSmoothingQuality, lineJoin } = ctx
+      function* build(layer: StaticLayer) {
+        const next = buffer(ctx, defer ? undefined : layer.image, width, height, layer.cpu)
+        if (!defer) layer.inputs = undefined
+        next.clearRect(0, 0, width, height)
+        next.save()
+        try {
+          next.setTransform(a, b, c, d, e, f)
+          next.globalCompositeOperation = globalCompositeOperation
+          next.imageSmoothingQuality = imageSmoothingQuality
+          next.lineJoin = lineJoin
+          const drawing = paint(next)
+          if (drawing) yield* drawing
+          layer.image = next
+          layer.inputs = key
+        } finally { next.restore() }
+      }
+      if (defer) return defer(build(this))
+      yield* build(this)
     }
     ctx.save()
     ctx.resetTransform()
-    ctx.drawImage(this.image.canvas, x - e, y - f)
+    ctx.drawImage(this.image!.canvas, x - e, y - f)
     ctx.restore()
   }
 
@@ -238,6 +248,7 @@ class StaticLayer {
 /** Retain only expensive static drawings across a short trip to the sand
  * table. No editor callbacks, gesture state or animation frames are kept. */
 export class PlanLayerCache2D {
+  readonly surface = new PlanSurfaceCache2D()
   readonly relief = new StaticLayer()
   readonly props = new StaticLayer()
   readonly shadows = new StaticLayer()
@@ -247,6 +258,7 @@ export class PlanLayerCache2D {
   readonly walls = new StaticLayer(true)
 
   clear() {
+    this.surface.clear()
     this.relief.clear()
     this.props.clear()
     this.shadows.clear()
@@ -272,6 +284,7 @@ export class EnvironmentMotion2D {
   private paint?: () => void
   private frame?: number
   private groundFrame?: number
+  private fillGround?: () => void
   private readonly pending: Generator<void>[] = []
   readonly deferGround?: (tiles: Generator<void>) => void
   private last = 0
@@ -279,31 +292,45 @@ export class EnvironmentMotion2D {
   private time = { grass: 0, water: 0 }
 
   readonly ground = new PlanGround2D()
-  get refining() { return this.pending.length !== 0 || this.ground.pending }
+  get fillingGround() { return this.pending.length !== 0 }
+  get refining() { return this.fillingGround || this.ground.pending }
 
   constructor(private readonly host: Window, invalidate?: () => void, readonly cache = new PlanLayerCache2D()) {
     if (invalidate) this.deferGround = tiles => {
       this.pending.push(tiles)
-      if (this.groundFrame !== undefined) return
+      if (this.fillGround) return
+      const scheduler = (host as Window & { scheduler?: {
+        postTask(callback: () => void, options: { priority: 'background' }): Promise<void>
+      } }).scheduler
+      // Fill the gaps between input and paint tasks. Tying each batch to a
+      // display refresh both wastes idle time and competes with the next paint.
+      const schedule = () => {
+        if (scheduler?.postTask) void scheduler.postTask(fill, { priority: 'background' })
+        else this.groundFrame = host.requestAnimationFrame(fill)
+      }
       const fill = () => {
-        const deadline = host.performance.now() + 8
+        if (this.fillGround !== fill) return
+        const deadline = host.performance.now() + 4
         do {
           if (this.pending[0].next().done) this.pending.shift()
           if (!this.pending.length) {
+            this.fillGround = undefined
             this.groundFrame = undefined
             invalidate()
             return
           }
         } while (host.performance.now() < deadline)
-        this.groundFrame = host.requestAnimationFrame(fill)
+        schedule()
       }
-      this.groundFrame = host.requestAnimationFrame(fill)
+      this.fillGround = fill
+      schedule()
     }
   }
 
   cancel(release = false) {
     if (this.groundFrame !== undefined) this.host.cancelAnimationFrame(this.groundFrame)
     this.groundFrame = undefined
+    this.fillGround = undefined
     this.pending.length = 0
     if (this.frame !== undefined) this.host.cancelAnimationFrame(this.frame)
     this.frame = undefined
@@ -325,10 +352,9 @@ export class EnvironmentMotion2D {
     if (!this.waterPaused) this.time.water = synced?.water ?? this.time.water + dt
   }
 
-  prepare(ctx: Context, view: WorldViewV2, visible: BoundsMm, pixel: number, areas: TerrainAreaV2[],
+  prepare(ctx: Context, view: WorldViewV2, visible: BoundsMm, pixel: number, water: WaterPainter | undefined,
     grass: ReturnType<typeof grassPainter> | undefined, interactive: boolean, props: readonly PropV2[],
     settings: ReturnType<typeof resolveVisuals>, local?: LocalEnvironment): TreeLayer | undefined {
-    const water = waterPainter(view, areas, visible, pixel, local)
     const sway = settings.wind.strength && settings.wind.sway / 100
     if (!grass && !water && !sway && !settings.air.clouds) return
     const nature = view.floor.nature
@@ -336,12 +362,12 @@ export class EnvironmentMotion2D {
     const wind = groundWind(blades, settings.wind)
     const speed = settings.motion.water / 100
     this.advance(this.host.performance.now())
-    const playing = !interactive && this.enabled && !this.host.document.hidden
+    const playing = !interactive && this.enabled && !this.host.document?.hidden
     if (grass || water) {
       const moving = (grass && blades?.windStrength && settings.wind.strength) || (water && speed && !this.waterPaused)
-      this.layer(ctx, view.boundsMm, playing && !!moving, (t, f) => {
-        grass?.(ctx, wind, t)
-        water?.(ctx, f * speed, wind)
+      this.layer(ctx, view.boundsMm, playing && !!moving, (t, f, target) => {
+        grass?.(target, wind, t)
+        water?.(target, f * speed, wind)
       })
     }
     if (!sway) return
@@ -379,11 +405,11 @@ export class EnvironmentMotion2D {
     if (first < 0) return
     const paint = (draw: PaintProp) => {
       for (let i = 0; i < first; i++) draw(props[i])
-      this.layer(ctx, view.boundsMm, playing, t => {
+      this.layer(ctx, view.boundsMm, playing, (t, _, target) => {
         for (let i = first; i <= last; i++) {
           const prop = props[i]
           const offset = crowns.get(prop)?.(t)
-          draw(prop, offset?.x, offset?.y)
+          draw(prop, offset?.x, offset?.y, target)
         }
       })
       for (let i = last + 1; i < props.length; i++) draw(props[i])
@@ -391,8 +417,8 @@ export class EnvironmentMotion2D {
     return { crowns, paint }
   }
 
-  daylight(ctx: Context, bounds: BoundsMm, interactive: boolean, light: { moving: boolean; draw: (t: number) => void }) {
-    this.layer(ctx, bounds, !interactive && this.enabled && light.moving && !this.host.document?.hidden, light.draw)
+  daylight(ctx: Context, bounds: BoundsMm, interactive: boolean, light: { moving: boolean; draw: (t: number, target: Context) => void }) {
+    this.layer(ctx, bounds, !interactive && this.enabled && light.moving && !this.host.document?.hidden, (t, _, target) => light.draw(t, target))
   }
 
   smoke(ctx: Context, view: WorldViewV2, visible: BoundsMm, pixel: number, interactive: boolean,
@@ -410,8 +436,8 @@ export class EnvironmentMotion2D {
       paintSmokeEmitters(ctx, emitters, view, pixel, time, wind)
       return emitters.length
     }
-    this.layer(ctx, view.boundsMm, true, t => {
-      paintSmokeEmitters(ctx, emitters, view, pixel, t, wind)
+    this.layer(ctx, view.boundsMm, true, (t, _, target) => {
+      paintSmokeEmitters(target, emitters, view, pixel, t, wind)
     })
     return emitters.length
   }
@@ -426,35 +452,40 @@ export class EnvironmentMotion2D {
 
   private layer(ctx: Context, bounds: BoundsMm, moving: boolean, draw: Painter) {
     if (!moving) {
-      draw(this.time.grass, this.time.water)
+      draw(this.time.grass, this.time.water, ctx)
       return
     }
     const transform = ctx.getTransform()
     const { x, y, width, height } = bounds
     const below = this.capture(ctx)
     ctx.clearRect(x, y, width, height)
-    this.layers.push((t, f) => {
-      ctx.drawImage(below, 0, 0)
-      ctx.save()
-      ctx.setTransform(transform)
-      ctx.lineJoin = 'round'
-      ctx.imageSmoothingQuality = 'high'
-      ctx.beginPath()
-      ctx.rect(x, y, width, height)
-      ctx.clip()
-      draw(t, f)
-      ctx.restore()
+    this.layers.push((t, f, target) => {
+      target.drawImage(below, 0, 0)
+      target.save()
+      target.setTransform(transform)
+      target.lineJoin = 'round'
+      target.imageSmoothingQuality = 'high'
+      target.beginPath()
+      target.rect(x, y, width, height)
+      target.clip()
+      draw(t, f, target)
+      target.restore()
     })
   }
 
-  finish(ctx: Context) {
-    if (!this.layers.length) return
-    const foreground = this.capture(ctx)
-    this.buffers.length = this.layers.length + 1
+  finish(ctx: Context, sheet?: HTMLCanvasElement) {
+    // A staged drawing already owns an immutable foreground, including the
+    // final privacy mask. Compose straight onto the editor on every frame.
+    if (!this.layers.length) {
+      if (sheet) ctx.drawImage(sheet, 0, 0)
+      return
+    }
+    const foreground = sheet ?? this.capture(ctx)
+    this.buffers.length = this.layers.length + (sheet ? 0 : 1)
     this.paint = () => {
       ctx.save()
       ctx.resetTransform()
-      for (const layer of this.layers) layer(this.time.grass, this.time.water)
+      for (const layer of this.layers) layer(this.time.grass, this.time.water, ctx)
       ctx.drawImage(foreground, 0, 0)
       ctx.restore()
     }

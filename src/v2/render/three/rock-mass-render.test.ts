@@ -5,12 +5,14 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createBlankWorld, filterSceneForAudience, filterWorldForAudience, parseWorldBlueprint,
   type Audience, type PointMm, type WorldViewV2 } from '@sceneweave/core'
 import { createFantasyMedievalPack } from '@sceneweave/pack-fantasy-medieval'
-import { A4_PORTAL_USERDATA_KEY, compileRockMassPlan, extractExcavationApertures, geologyForView,
+import { A4_PORTAL_USERDATA_KEY, bakeSkyVisibility, compileRockMassPlan, extractExcavationApertures, geologyForView,
   planEdgeEcology, prepareSpatialScene, type EdgeEcologyPlanV3, type EdgeRunoffV3,
   type RockMassInstanceV3 } from '@sceneweave/terrain'
 import { resolvePickHits3D, SceneweaveThreeEngine } from './engine.js'
 import * as archetypes from './rock-archetypes.js'
-import { bindRockMassScene, mountRockMasses, mountTerrainRocks } from './rock-mass-render.js'
+import { bindRockMassScene, mountRockMasses, mountTerrainRocks, mountTerrainRocksSteps, rockPlanForView } from './rock-mass-render.js'
+import { prepareRockBakes, startRockBakes, type RockBakeRequest, type RockBakeResponse } from './rock-bake.js'
+import { finishBuild } from './build-steps.js'
 import { rockContactAtlas } from './rock-contact-atlas.js'
 import { getRockEcologyRunoffs, rockEcologyUniforms } from './rock-ecology.js'
 import { rockFinish } from './rock-finish.js'
@@ -196,6 +198,91 @@ describe('mounted rock ecology', () => {
 })
 
 describe('instanced rock masses', () => {
+  it('sends only mounted triangles and quality for a dense landscape without rock contacts', () => {
+    const scene = publishedScene('atlantis', 'gm')
+    const view = scene.floors[0], group = new THREE.Group(), tracker = new ResourceTracker()
+    const calls: string[] = []
+    const ground = tracker.trackGeometry(new THREE.BoxGeometry())
+    let expected!: Uint8Array
+    vi.stubGlobal('Worker', class {
+      onmessage!: (event: { data: RockBakeResponse }) => void
+      terminate() {}
+      postMessage(task: RockBakeRequest, transfer: Transferable[]) {
+        calls.push(task.kind)
+        if (task.kind !== 'sky') return
+        const input = structuredClone(task.input, { transfer })
+        if (task.quality === 'high' && !('scene' in task) && !task.input.positionsMm.length) calls.push('transferred')
+        const result = bakeSkyVisibility(input, { quality: task.quality })
+        expected = result.visibility
+        this.onmessage({ data: { kind: 'sky', id: task.id, result } })
+      }
+    })
+    expect(startRockBakes(scene, 'high')).toBeUndefined()
+    const release = startRockBakes(scene, 'high', undefined, true)
+    try {
+      const prepare = prepareRockBakes(scene, 'high', false)
+      while (!prepare.next().done) { /* no rock plan required */ }
+      const build = mountTerrainRocksSteps(group, view, scene, vi.fn(), tracker, 'high', 'pure-3d',
+        { geology: geologyForView(view), skySurfaces: [ground] })
+      for (let next = build.next(); !next.done; next = build.next()) expect(next.value).toBeUndefined()
+      expect(calls).toEqual(['sky', 'transferred'])
+      expect(ground.getAttribute(A4_SKY_VIS_ATTR).array).toEqual(expected)
+    } finally { release?.(); tracker.disposeAll() }
+  })
+
+  it.each(['worker', 'flush'])('builds rock batches during the sky transfer and rejoins their exact lighting on %s', mode => {
+    const scene = prepareSpatialScene(filterSceneForAudience(slopeWorld(), 'gm'))
+    const view = scene.floors[0], group = new THREE.Group(), tracker = new ResourceTracker()
+    const rock = instance(view)
+    const plan = { audience: view.audience, floorId: view.floor.id, instances: [rock], protections: [], rejectedCount: 0 }
+    const ground = tracker.trackGeometry(new THREE.BoxGeometry())
+    const material = tracker.trackMaterial(new THREE.MeshStandardMaterial())
+    const calls: string[] = []
+    let sky!: Extract<RockBakeResponse, { kind: 'sky' }>
+    let reply!: (message: RockBakeResponse) => void
+    vi.stubGlobal('Worker', class {
+      onmessage!: (event: { data: RockBakeResponse }) => void
+      terminate() {}
+      postMessage(task: RockBakeRequest, transfer: Transferable[]) {
+        calls.push(task.kind)
+        reply = data => this.onmessage({ data })
+        if (task.kind === 'prepare') {
+          reply({ kind: 'plans', exact: true, plans: [plan] })
+          reply({ kind: 'contacts', floorId: view.floor.id, field: null })
+        } else if (task.kind === 'sky') {
+          const input = structuredClone(task.input, { transfer })
+          sky = { kind: 'sky', id: task.id, result: bakeSkyVisibility(input, { quality: 'balanced' }) }
+          calls.push(task.input.positionsMm.length ? 'copied' : 'transferred')
+        } else if (task.kind === 'ecology') {
+          reply({ kind: 'ecology', id: task.id, plan: { sourceId: view.sourceId, floorId: view.floor.id,
+            audience: view.audience, pockets: [], cascades: [], runoffs: [], needsBotanicalAtlas: false,
+            signature: 'test', rejectedCount: 0 } })
+        }
+      }
+    })
+    const release = startRockBakes(scene, 'balanced')
+    try {
+      const prepare = prepareRockBakes(scene, 'balanced')
+      while (!prepare.next().done) { /* no frame wait for the staged plan */ }
+      expect(rockPlanForView(view, scene)).toBe(plan)
+      const build = mountTerrainRocksSteps(group, view, scene, vi.fn(), tracker, 'balanced', 'pure-3d', {
+        geology: geologyForView(view), plan, skySurfaces: [ground], resolveMaterial: () => ({ material, repeat: [1, 1] }),
+      })
+      let step = build.next()
+      while (!step.done && step.value !== 'frame') step = build.next()
+      expect(calls).toEqual(['prepare', 'sky', 'transferred', 'ecology'])
+      const mesh = group.getObjectByName(rock.archetype) as THREE.InstancedMesh
+      expect(mesh.geometry.getAttribute(A4_INSTANCE_SKY_VIS_ATTR)).toBeUndefined()
+      if (mode === 'worker') reply(sky)
+      else build.next(true)
+      finishBuild(build)
+      const lighting = sky.result.visibility
+      expect(ground.getAttribute(A4_SKY_VIS_ATTR).array).toEqual(lighting.slice(0, -1))
+      expect(mesh.geometry.getAttribute(A4_INSTANCE_SKY_VIS_ATTR).array).toEqual(lighting.slice(-1))
+      expect(group.userData.swSkyVisStats.receiverCount).toBe(lighting.length)
+    } finally { release?.(); tracker.disposeAll() }
+  })
+
   it('shades exposed instance faces independently and excludes their own structural boxes', () => {
     const view = filterWorldForAudience(createBlankWorld({ widthMm: 24000, heightMm: 18000 }), 'player')
     const pack = createFantasyMedievalPack(), tracker = new ResourceTracker(), group = new THREE.Group()

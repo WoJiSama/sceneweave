@@ -4,7 +4,7 @@ import type {
   ArtStyle2D, BoundsMm, CartographyStyleId, DecalKind, DecalV2, DerivedJunctionV2, DetailMode2D, EmbeddedAssetV2, Id, MapLetteringStyle, MaterialCategory, NaturalSurfaceStrokeV2, OpeningV2, PathSectionMm, PathV2, PointMm,
   PropCategory, PropGlowV2, PropV2, ResolvedMaskPolygonV2, SurfaceAssetRefV2, SurfaceTones, TacticalGridV2, TerrainAreaV2, TerrainHeightfieldV2, WallV2, WorldViewV2,
 } from '@sceneweave/core'
-import { bindGeologyToView, geologyForView, groundWind, localEnvironment, daylightTime, lightReach, windowLights, decodeHeightfieldRle, hasNonZeroHeightfield, isWindTree, mapLight, projectRoadEndsMm, roadLandingsMm, sampleHeightfieldNormal, terrainAreaOrder, townPavingMm,
+import { bindGeologyToView, geologyForView, groundWind, planPatchOutlines, localEnvironment, daylightTime, lightReach, windowLights, decodeHeightfieldRle, hasNonZeroHeightfield, isWindTree, mapLight, projectRoadEndsMm, roadLandingsMm, terrainAreaOrder, townPavingMm,
   usesNaturalSurfaceColor, inspectTerrain, terrainBandRaster, terrainColor, terrainRange, type TerrainAnalysis, type TerrainSculptConfig } from '@sceneweave/terrain'
 import { paintEnvironment, planEnvironment } from './environment-paint.js'
 import { drawMapLabels } from './map-labels.js'
@@ -22,9 +22,10 @@ import { spriteBatch } from './sprite-batch.js'
 import { grassPainter, type GrassTuft } from './grass-paint.js'
 import { drawChimneySmoke2D, type EnvironmentMotion2D } from './environment-motion.js'
 import { drawOnionSkin2D, type OnionSkinConfig2D } from './onion-skin2d.js'
-import { canvasFluidField, paintFluid } from './fluid-paint.js'
+import { canvasFluidField, paintFluid, prepareWaterPainter } from './fluid-paint.js'
 import { drawWaterRelations2D, traceWaterFragment } from './water-relations-paint.js'
 import { drawNaturalGround2D, paintRainFilm } from './natural-paint.js'
+import { prewarmPlanSamples } from './plan-ground.js'
 import { drawModuleSymbol, hasModuleSymbol, type ModuleAppearance } from './prop-relations-paint.js'
 import type { HitResult2D } from './editor2d.js'
 import type { SnapGuide2D } from './snap2d.js'
@@ -281,12 +282,13 @@ function resolvePackSurfaceUrl(ref: Extract<SurfaceAssetRefV2, { source: 'pack' 
   return `${base}assets/packs/${ref.packId}/textures/surfaces/${ref.surfaceKey}-color.webp`
 }
 
-export function createTextureCache2D(onImageLoaded?: () => void): TextureCache2D & { clear(): void } {
+export function createTextureCache2D(onImageSettled?: () => void): TextureCache2D & { clear(): void; readonly pending: boolean } {
   type Entry = { url: string; image?: HTMLImageElement; ready: Promise<void>; cancel: () => void; asset: WeakRef<EmbeddedAssetV2> }
   type UrlEntry = { image?: HTMLImageElement; failed?: boolean; cancel: () => void }
   let dormant = new WeakMap<EmbeddedAssetV2, { url: string; image?: WeakRef<HTMLImageElement> }>()
   let images = new WeakMap<EmbeddedAssetV2, Entry>()
   const urlEntries = new Map<string, UrlEntry>()
+  let loadingUrls = 0
   const retained = new Set<Entry>()
   const loading = new Set<Entry>()
   // Keep recently used editor images strongly reachable. Export uses a short-lived cache for the whole output.
@@ -298,10 +300,12 @@ export function createTextureCache2D(onImageLoaded?: () => void): TextureCache2D
     if (cached) return cached.failed ? undefined : cached.image
     const image = new Image()
     let active = true
+    loadingUrls++
     const entry: UrlEntry = {
       cancel() {
         if (!active) return
         active = false
+        loadingUrls--
         image.onload = null
         image.onerror = null
         image.removeAttribute?.('src')
@@ -310,9 +314,11 @@ export function createTextureCache2D(onImageLoaded?: () => void): TextureCache2D
     const fail = () => {
       if (!active) return
       active = false
+      loadingUrls--
       entry.failed = true
       image.onload = null
       image.onerror = null
+      onImageSettled?.()
     }
     image.onerror = fail
     image.onload = async () => {
@@ -326,10 +332,11 @@ export function createTextureCache2D(onImageLoaded?: () => void): TextureCache2D
       if (!active) return
       if (!image.naturalWidth || !image.naturalHeight) return fail()
       active = false
+      loadingUrls--
       entry.image = image
       image.onload = null
       image.onerror = null
-      onImageLoaded?.()
+      onImageSettled?.()
     }
     urlEntries.set(url, entry)
     try {
@@ -373,6 +380,7 @@ export function createTextureCache2D(onImageLoaded?: () => void): TextureCache2D
       dormant.set(asset, { url })
       images.delete(asset)
       settle()
+      onImageSettled?.()
     }
     const entry: Entry = {
       url,
@@ -395,14 +403,14 @@ export function createTextureCache2D(onImageLoaded?: () => void): TextureCache2D
       if (!image.naturalWidth || !image.naturalHeight) return fail()
       entry.image = image
       settle()
-      if (onImageLoaded) {
+      if (onImageSettled) {
         retained.add(entry)
         trim()
-        onImageLoaded()
+        onImageSettled()
       }
     }
     images.set(asset, entry)
-    if (onImageLoaded) loading.add(entry)
+    loading.add(entry)
     image.src = url
     return entry
   }
@@ -421,6 +429,7 @@ export function createTextureCache2D(onImageLoaded?: () => void): TextureCache2D
   }
 
   return {
+    get pending() { return loading.size > 0 || loadingUrls > 0 },
     get: asset => load(asset)?.image,
     getUrl: loadUrl,
     async preload(assets) {
@@ -928,8 +937,6 @@ type ContourSegmentMm = { elevationMm: number; major: boolean; a: PointMm; b: Po
 type HeightfieldCells = { firstCol: number; endCol: number; firstRow: number; endRow: number }
 
 // Corners start at the upper left and run clockwise. Shared edges always interpolate in the same direction.
-const contourCorners = [[0, 0], [1, 0], [1, 1], [0, 1]] as const
-const contourEdges = [[0, 1], [1, 2], [3, 2], [0, 3]] as const
 const contourCases = [
   [], [0, 3], [0, 1], [1, 3], [1, 2], [], [0, 2], [2, 3],
   [2, 3], [0, 2], [], [1, 2], [1, 3], [0, 1], [0, 3], [],
@@ -937,13 +944,14 @@ const contourCases = [
 const saddleAroundRightAndLeft = [0, 1, 2, 3] as const
 const saddleAroundTopLeftAndBottomRight = [0, 3, 1, 2] as const
 
-function contourCrossing(edge: 0 | 1 | 2 | 3, corners: readonly number[], elevationMm: number,
-  x: number, y: number, size: number): PointMm {
-  const [from, to] = contourEdges[edge]
-  const [x0, y0] = contourCorners[from]
-  const [x1, y1] = contourCorners[to]
-  const t = (elevationMm - corners[from]) / (corners[to] - corners[from])
-  return { x: x + Math.round((x0 + (x1 - x0) * t) * size), y: y + Math.round((y0 + (y1 - y0) * t) * size) }
+function contourCrossing(edge: 0 | 1 | 2 | 3, nw: number, ne: number, se: number, sw: number,
+  elevationMm: number, x: number, y: number, size: number): PointMm {
+  switch (edge) {
+    case 0: return { x: x + Math.round((elevationMm - nw) / (ne - nw) * size), y }
+    case 1: return { x: x + size, y: y + Math.round((elevationMm - ne) / (se - ne) * size) }
+    case 2: return { x: x + Math.round((elevationMm - sw) / (se - sw) * size), y: y + size }
+    case 3: return { x, y: y + Math.round((elevationMm - nw) / (sw - nw) * size) }
+  }
 }
 
 function* marchContours(hf: TerrainHeightfieldV2, samples: Int32Array, stepMm: number,
@@ -956,7 +964,6 @@ function* marchContours(hf: TerrainHeightfieldV2, samples: Int32Array, stepMm: n
       const first = (Math.floor(Math.min(nw, ne, se, sw) / stepMm) + 1) * stepMm
       const last = Math.max(nw, ne, se, sw)
       if (first > last) continue
-      const corners = [nw, ne, se, sw]
       const x = originMm.x + col * size, y = originMm.y + row * size
       for (let elevationMm = first; elevationMm <= last; elevationMm += stepMm) {
         const major = elevationMm % INDEX_CONTOUR_STEP_MM === 0
@@ -970,8 +977,8 @@ function* marchContours(hf: TerrainHeightfieldV2, samples: Int32Array, stepMm: n
           edges = determinant >= 0 ? saddleAroundRightAndLeft : saddleAroundTopLeftAndBottomRight
         }
         for (let j = 0; j < edges.length; j += 2) {
-          const a = contourCrossing(edges[j], corners, elevationMm, x, y, size)
-          const b = contourCrossing(edges[j + 1], corners, elevationMm, x, y, size)
+          const a = contourCrossing(edges[j], nw, ne, se, sw, elevationMm, x, y, size)
+          const b = contourCrossing(edges[j + 1], nw, ne, se, sw, elevationMm, x, y, size)
           if (a.x !== b.x || a.y !== b.y) yield { elevationMm, major, a, b }
         }
       }
@@ -1049,9 +1056,15 @@ function* drawHeightfield(ctx: Context, hf: TerrainHeightfieldV2 | undefined, st
         ctx.fillRect(x, y, size, size)
         continue
       }
-      const normal = sampleHeightfieldNormal(hf, x + size / 2, y + size / 2, samples)
+      // The centre of this cell has a known bilinear weight of 1/2. Read
+      // its four vertices directly instead of locating them again in mm.
+      const i = row * cols + col
+      const a = samples[i], b = samples[i + 1], c = samples[i + cols], d = samples[i + cols + 1]
+      const dx = (b - a + d - c) / (2 * size), dz = (c - a + d - b) / (2 * size)
+      if (!dx && !dz) continue
+      const length = Math.hypot(dx, 1, dz)
       // Light from the upper left, with the illumination of level ground subtracted.
-      const light = (normal.y - normal.x - normal.z - 1) / Math.sqrt(3)
+      const light = (1 / length + dx / length + dz / length - 1) / Math.sqrt(3)
       if (Math.abs(light) < 0.02) continue
       ctx.fillStyle = light < 0 ? palette.ink : palette.paper
       ctx.globalAlpha = Math.min(0.15, 0.18 * Math.abs(light))
@@ -4014,22 +4027,31 @@ function drawWorldView(...args: Parameters<typeof drawWorldSteps>) {
   for (const _step of drawWorldSteps(...args)) { /* Synchronous interaction or export. */ }
 }
 
-/** The first drawing is isolated from the live canvas until masks and labels
- * are complete. Reuse its sampled tiles for the first animated repaint. */
+/** Isolate each staged drawing until masks and labels are complete. The
+ * foreground and moving layers can then be published in a single operation. */
 export function* drawOpeningPlan(ctx: Context, view: WorldViewV2, viewport: Viewport2D, options: Render2DOptions,
   textures: TextureCache2D, motion: EnvironmentMotion2D) {
+  // A single-floor project, audience switch or raised deck may have no
+  // speculative work. The fitted editor now knows its exact resolution.
+  if (view.floor.nature && !motion.cache.surface.ground && !options.tacticalContrast) {
+    const pixel = 1000 / viewport.zoomPxPerM
+    const visible = visibleBoardRect(view.boundsMm, viewport, pixel)
+    if (visible.width === view.boundsMm.width && visible.height === view.boundsMm.height) {
+      prewarmPlanSamples(ctx.canvas.ownerDocument, view, pixel)
+    }
+  }
   const sheet = ctx.canvas.ownerDocument.createElement('canvas')
   sheet.width = ctx.canvas.width
   sheet.height = ctx.canvas.height
   const target = sheet.getContext('2d')!
   target.scale(sheet.width / viewport.widthPx, sheet.height / viewport.heightPx)
-  yield* drawWorldSteps(target, view, viewport, options, textures, undefined, undefined, motion, true, undefined, ctx)
+  yield* drawWorldSteps(target, view, viewport, options, textures, undefined, undefined, motion, false, undefined, true)
   return sheet
 }
 
 function* drawWorldSteps(ctx: Context, source: WorldViewV2, viewport: Viewport2D,
   options: Render2DOptions, textureCache: TextureCache2D, prepared?: VisibleSurfaces, replacements?: PositionedReplacements,
-  motion?: EnvironmentMotion2D, interactive = false, cameraOwner?: Context, owner = cameraOwner): Generator<void> {
+  motion?: EnvironmentMotion2D, interactive = false, cameraOwner?: Context, opening = false): Generator<void> {
   const { centerMm, zoomPxPerM, widthPx, heightPx } = viewport
   if (![zoomPxPerM, widthPx, heightPx].every(value => Number.isFinite(value) && value > 0)) return
   const pixel = 1000 / zoomPxPerM
@@ -4121,7 +4143,7 @@ function* drawWorldSteps(ctx: Context, source: WorldViewV2, viewport: Viewport2D
     ctx.clip()
 
     const patchOutlines = view.floor.terrainDomain === 'patches' && !preview?.terrainDraft
-      ? geologyForView(source).patchOutlines(view.floor.id) : undefined
+      ? planPatchOutlines(source) : undefined
     function* drawRelief(target: Context, field: TerrainHeightfieldV2 | undefined, analysis: TerrainAnalysis | undefined) {
       if (!patchOutlines) {
         yield* drawHeightfield(target, field, style, visible, pixel, analysis)
@@ -4185,6 +4207,20 @@ function* drawWorldSteps(ctx: Context, source: WorldViewV2, viewport: Viewport2D
         ? planEnvironment(source, localEnvironment(paintView, view.audience === 'gm' ? motion?.draft : undefined)) : undefined
       const useNature = view.floor.nature && view.floor.nature.enabled !== false
       const paintNaturalGround = !!useNature
+      // Resolve visible banks and buildings while the worker samples the
+      // floor. Static and animated water share the exact same flow strokes.
+      // Compositing order, including the final privacy mask, is unchanged.
+      const environmentVisible = !tactical && style !== 'lineArt' && !traceOverlay && !options.showNaturalProtection && !transparent
+      const water = motion && environmentVisible
+        ? yield* prepareWaterPainter(paintView, terrain.filter(area => area.kind === 'water'), visible, pixel, local) : undefined
+      const buildingDetails = !tactical
+        ? rooms.flatMap(room => {
+          if (pixel > 85 && !options.showBuildingRoofs && room.purpose !== 'district-exterior') return []
+          const layout = getBuildingDetails2D(view, room, options.showBuildingRoofs)
+          return layout ? [{ room, layout }] : []
+        }) : []
+      const paving = townPavingMm(view)
+      yield
       let tufts: GrassTuft[] | undefined
       if (paintNaturalGround) {
         ctx.save()
@@ -4195,7 +4231,7 @@ function* drawWorldSteps(ctx: Context, source: WorldViewV2, viewport: Viewport2D
         const contactView = replacements?.props.size
           ? { ...view, props: view.props.map(prop => replacements.props.get(prop) ?? prop) } : view
         tufts = yield* drawNaturalGround2D(ctx, contactView, expansion ? visibleBoardRect(originalBounds, viewport, pixel) : visible, pixel,
-          view.audience === 'gm' && options.showNaturalProtection === true, motion?.coarseGround, motion?.deferGround, owner)
+          view.audience === 'gm' && options.showNaturalProtection === true, motion?.coarseGround, motion?.deferGround, motion?.cache.surface)
         const wet = settings.surface.wet
         if (wet && style !== 'lineArt' && !options.showNaturalProtection) {
           ctx.fillStyle = `rgba(10,33,41,${wet * 0.0028})`
@@ -4204,8 +4240,6 @@ function* drawWorldSteps(ctx: Context, source: WorldViewV2, viewport: Viewport2D
         ctx.restore()
         if (!transparent) ctx.strokeRect(x, y, width, height)
       }
-      const environmentVisible = !tactical && style !== 'lineArt' && !traceOverlay && !options.showNaturalProtection && !transparent
-      const paving = townPavingMm(view)
       const paintArea = (area: TerrainAreaV2) => {
         if (paving?.pieces.has(area)) return
         if (!paintNaturalGround || !usesNaturalSurfaceColor(area) || area.furrowAngleDeg !== undefined) {
@@ -4237,7 +4271,7 @@ function* drawWorldSteps(ctx: Context, source: WorldViewV2, viewport: Viewport2D
       let trees: ReturnType<EnvironmentMotion2D['prepare']>
       if (environmentVisible) {
         const grass = tufts?.length && !underlayImage ? grassPainter(tufts, view.floor.nature!.grass, style, pixel, local) : undefined
-        if (motion) trees = motion.prepare(ctx, paintView, visible, pixel, terrain.filter(area => area.kind === 'water'), grass, interactive, props, settings, local)
+        if (motion) trees = motion.prepare(ctx, paintView, visible, pixel, water, grass, interactive, props, settings, local)
         else grass?.(ctx, { x: 0, y: 0 }, 0)
       }
       if (illustrated && !transparent && !traceOverlay && !activeUnderlay) {
@@ -4248,7 +4282,13 @@ function* drawWorldSteps(ctx: Context, source: WorldViewV2, viewport: Viewport2D
       const analysis = view.audience === 'gm' ? options.terrainAnalysis : undefined
       const paintRelief = (target: Context) => drawRelief(target, field, analysis)
       if (motion && !preview?.terrainDraft && field && field.cols * field.rows >= 4096 && !cameraOwner) {
-        yield* motion.cache.relief.steps(ctx, [view.audience, field, style, visible, pixel, analysis, ...(patchOutlines ? [view.floor.terrainDomain, view.terrainAreas] : [])], paintRelief)
+        // The normal plan shades sloped cells even with contours switched
+        // off. Fill that layer beside pending tiles before their redraw.
+        // Active analysis and exports stay synchronous.
+        const defer = opening && motion.refining && (!analysis || analysis === 'off') && hasNonZeroHeightfield(field)
+          ? motion.deferGround : undefined
+        yield* motion.cache.relief.steps(ctx, [view.audience, field, style, visible, pixel, analysis,
+          ...(patchOutlines ? [view.floor.terrainDomain, view.terrainAreas] : [])], paintRelief, undefined, defer)
       } else yield* paintRelief(ctx)
       yield
       const ground = motion?.ground.forView(source)
@@ -4286,7 +4326,7 @@ function* drawWorldSteps(ctx: Context, source: WorldViewV2, viewport: Viewport2D
         }
       }
       if (environmentVisible) {
-        paintRainFilm(ctx, view, settings.surface.drying, sun, motion?.deferGround, owner)
+        paintRainFilm(ctx, view, settings.surface.drying, sun, motion?.deferGround, motion?.cache.surface)
         const daylight = daylightPainter(ctx, view, props, visible, settings, pixel, trees?.crowns, ground === null, options.detailMode)
         if (daylight && motion) motion.daylight(ctx, originalBounds, interactive, daylight)
         else daylight?.draw(0)
@@ -4332,12 +4372,6 @@ function* drawWorldSteps(ctx: Context, source: WorldViewV2, viewport: Viewport2D
         }
       }
 
-      const buildingDetails = !tactical
-        ? rooms.flatMap(room => {
-          if (pixel > 85 && !options.showBuildingRoofs && room.purpose !== 'district-exterior') return []
-          const layout = getBuildingDetails2D(view, room, options.showBuildingRoofs)
-          return layout ? [{ room, layout }] : []
-        }) : []
       const detailsByRoomId = new Map(buildingDetails.map(item => [item.room.id, item.layout]))
       const hasExterior = (room: WorldViewV2['rooms'][number]) => {
         if (room.carveKind === 'cavern' || room.carveKind === 'dungeon') return false
@@ -4414,18 +4448,18 @@ function* drawWorldSteps(ctx: Context, source: WorldViewV2, viewport: Viewport2D
         drawStoryDecals2D(ctx, decalView, styleId, visible, pixel, selectedIds)
       }
 
-      const paint = (prop: PropV2, dx?: number, dy?: number) => {
+      const paint = (prop: PropV2, dx?: number, dy?: number, target = ctx) => {
         if (underRoof(prop.positionMm)) return
         const tokenFootprint = prop.token && getTokenFootprintMm(prop.token, grid)
         const source = texture(prop.textureAssetId, !!prop.token)
-        const image = source && trees?.crowns.has(prop) && 'naturalWidth' in source ? crownImage(ctx, source, prop, pixel) : source
+        const image = source && trees?.crowns.has(prop) && 'naturalWidth' in source ? crownImage(target, source, prop, pixel) : source
         const placing = motion?.placement?.has(prop.id)
         if (placing) {
-          ctx.save()
-          scalePlacement(ctx, motion?.placement, prop.id)
+          target.save()
+          scalePlacement(target, motion?.placement, prop.id)
         }
-        drawProp(ctx, prop, view, options, selectedIds.has(prop.id), pixel, sun, image, tokenFootprint, dx, dy, !!motion, surface)
-        if (placing) ctx.restore()
+        drawProp(target, prop, view, options, selectedIds.has(prop.id), pixel, sun, image, tokenFootprint, dx, dy, !!motion, surface)
+        if (placing) target.restore()
       }
       yield
       if (trees) trees.paint(paint)

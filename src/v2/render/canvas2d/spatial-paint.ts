@@ -1,7 +1,7 @@
 import { CARTOGRAPHY_STYLES, escarpmentTrace, type BoundsMm, type CartographyStyleId, type EnclosureV2, type PointMm, type WorldViewV2 } from '@sceneweave/core'
 import { excavationWallSegments, geologyForView, type mapLight } from '@sceneweave/terrain'
 import { drawCartographyCliff2D } from './cartography-surface.js'
-import type { PlanGroundResult } from './plan-ground.js'
+import { needsSlice, type PlanGroundResult } from './plan-ground.js'
 
 type Context = CanvasRenderingContext2D
 function ring(ctx: Context, points: readonly PointMm[]) {
@@ -79,7 +79,7 @@ function drawOcean(ctx: Context, view: WorldViewV2, visible: BoundsMm, prepared?
     // and submerged lowlands even when the nominal floor datum is above water.
     ctx.beginPath()
     ctx.rect(x, y, width, height)
-    if (relief) {
+    if (relief && (prepared || needsSlice(view))) {
       const host = view.floor.surfaceHostFloorId ?? view.floor.id
       for (const polygon of prepared?.ocean ?? geologyForView(view).solidSlice(host, level, 'surface')) {
         for (const outline of polygon) {

@@ -8,6 +8,7 @@ const mapTab = (page: Page) => page.getByRole('tab', { name: '地图工坊' })
 const tokenTab = (page: Page) => page.getByRole('tab', { name: 'Token 棋子' })
 const workspaceChunk = /\/StudioWorkspace(?:\.tsx|-[\w-]+\.js)$/
 const workshopChunk = /\/TokenWorkshop(?:\.tsx|-[\w-]+\.js)$/
+const tokenHomeChunk = /\/StudioTokenHome(?:\.tsx|-[\w-]+\.js)$/
 const coreChunk = /\/(?:assets\/core-[\w-]{8}\.js|v2\/core\/index\.ts)$/
 const storageChunk = /\/(?:assets\/storage-[\w-]{8}\.js|v2\/storage\/index\.ts)$/
 const editorStyles = /\/(?:studio-workspace(?:-styles)?|miniatures)(?:-[\w-]+)?\.css$/
@@ -67,6 +68,7 @@ test('keeps Maps home, Token home and blank maps within their on-demand loading 
     }
     expect(requests.filter(path => tokenThumbnails.test(path) || homeDeferred.some(pattern => pattern.test(path))),
       'Deferred requests on Maps home').toEqual([])
+    expect(requests.some(path => tokenHomeChunk.test(path))).toBe(false)
     return isProduction
   })
 
@@ -74,6 +76,7 @@ test('keeps Maps home, Token home and blank maps within their on-demand loading 
     await tokenTab(page).click()
     await expect(page.getByRole('region', { name: '个人棋子库' }).locator('.sw-empty-state')).toBeVisible()
     await expect.poll(() => responsesMatching(tokenWebPs).length).toBe(4)
+    expect(requests.filter(path => tokenHomeChunk.test(path))).toHaveLength(1)
     if (production) {
       expect(await totalResponseBytes(responsesMatching(tokenWebPs)), 'Token showcase WebP bytes').toBeLessThan(60 * 1024)
     }
@@ -303,6 +306,21 @@ test('retries a failed showcase download and preserves query and hash shortcuts'
   expect(new URL(page.url()).search).toBe('?ref=portal')
   await page.goto('./#cyberpunk-hub')
   await expect(page.getByRole('textbox', { name: '工程名称' })).toHaveValue('冷媒转运枢纽')
+})
+
+test('keeps the map tab available and retries a failed Token home download', async ({ page }) => {
+  const tokens = (url: URL) => tokenHomeChunk.test(url.pathname)
+  await page.route(tokens, route => route.abort())
+  await page.goto('./')
+  await tokenTab(page).click()
+  await expect(page.getByRole('alert')).toContainText('加载所需的文件失败')
+  await page.getByRole('button', { name: '返回地图工坊' }).click()
+  await expect(mapTab(page)).toHaveAttribute('aria-selected', 'true')
+  await tokenTab(page).click()
+  await expect(page.getByRole('alert')).toContainText('加载所需的文件失败')
+  await page.unroute(tokens)
+  await page.getByRole('button', { name: '重试加载' }).click()
+  await expect(page.getByRole('region', { name: '个人棋子库' })).toBeVisible()
 })
 
 test('recovers a workspace chunk with retry and returns to Token home after a workshop chunk failure', async ({ page }) => {

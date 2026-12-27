@@ -9,12 +9,14 @@ import type {
   AtmosphereLightingPreset, EmbeddedAssetV2, MaterialTriple, OpeningV2, PathV2, PointMm, PropV2, WallV2, WorldDocumentV2, WorldViewV2,
 } from '@sceneweave/core'
 import {
-  bakePropTopDownDataUrl, buildArchitecture, buildPropNode, buildTerrain, clearBuiltinHeroModelCache, normalizeLoadedGlbScene, ResourceTracker, SceneweaveThreeEngine,
+  bakePropTopDownDataUrl, buildArchitecture, buildPropNode, buildTerrain, clearBuiltinHeroModelCache, normalizeLoadedGlbScene, prewarmViewportRenderer,
+  ResourceTracker, SceneweaveThreeEngine,
 } from '@sceneweave/render-three'
 import type { ThreeLayerContextV2, ThreeThemePack } from '@sceneweave/render-three'
 import { NaturalGrassRendering } from './natural-grass.js'
 import { finishBuild } from './build-steps.js'
 import { warmViewport } from './viewport-warmup.js'
+import { openingOverview } from './opening-overview.js'
 import { prepareArchitectureDetail } from './architecture-details.js'
 import { clonePackAssetScene, setInstalledAssetPacksForTesting } from './prop-adapter.js'
 import { prepareSculptGrid } from './terrain.js'
@@ -241,6 +243,40 @@ describe('ResourceTracker', () => {
     expect(tracker.fitsBufferBudget(1024)).toBe(false)
     tracker.disposeAll()
     expect(tracker.fitsBufferBudget(1024)).toBe(false)
+  })
+
+  it('counts texture clones with different UVs once but reserves separate storage for each sampler and source', () => {
+    const a = new ResourceTracker(), b = new ResourceTracker()
+    const texture = a.trackTexture(new THREE.DataTexture(new Uint8Array(16), 2, 2))
+    b.trackTexture(texture.clone()).repeat.set(3, 2)
+    b.trackTexture(texture.clone()).wrapS = THREE.RepeatWrapping
+    b.trackTexture(texture.clone()).flipY = true
+    b.trackTexture(new THREE.DataTexture(texture.image.data, 2, 2))
+    const sources = new Map<THREE.Texture['source'], Set<string>>()
+    const remaining = a.remainingBufferBudget(64, true, sources)
+    expect(remaining).toBe(48)
+    expect(b.remainingBufferBudget(remaining, true, sources)).toBe(0)
+    a.disposeAll()
+    b.disposeAll()
+  })
+
+  it('accounts for a shared buffer allowance and pending model work across floors', async () => {
+    const a = new ResourceTracker(), b = new ResourceTracker()
+    a.trackTexture(new THREE.DataTexture(new Uint8Array(16), 2, 2))
+    b.trackTexture(new THREE.DataTexture(new Uint8Array(8), 1, 2))
+    expect(b.remainingBufferBudget(a.remainingBufferBudget(23, true), true)).toBeLessThan(0)
+    expect(b.remainingBufferBudget(a.remainingBufferBudget(24, true), true)).toBe(0)
+    let done!: () => void
+    const wait = new Promise<void>(resolve => { done = resolve })
+    a.trackModel(wait)
+    a.trackModel(Promise.reject(new Error('missing')))
+    await Promise.resolve()
+    expect(a.installingModels).toBe(true)
+    done()
+    await wait
+    expect(a.installingModels).toBe(false)
+    a.disposeAll()
+    b.disposeAll()
   })
 
   it('disposes unique scene resources and preserves pack textures on repeated teardown', () => {
@@ -674,6 +710,39 @@ describe('buildTerrain', () => {
     } finally {
       tracker.disposeAll()
     }
+  })
+
+  it('keeps changed grass cells on each side of room undo without losing visible cells under a stationary camera', () => {
+    const base = sculptedView(() => 100)
+    base.floor.nature = createNaturalSurface()
+    const tracker = new ResourceTracker(), other = new ResourceTracker()
+    const camera = new THREE.PerspectiveCamera(85, 1, .05, 120)
+    camera.position.set(6, 10, 11)
+    camera.lookAt(6, 0, 5)
+    const draw = (grass: NaturalGrassRendering) => {
+      for (let i = 0; i < 12; i++) grass.update(camera, i / 60)
+      expect(grass.refining).toBe(false)
+      const visible = meshes(grass.group, m => m.visible)
+      expect(visible.length).toBe(grass.stats().chunks)
+      return visible.map(mesh => mesh.geometry.uuid).sort()
+    }
+    try {
+      const original = buildTerrain(base, mockPack(), tracker).grass!
+      const edited = buildTerrain({ ...base, rooms: [room] }, mockPack(), other).grass!
+      const before = draw(original)
+      edited.inherit(original, true)
+      const after = draw(edited)
+      expect(after).not.toEqual(before)
+      expect(after.some(id => before.includes(id))).toBe(true)
+      for (let i = 0; i < 2; i++) {
+        original.inherit(edited, true)
+        expect(draw(original)).toEqual(before)
+        edited.inherit(original, true)
+        expect(draw(edited)).toEqual(after)
+      }
+      tracker.disposeAll()
+      expect(draw(edited)).toEqual(after)
+    } finally { tracker.disposeAll(); other.disposeAll() }
   })
 
   it('settles the chunk budget after surveying a grassless view on a large floor', () => {
@@ -1114,6 +1183,37 @@ function createTestEngine(options: ConstructorParameters<typeof SceneweaveThreeE
   vi.mocked(THREE.WebGLRenderer).mockImplementation(function () { return renderer as unknown as THREE.WebGLRenderer })
   return { engine: new SceneweaveThreeEngine(container, options), renderer, container, canvas, frame: (time: number) => frame(time) }
 }
+
+it('expires an unused renderer after an interrupted open and reuses a live one only once', () => {
+  const { engine, renderer, container } = createTestEngine({ interactive: true })
+  engine.dispose()
+  vi.stubGlobal('document', container.ownerDocument)
+  vi.useFakeTimers()
+  const factory = vi.mocked(THREE.WebGLRenderer)
+  factory.mockClear()
+  renderer.dispose.mockClear()
+  renderer.forceContextLoss.mockClear()
+  Object.assign(renderer, { getContext: () => ({ isContextLost: () => false }) })
+  try {
+    prewarmViewportRenderer()
+    prewarmViewportRenderer()
+    expect(factory).toHaveBeenCalledOnce()
+    vi.advanceTimersByTime(5000)
+    expect(renderer.dispose).toHaveBeenCalledOnce()
+    expect(renderer.forceContextLoss).toHaveBeenCalledOnce()
+    prewarmViewportRenderer()
+    const active = new SceneweaveThreeEngine(container, { interactive: true })
+    try {
+      vi.advanceTimersByTime(5000)
+      expect(factory).toHaveBeenCalledTimes(2)
+      expect(renderer.dispose).toHaveBeenCalledOnce()
+      expect(renderer.forceContextLoss).toHaveBeenCalledOnce()
+    } finally { active.dispose() }
+  } finally {
+    vi.advanceTimersByTime(5000)
+    vi.useRealTimers()
+  }
+})
 
 it('renders the same filtered scene through both projections and captures at exact pixel size', () => {
   const { engine, renderer, canvas } = createTestEngine({ interactive: true })
@@ -2149,6 +2249,128 @@ describe('interactive viewport edits', () => {
     } finally { engine.dispose() }
   })
 
+  it('navigates on an isolated opening mesh and preserves the orbit when the full scene takes over', async () => {
+    vi.stubGlobal('requestAnimationFrame', (run: FrameRequestCallback) => queueMicrotask(() => run(16)))
+    const { engine, renderer, frame } = createTestEngine({ interactive: true })
+    const view = fixtureView({ props: [testProp], walls: [frontWall], rooms: [room], buildings: [building] })
+    const pack = mockPack()
+    const onOverview = vi.fn((_navigation: { readonly moved: boolean }) => {})
+    try {
+      const job = engine.prepareViewport(view, pack, 'overview', undefined, undefined, { onOverview })
+      expect(onOverview).toHaveBeenCalledOnce()
+      const [navigation] = onOverview.mock.calls[0]
+      const early = renderer.render.mock.lastCall![0]
+      const geometry = (early.children[0] as THREE.Mesh).geometry
+      const release = vi.spyOn(geometry, 'dispose')
+      expect(geometry.boundingBox!.isEmpty()).toBe(false)
+      expect(engine.getViewportRoot()).toBeNull()
+      expect(engine.getRenderMetrics().frame).toBe(0)
+      expect(engine.capturePng.bind(engine)).toThrow(/still preparing/)
+      const before = engine.getRenderMetrics().azimuth!
+      engine.orbitHorizontal(.9)
+      frame(16)
+      const after = engine.getRenderMetrics().azimuth!
+      expect(navigation.moved).toBe(true)
+      expect(Math.abs(after - before)).toBeGreaterThan(.02)
+      await engine.awaitReadyForCapture()
+      await job
+      expect(release).toHaveBeenCalledOnce()
+      expect(renderer.render.mock.lastCall![0]).not.toBe(early)
+      const root = engine.getViewportRoot()
+      expect(root).not.toBeNull()
+      engine.loadView(view, pack, {}, 'edit')
+      expect(engine.getViewportRoot()).toBe(root)
+      expect(engine.getRenderMetrics().azimuth).toBeCloseTo(after, 4)
+      expect(engine.getRenderMetrics().effects?.performance?.installations).toBe(1)
+      expect(engine.capturePng()).toMatch(/^data:image/)
+    } finally { engine.dispose() }
+  })
+
+  it('sweeps a moved opening camera from the saved eye before showing the exact terrain', async () => {
+    vi.stubGlobal('requestAnimationFrame', (run: FrameRequestCallback) => queueMicrotask(() => run(16)))
+    const { engine } = createTestEngine({ interactive: true })
+    const store = new WorldStore(createBlankWorld({ widthMm: 18000, heightMm: 18000 }))
+    store.addCameraViewpoint({ name: 'Survey', floorId: 'ground', composition: 'world',
+      roofMode: 'exterior', verticalFovDeg: 50, visibility: 'public',
+      positionMm: { x: 4000, y: 8000, elevationMm: 5000 }, targetMm: { x: 5000, y: 3000, elevationMm: 0 } })
+    const scene = prepareSpatialScene(filterSceneForAudience(store.getSnapshot(), 'gm'))
+    const pose = scene.cameraViewpoints[0]
+    try {
+      await engine.prepareViewport(scene.floors[0], mockPack(), 'overview', undefined, undefined, {
+        spatial: { scene, composition: 'world', openingPose: pose },
+        onOverview() {
+          engine.moveCamera(0, 0, -2)
+          expect(engine.captureViewpoint().positionMm.elevationMm).toBeLessThan(0)
+        },
+      })
+      const eye = engine.captureViewpoint().positionMm
+      expect(eye.elevationMm).toBeGreaterThanOrEqual(100)
+      expect(eye.elevationMm).toBeLessThan(pose.positionMm.elevationMm)
+    } finally { engine.dispose() }
+  })
+
+  it('shows only the navigation mesh before support resolution and refuses a cross-project handoff', async () => {
+    vi.stubGlobal('requestAnimationFrame', (run: FrameRequestCallback) => queueMicrotask(() => run(16)))
+    const { engine, renderer } = createTestEngine({ interactive: true })
+    const scene = filterSceneForAudience(createBlankWorld(), 'gm')
+    const view = scene.floors[0]
+    const onOverview = vi.fn()
+    try {
+      await expect(engine.prepareViewport(view, mockPack(), 'overview', undefined, undefined, {
+        spatial: { scene, composition: 'world' }, onOverview,
+        async resolveOpening() {
+          expect(onOverview).toHaveBeenCalledOnce()
+          expect(engine.getViewportRoot()).toBeNull()
+          return { view: { ...view, sourceId: 'other' }, scene }
+        },
+      })).rejects.toThrow(/不能跨受众/)
+      expect(renderer.clear).toHaveBeenCalledOnce()
+      expect(engine.getViewportRoot()).toBeNull()
+    } finally { engine.dispose() }
+  })
+
+  it('clears an interrupted opening frame synchronously and never replays it over a masked player view', async () => {
+    vi.stubGlobal('requestAnimationFrame', (run: FrameRequestCallback) => queueMicrotask(() => run(16)))
+    const { engine, renderer, frame } = createTestEngine({ interactive: true })
+    const pack = mockPack()
+    const onOverview = vi.fn()
+    const gm = fixtureView({ props: [testProp] })
+    const player = fixtureView({ audience: 'player', privacyMasks: [{
+      id: 'hidden', floorId: 'floor', outerMm: rect(1000, 1000, 4000, 4000), holesMm: [],
+    }] })
+    try {
+      const first = engine.prepareViewport(gm, pack, 'overview', undefined, undefined, { onOverview })
+      const mesh = renderer.render.mock.lastCall![0].children[0] as THREE.Mesh
+      const release = vi.spyOn(mesh.geometry, 'dispose')
+      engine.orbitHorizontal(1)
+      const second = engine.prepareViewport(player, pack, 'overview', undefined, undefined, { onOverview })
+      expect(renderer.clear).toHaveBeenCalledOnce()
+      frame(16)
+      expect(renderer.render).toHaveBeenCalledOnce()
+      await Promise.all([first, second])
+      expect(onOverview).toHaveBeenCalledOnce()
+      expect(release).toHaveBeenCalledOnce()
+      expect(engine.getRenderMetrics().propCount).toBe(0)
+      expect(openingOverview([gm, player])).toBeUndefined()
+      expect(openingOverview([gm, { ...gm, sourceId: 'other' }])).toBeUndefined()
+      expect(openingOverview([player])).toBeUndefined()
+    } finally { engine.dispose() }
+  })
+
+  it('aborts a navigation frame before a replacement request can publish', async () => {
+    vi.stubGlobal('requestAnimationFrame', (run: FrameRequestCallback) => queueMicrotask(() => run(16)))
+    const { engine, renderer } = createTestEngine({ interactive: true })
+    const controller = new AbortController()
+    try {
+      const job = engine.prepareViewport(fixtureView(), mockPack(), 'overview', controller.signal, undefined, { onOverview: vi.fn() })
+      controller.abort()
+      expect(renderer.clear).toHaveBeenCalledOnce()
+      await job
+      expect(engine.getViewportRoot()).toBeNull()
+      expect(engine.getRenderMetrics().frame).toBe(0)
+    } finally { engine.dispose() }
+  })
+
   it('cancels an in-flight GM build on clear even without a caller signal', async () => {
     vi.stubGlobal('requestAnimationFrame', (run: FrameRequestCallback) => queueMicrotask(() => run(16)))
     const { engine, renderer } = createTestEngine({ interactive: true })
@@ -2162,6 +2384,198 @@ describe('interactive viewport edits', () => {
       await engine.prepareViewport(fixtureView({ audience: 'player', props: [] }), mockPack(), 'overview')
       expect(engine.getViewportRoot()).not.toBeNull()
       expect(engine.getStats().activeLights).toBe(0)
+    } finally { engine.dispose() }
+  })
+
+  it('restores only a matching filtered floor and detaches every audience before the next draw', async () => {
+    vi.stubGlobal('requestAnimationFrame', (run: FrameRequestCallback) => queueMicrotask(() => run(16)))
+    const { engine, renderer } = createTestEngine({ interactive: true })
+    const pack = mockPack(), gm = fixtureView({ props: [{ ...testProp, visibility: 'gm' }] })
+    const player = fixtureView({ audience: 'player' })
+    const upper = fixtureView({ floor: { ...gm.floor, id: 'upper', index: 1, elevationMm: 4000 } })
+    try {
+      engine.loadView(gm, pack)
+      const original = engine.getViewportRoot()!, scene = original.parent!
+      const hidden = original.getObjectByName('prop')!
+      engine.clearViewport(player)
+      expect(renderer.clear).toHaveBeenCalled()
+      expect(engine.getViewportRoot()).toBeNull()
+      expect(engine.getExportSceneRoot()).toBeNull()
+      expect(scene.getObjectById(hidden.id)).toBeUndefined()
+      await engine.prepareViewport(player, pack, 'overview')
+      expect(engine.getRenderMetrics().propCount).toBe(0)
+      expect(scene.getObjectById(hidden.id)).toBeUndefined()
+      expect(engine.getStats().activeLights).toBe(0)
+      engine.clearViewport(gm)
+      await engine.prepareViewport(structuredClone(gm), pack, 'overview')
+      expect(engine.getViewportRoot()).toBe(original)
+      expect(engine.getRenderMetrics().propCount).toBe(1)
+      engine.clearViewport(upper)
+      await engine.prepareViewport(upper, pack, 'overview')
+      expect(engine.getViewportRoot()).not.toBe(original)
+      const edited = { ...gm, props: [] }
+      engine.clearViewport(edited)
+      await engine.prepareViewport(edited, pack, 'overview')
+      expect(engine.getViewportRoot()).not.toBe(original)
+      expect(engine.getRenderMetrics().propCount).toBe(0)
+      expect(scene.getObjectById(hidden.id)).toBeUndefined()
+    } finally { engine.dispose() }
+  })
+
+  it('invalidates mutable projections changed before detach or while parked, including shallow frozen collections', async () => {
+    vi.stubGlobal('requestAnimationFrame', (run: FrameRequestCallback) => queueMicrotask(() => run(16)))
+    const { engine } = createTestEngine({ interactive: true })
+    const pack = mockPack()
+    const gm = fixtureView({ props: [{ ...testProp, positionMm: { x: 2100, y: 1000 } }] })
+    Object.freeze(gm.props)
+    const player = fixtureView({ audience: 'player' })
+    const open = async (view: WorldViewV2) => {
+      engine.clearViewport(view)
+      await engine.prepareViewport(view, pack, 'overview')
+      return engine.getViewportRoot()!
+    }
+    try {
+      engine.loadView(gm, pack)
+      const original = engine.getViewportRoot()!
+      gm.props[0].positionMm.x = 3700
+      await open(player)
+      const moved = await open(gm)
+      expect(moved).not.toBe(original)
+      expect(moved.getObjectByName('prop')!.position.x).toBeCloseTo(3.7)
+      const originalData = structuredClone(gm)
+      await open(player)
+      gm.props[0].positionMm.x = 5100
+      const restored = await open(originalData)
+      expect(restored).not.toBe(moved)
+      expect(restored.getObjectByName('prop')!.position.x).toBeCloseTo(3.7)
+    } finally { engine.dispose() }
+  })
+
+  it('parks whole worlds separately, restores the public camera and rejects any changed sibling or privacy mask', async () => {
+    vi.stubGlobal('requestAnimationFrame', (run: FrameRequestCallback) => queueMicrotask(() => run(16)))
+    const { engine } = createTestEngine({ interactive: true })
+    const pack = mockPack(), store = new WorldStore(createBlankWorld())
+    const upper = store.addFloor({ name: 'Upper', elevationMm: 5000 })!
+    store.addCameraViewpoint({ name: 'Survey', floorId: 'ground', composition: 'world',
+      roofMode: 'exterior', verticalFovDeg: 49, visibility: 'public',
+      positionMm: { x: 4000, y: 8000, elevationMm: 9000 }, targetMm: { x: 5000, y: 3000, elevationMm: 0 } })
+    store.addPrivacyMask({ floorId: upper, polygonMm: rect(500, 500, 2300, 2600), bottomElevationMm: 5000, topElevationMm: 7000 })
+    const doc = structuredClone(store.getSnapshot())
+    doc.props.push({ ...testProp, positionMm: { x: 7200, y: 7300 }, floorId: upper, visibility: 'gm' })
+    const project = (audience: 'player' | 'gm') => prepareSpatialScene(filterSceneForAudience(doc, audience))
+    const gm = project('gm'), player = project('player')
+    const open = (scene: typeof gm) => engine.prepareViewport(scene.floors[0], pack, 'overview', undefined, undefined, {
+      spatial: { scene, composition: 'world', openingPose: scene.cameraViewpoints[0] },
+    })
+    try {
+      await open(gm)
+      const gmRoot = engine.getViewportRoot()!, scene = gmRoot.parent!, gmQuery = engine.getSpatialQuery()
+      const gmWorld = scene.getObjectByName('world-floors')!
+      const hidden = gmWorld.getObjectByName('prop')!
+      expect(hidden).toBeDefined()
+      expect(engine.getRenderMetrics().propCount).toBe(1)
+      engine.clearViewport(player.floors[0])
+      expect(gmWorld.parent).toBeNull()
+      expect(engine.getSpatialQuery()).toBeUndefined()
+      expect(engine.getExportSceneRoot()).toBeNull()
+      await open(player)
+      const playerRoot = engine.getViewportRoot()!, playerWorld = scene.getObjectByName('world-floors')!
+      const playerQuery = engine.getSpatialQuery()
+      expect(playerQuery).not.toBe(gmQuery)
+      const mask = playerRoot.getObjectByName('player-privacy-mask')!
+      const release = vi.spyOn(meshes(mask, () => true)[0].geometry, 'dispose')
+      for (let i = 0; i < 2; i++) {
+        // The studio remounts read-only extension overlays on the live
+        // projection and unregisters them before leaving the audience.
+        const remove = engine.registerLayer(() => ({ preservesStaticMeshes: true, sync() {}, dispose() {} }))
+        remove()
+        expect(engine.getRenderMetrics().propCount).toBe(0)
+        expect(scene.getObjectById(hidden.id)).toBeUndefined()
+        expect(engine.getExportSceneRoot()?.getObjectByName('gm-privacy-overlay')).toBeUndefined()
+        expect(mask.visible).toBe(true)
+        engine.clearViewport(gm.floors[0])
+        expect(playerWorld.parent).toBeNull()
+        await open(gm)
+        expect(engine.getViewportRoot()).toBe(gmRoot)
+        expect(engine.getSpatialQuery()).toBe(gmQuery)
+        expect(scene.getObjectById(hidden.id)).toBe(hidden)
+        engine.clearViewport(player.floors[0])
+        await open(player)
+        expect(engine.getViewportRoot()).toBe(playerRoot)
+        expect(engine.getSpatialQuery()).toBe(playerQuery)
+        expect(scene.getObjectByName('world-floors')).toBe(playerWorld)
+        expect(engine.captureViewpoint().verticalFovDeg).toBe(49)
+      }
+      engine.clearViewport(gm.floors[0])
+      doc.props[0].positionMm.x += 100
+      await open(project('gm'))
+      expect(engine.getViewportRoot()).not.toBe(gmRoot)
+      doc.privacyMasks[0].polygonMm[0].x += 250
+      const changed = project('player')
+      engine.clearViewport(changed.floors[0])
+      await open(changed)
+      expect(engine.getViewportRoot()).not.toBe(playerRoot)
+      expect(scene.getObjectById(hidden.id)).toBeUndefined()
+      engine.dispose()
+      expect(release).toHaveBeenCalledOnce()
+    } finally { engine.dispose() }
+  })
+
+  it('rebinds spatial queries when returning to unchanged geometry after adding an independent storey', async () => {
+    vi.stubGlobal('requestAnimationFrame', (run: FrameRequestCallback) => queueMicrotask(() => run(16)))
+    const { engine } = createTestEngine({ interactive: true })
+    const pack = mockPack()
+    const doc = createBlankWorld({ widthMm: 12000, heightMm: 12000 })
+    const initial = filterWorldForAudience(doc, 'gm')
+    doc.floors.push({ ...doc.floors[0], id: 'upper', index: 1, elevationMm: 3200, terrainDomain: 'none' })
+    doc.relations = { enabled: false, spatialVersion: 2 }
+    const scene = prepareSpatialScene(filterSceneForAudience(doc, 'gm'))
+    const [ground, upper] = scene.floors
+    try {
+      engine.loadView(initial, pack)
+      const root = engine.getViewportRoot()!
+      expect(engine.getSpatialQuery()).toBeUndefined()
+      engine.clearViewport(upper)
+      await engine.prepareViewport(upper, pack, 'overview', undefined, undefined, { spatial: { scene, composition: 'single' } })
+      const upperQuery = engine.getSpatialQuery()
+      engine.clearViewport(ground)
+      await engine.prepareViewport(ground, pack, 'overview', undefined, undefined, { spatial: { scene, composition: 'xray' } })
+      expect(engine.getViewportRoot()).toBe(root)
+      expect(engine.getSpatialQuery()).toBeDefined()
+      expect(engine.getSpatialQuery()).not.toBe(upperQuery)
+      engine.clearViewport(upper)
+      engine.clearViewport()
+      await engine.prepareViewport(ground, pack, 'overview', undefined, undefined, { spatial: { scene, composition: 'xray' } })
+      expect(engine.getViewportRoot()).not.toBe(root)
+    } finally { engine.dispose() }
+  })
+
+  it('restores the same active floor and its stack after toggling x-ray before leaving', async () => {
+    vi.stubGlobal('requestAnimationFrame', (run: FrameRequestCallback) => queueMicrotask(() => run(16)))
+    const { engine } = createTestEngine({ interactive: true })
+    const store = new WorldStore(createBlankWorld())
+    store.addFloor({ name: 'Upper', elevationMm: 4000 })
+    const scene = prepareSpatialScene(filterSceneForAudience(store.getSnapshot(), 'gm'))
+    const [ground, upper] = scene.floors
+    const pack = mockPack()
+    const spatial = { scene, composition: 'xray' as const }
+    const below = [{ view: ground, relative: 'below' as const }]
+    try {
+      engine.loadView(upper, pack, { spatial: { scene, composition: 'single' } })
+      const root = engine.getViewportRoot()!
+      engine.loadView(upper, pack, { spatial }, 'edit')
+      engine.setMultiFloorContext(below)
+      engine.capturePng()
+      const stack = root.parent!.getObjectByName('multi-floor-context')
+      expect(stack).toBeDefined()
+      engine.clearViewport(ground)
+      await engine.prepareViewport(ground, pack, 'overview', undefined, undefined, { spatial })
+      expect(engine.getViewportRoot()).not.toBe(root)
+      engine.clearViewport(upper)
+      await engine.prepareViewport(upper, pack, 'overview', undefined, undefined, { spatial })
+      engine.setMultiFloorContext(below)
+      expect(engine.getViewportRoot()).toBe(root)
+      expect(root.parent!.getObjectByName('multi-floor-context')).toBe(stack)
     } finally { engine.dispose() }
   })
 
@@ -2269,6 +2683,183 @@ describe('interactive viewport edits', () => {
     }
     return { engine, renderer, settle, tick: () => frame(time += 16) }
   }
+
+  it('continues CPU slices between frames only for the current edit and discards stale tasks on pause or replacement', () => {
+    const { engine, renderer, tick, settle } = interactiveEngine()
+    // A software renderer can now finish a flat addition synchronously.
+    Object.assign(renderer, { compileAsync: vi.fn(async () => new Set()) })
+    const tasks: (() => void)[] = []
+    const postTask = vi.fn(async (task: () => void) => { tasks.push(task) })
+    Object.assign(renderer.domElement.ownerDocument.defaultView, { scheduler: { postTask } })
+    const pack = mockPack()
+    const view = fixtureView()
+    const house = { ...view, rooms: [room], walls: [frontWall], buildings: [building] }
+    let now = 0
+    const clock = vi.spyOn(performance, 'now')
+    try {
+      engine.loadView(view, pack)
+      engine.loadView(house, pack, undefined, 'edit')
+      clock.mockImplementation(() => now += 16)
+      expect(tasks).toHaveLength(0)
+      renderer.render.mockClear()
+      tick()
+      expect(engine.getViewportRoot()!.parent!.getObjectByName('pending-footprints')).toBeDefined()
+      expect(renderer.render.mock.invocationCallOrder.at(-1)!).toBeLessThan(postTask.mock.invocationCallOrder[0])
+      expect(tasks).toHaveLength(1)
+      expect(postTask).toHaveBeenCalledWith(expect.any(Function), { priority: 'background' })
+      tick()
+      tick()
+      expect(tasks).toHaveLength(1)
+      tasks.shift()!()
+      expect(tasks).toHaveLength(1)
+      engine.setPaused(true)
+      engine.setPaused(false)
+      tasks.shift()!()
+      expect(tasks).toHaveLength(0)
+      for (let i = 0; !tasks.length && i < 8; i++) tick()
+      expect(tasks).toHaveLength(1)
+      engine.loadView(view, pack)
+      tasks.shift()!()
+      expect(tasks).toHaveLength(0)
+      clock.mockRestore()
+      settle()
+      expect(engine.getViewportRoot()!.getObjectByName('room-floor')).toBeUndefined()
+    } finally {
+      clock.mockRestore()
+      engine.dispose()
+    }
+  })
+
+  it('retains the street and flat ground for an isolated room and removes just that addition on undo', () => {
+    const { engine, renderer, settle } = interactiveEngine()
+    Object.assign(renderer, { compileAsync: vi.fn(async () => new Set()) })
+    const pack = mockPack()
+    const initial = fixtureView({ buildings: [building], rooms: [room], walls: [frontWall] })
+    const extra = { ...room, id: 'extra', buildingId: 'new', polygonMm: rect(8500, 2000, 11000, 6000) }
+    const house = { ...initial, buildings: [building, { ...building, id: 'new', roomIds: [extra.id] }],
+      rooms: [room, extra], walls: [frontWall, { ...frontWall, id: 'new-wall', buildingId: 'new', roomIds: [extra.id],
+        startMm: extra.polygonMm[0], endMm: extra.polygonMm[1], openings: [] }] }
+    try {
+      engine.loadView(initial, pack)
+      const root = engine.getViewportRoot()!, street = root.getObjectByName('architecture')!
+      const ground = root.getObjectByName('terrain')!
+      engine.loadView(house, pack, undefined, 'edit')
+      settle()
+      expect(engine.getExportSceneRoot()!.getObjectsByProperty('name', 'room-floor')).toHaveLength(2)
+      expect(root.getObjectById(street.id)).toBe(street)
+      expect(root.getObjectByName('terrain')).toBe(ground)
+      engine.loadView(structuredClone(initial), pack, undefined, 'edit')
+      settle()
+      expect(root.getObjectByName('architecture')).toBe(street)
+      expect(root.getObjectsByProperty('name', 'room-floor')).toHaveLength(1)
+      const joined = { ...house, rooms: [room, { ...extra, polygonMm: rect(7000, 2000, 11000, 6000) }] }
+      engine.loadView(joined, pack, undefined, 'edit')
+      settle()
+      expect(root.getObjectById(street.id)).toBeUndefined()
+      expect(root.getObjectsByProperty('name', 'room-floor')).toHaveLength(2)
+    } finally { engine.dispose() }
+  })
+
+  it.each(['near', 'far', 'sculpted'] as const)('preserves the right terrain and wall resources on %s bank room edits', mode => {
+    const { engine, renderer, settle, tick } = interactiveEngine()
+    Object.assign(renderer, { compileAsync: vi.fn(async () => new Set()) })
+    const pack = mockPack()
+    const boundsMm = { x: 0, y: 0, width: 30000, height: 12000 }
+    const water = mode === 'near' ? rect(5500, 2600, 9000, 4100) : rect(23000, 1000, 28000, 4100)
+    const fence = { ...frontWall, id: 'fence', roomIds: [], openings: [], buildingId: undefined,
+      startMm: { x: 1000, y: 1000 }, endMm: { x: 1000, y: 2000 } }
+    const base = fixtureView({ boundsMm, floor: { ...fixtureView().floor, boundsMm }, walls: [fence], terrainAreas: [
+      { id: 'ground', floorId: 'floor', kind: 'ground', material: 'ground-grass', elevationMm: 0,
+        priority: 0, visibility: 'public', polygonMm: rect(0, 0, 30000, 12000) },
+      { id: 'pool', floorId: 'floor', kind: 'water', material: 'water-stream', elevationMm: 0,
+        priority: 1, visibility: 'public', polygonMm: water },
+    ] })
+    const view = mode === 'sculpted' ? sculptedView(() => -400, base) : base
+    // The new wall meets an existing fence and needs a complete joint solve.
+    const house = { ...view, rooms: [room], walls: [fence, frontWall], buildings: [building] }
+    try {
+      engine.loadView(view, pack)
+      const root = engine.getViewportRoot()!
+      const ground = root.getObjectByName('terrain')!, street = root.getObjectByName('architecture')!
+      const pond = meshNamed(root, 'water-surface'), releasePond = vi.spyOn(pond.geometry, 'dispose')
+      const positions = meshNamed(root, 'terrain-ground').geometry.getAttribute('position')
+      const values = positions.array.slice()
+      engine.loadView(house, pack, undefined, 'edit')
+      tick()
+      expect(positions.array).toEqual(values)
+      engine.loadView(structuredClone(view), pack, undefined, 'edit')
+      expect(engine.isBuildingPending()).toBe(false)
+      expect(root.getObjectByName('architecture')).toBe(street)
+      expect(root.getObjectByName('terrain')).toBe(ground)
+      engine.loadView(house, pack, undefined, 'edit')
+      settle()
+      const built = root.getObjectByName('architecture')!
+      const post = root.getObjectByName('terrain')!
+      const releaseFloor = vi.spyOn(meshNamed(built, 'room-floor').geometry, 'dispose')
+      expect(built).not.toBe(street)
+      expect(post === ground).toBe(mode === 'far')
+      if (mode === 'near') {
+        const outside = meshNamed(post, 'water-surface').geometry.getAttribute('fluidOutdoor')
+        expect(Array.from(outside.array)).toContain(0)
+      }
+      engine.loadView(structuredClone(view), pack, undefined, 'edit')
+      expect(engine.isBuildingPending()).toBe(false)
+      expect(engine.getExportSceneRoot()!.getObjectByName('room-floor')).toBeUndefined()
+      expect(root.getObjectByName('architecture')).toBe(street)
+      expect(meshNamed(root, 'water-surface')).toBe(pond)
+      expect(positions.array).toEqual(values)
+      engine.loadView(structuredClone(house), pack, undefined, 'edit')
+      expect(engine.isBuildingPending()).toBe(false)
+      expect(root.getObjectByName('architecture')).toBe(built)
+      expect(root.getObjectByName('terrain')).toBe(post)
+      expect(releasePond).not.toHaveBeenCalled()
+      engine.setPaused(true)
+      expect(releasePond).toHaveBeenCalledTimes(mode === 'far' ? 0 : 1)
+      expect(releaseFloor).not.toHaveBeenCalled()
+      engine.dispose()
+      expect(releaseFloor).toHaveBeenCalledOnce()
+      expect(releasePond).toHaveBeenCalledOnce()
+    } finally { engine.dispose() }
+  })
+
+  it('presents the new room outline while linking, cancels it on undo and keeps it out of picks and exports', () => {
+    const { engine, renderer, tick, settle } = interactiveEngine()
+    Object.assign(renderer, { compileAsync: vi.fn(async () => new Set()) })
+    const pack = mockPack()
+    const view = fixtureView()
+    const house = { ...view, rooms: [room], walls: [frontWall], buildings: [building] }
+    try {
+      engine.loadView(view, pack)
+      const root = engine.getViewportRoot()!
+      const scene = root.parent!
+      engine.loadView(house, pack, undefined, 'edit')
+      const preview = scene.getObjectByName('pending-footprints')!
+      expect(preview.children.some(child => child instanceof THREE.Mesh)).toBe(true)
+      expect(preview.children.some(child => child instanceof THREE.LineSegments)).toBe(true)
+      expect(root.getObjectByName('pending-footprints')).toBeUndefined()
+      const frame = engine.getRenderMetrics().frame
+      tick()
+      expect(engine.getRenderMetrics().frame).toBeGreaterThan(frame)
+      expect(engine.isBuildingPending()).toBe(true)
+      expect(engine.pickPlacement(400, 300)).toBeNull()
+      expect(engine.getExportSceneRoot()).toBeNull()
+      engine.loadView(view, pack)
+      expect(preview.parent).toBeNull()
+      settle()
+      expect(root.getObjectByName('room-floor')).toBeUndefined()
+      engine.loadView(house, pack, undefined, 'edit')
+      settle()
+      expect(scene.getObjectByName('pending-footprints')).toBeUndefined()
+      expect(renderer.compile).toHaveBeenCalled()
+      expect(engine.getExportSceneRoot()!.getObjectByName('room-floor')).toBeDefined()
+      engine.loadView(view, pack)
+      engine.loadView(house, pack, undefined, 'edit')
+      engine.loadView({ ...view, audience: 'player' }, pack)
+      settle()
+      expect(scene.getObjectByName('pending-footprints')).toBeUndefined()
+      expect(engine.getViewportRoot()!.getObjectByName('room-floor')).toBeUndefined()
+    } finally { engine.dispose() }
+  })
 
   it('keeps the last street visible during edits, cancels stale roofs and exports the latest house', () => {
     const { engine, tick, settle } = interactiveEngine()
@@ -2521,7 +3112,7 @@ describe('interactive viewport edits', () => {
     } finally { engine.dispose() }
   })
 
-  it('expands the floor and undoes it without rebuilding props or replacing the viewport', () => {
+  it.each([false, true])('reuses the floor, props and viewport across expansion, undo and redo (dialog paused: %s)', paused => {
     const { engine, settle } = interactiveEngine()
     const view = fixtureView({ props: [testProp] })
     const pack = mockPack()
@@ -2532,18 +3123,28 @@ describe('interactive viewport edits', () => {
       const model = root.getObjectByName('prop')!
       const original = model.position.clone()
       const deck = () => new THREE.Box3().setFromObject(root.getObjectByName('diorama-plinth')!)
+      const originalFloor = root.getObjectByName('terrain')
       const edge = deck().min.x
+      if (paused) engine.setPaused(true)
       engine.loadView({ ...view, floor: { ...view.floor, boundsMm }, boundsMm }, pack)
       expect(root.parent!.getObjectByName('pending-footprints')).toBeDefined()
+      if (paused) engine.setPaused(false)
       settle()
       expect(deck().min.x).toBeCloseTo(edge - 2.5)
+      const expanded = root.getObjectByName('terrain')
+      expect(expanded).not.toBe(originalFloor)
       expect(root.getObjectByName('prop')).toBe(model)
       engine.loadView(view, pack)
+      expect(engine.getRenderMetrics().refining).toBeUndefined()
       settle()
       expect(engine.getExportSceneRoot()).toBe(root)
       expect(root.getObjectByName('prop')).toBe(model)
       expect(model.position).toEqual(original)
       expect(deck().min.x).toBeCloseTo(edge)
+      expect(root.getObjectByName('terrain')).toBe(originalFloor)
+      engine.loadView({ ...view, floor: { ...view.floor, boundsMm }, boundsMm }, pack)
+      settle()
+      expect(root.getObjectByName('terrain')).toBe(expanded)
     } finally { engine.dispose() }
   })
 
@@ -2566,8 +3167,17 @@ describe('interactive viewport edits', () => {
       expect(context()).toBeUndefined()
       engine.setMultiFloorContext(below)
       engine.capturePng()
-      expect(context()!.getObjectByName('prop')).toBeDefined()
+      const previous = context()!
+      expect(previous.getObjectByName('prop')).toBeDefined()
       engine.setMultiFloorContext([])
+      expect(previous.parent).toBeNull()
+      engine.setMultiFloorContext(structuredClone(below))
+      expect(context()).toBe(previous)
+      engine.setMultiFloorContext([])
+      engine.setMultiFloorContext([{ view: { ...lower, props: [] }, relative: 'below' }])
+      settle()
+      expect(context()).not.toBe(previous)
+      expect(context()!.getObjectByName('prop')).toBeUndefined()
       engine.setMultiFloorContext(below)
       engine.clearViewport()
       engine.loadView({ ...view, audience: 'player' }, pack)
@@ -2744,6 +3354,43 @@ describe('interactive viewport edits', () => {
       engine.dispose()
       expect(disposed).toHaveBeenCalledOnce()
       expect(released).toHaveBeenCalledOnce()
+    } finally { engine.dispose() }
+  })
+
+  it('swaps the query, shoreline and grounded prop together on the first spatial stroke, undo and redo', () => {
+    const { engine, settle } = interactiveEngine(), pack = mockPack()
+    const doc = createBlankWorld({ widthMm: 12000, heightMm: 12000 })
+    doc.terrainAreas.push({ id: 'pond', floorId: 'ground', kind: 'water', material: 'water-stream',
+      elevationMm: 0, priority: 1, visibility: 'public', polygonMm: rect(7000, 7000, 10000, 10000) })
+    doc.props.push({ ...testProp, floorId: 'ground', positionMm: { x: 3000, y: 3000 }, elevationMm: 0 })
+    const flat = filterWorldForAudience(doc, 'gm')
+    doc.relations = { enabled: false, spatialVersion: 2 }
+    doc.floors[0].heightfield = sculptedView((x, z) => x === 3 && z === 3 ? 450 : 0).floor.heightfield
+    doc.props[0] = { ...doc.props[0], elevationMm: 450, supportElevationMm: 450 }
+    const scene = prepareSpatialScene(filterSceneForAudience(doc, 'gm'))
+    const sculpt = () => engine.loadView(scene.floors[0], pack, { spatial: { scene, composition: 'single' } }, 'edit')
+    try {
+      engine.loadView(flat, pack)
+      const root = engine.getViewportRoot()!, prop = root.getObjectByName('prop')!
+      const pond = meshNamed(root, 'water-surface')
+      sculpt()
+      expect(engine.getSpatialQuery()).toBeUndefined()
+      settle()
+      const raised = meshNamed(root, 'water-surface')
+      expect(raised).not.toBe(pond)
+      expect(engine.getViewportRoot()).toBe(root)
+      expect(engine.getSpatialQuery()).toBeDefined()
+      expect(prop.position.y).toBeCloseTo(.45)
+      engine.loadView(structuredClone(flat), pack, undefined, 'edit')
+      settle()
+      expect(engine.getSpatialQuery()).toBeUndefined()
+      expect(meshNamed(root, 'water-surface')).toBe(pond)
+      expect(prop.position.y).toBeCloseTo(0)
+      sculpt()
+      settle()
+      expect(meshNamed(root, 'water-surface')).toBe(raised)
+      expect(root.getObjectByName('prop')).toBe(prop)
+      expect(prop.position.y).toBeCloseTo(.45)
     } finally { engine.dispose() }
   })
 
@@ -3324,6 +3971,51 @@ describe('Three view prop placement', () => {
     const ndc = at.clone().project(camera)
     return [(ndc.x + 1) * 400, (1 - ndc.y) * 300]
   }
+
+  it.each([false, true])('keeps sculpt strokes on visible ground during a staged relief edit (already spatial %s)', spatial => {
+    const { engine, renderer } = createTestEngine({ interactive: true })
+    const pack = mockPack()
+    const doc = createBlankWorld({ widthMm: 12000, heightMm: 12000 })
+    if (spatial) doc.relations = { enabled: false, spatialVersion: 2 }
+    doc.terrainAreas.push({ id: 'pond', floorId: 'ground', kind: 'water', material: 'water-stream',
+      elevationMm: 0, priority: 1, visibility: 'public', polygonMm: rect(7000, 7000, 10000, 10000) })
+    const options = { mode: 'ground', sculpt: true } as const
+    const load = () => {
+      const scene = prepareSpatialScene(filterSceneForAudience(doc, 'gm'))
+      engine.loadView(scene.floors[0], pack, { spatial: { scene, composition: 'single' } }, 'edit')
+    }
+    try {
+      if (spatial) load()
+      else engine.loadView(filterWorldForAudience(doc, 'gm'), pack)
+      const root = engine.getViewportRoot()
+      const camera = renderer.render.mock.calls.at(-1)![1]
+      const dry = clientAt(camera, new THREE.Vector3(3, 0, 3), new THREE.Vector3(3, 5, 4))
+      const points = Array.from({ length: 6 }, (_, i) => engine.pickPlacement(dry[0] + i * 6, dry[1] + i, options))
+      expect(points[0]).toMatchObject({ positionMm: { x: 3000, y: 3000 } })
+      expect(points.every(Boolean)).toBe(true)
+      doc.relations = { enabled: false, spatialVersion: 2 }
+      doc.floors[0].implicitWaterLevel = 'inset'
+      for (let i = 1; i < points.length; i++) {
+        doc.floors[0].heightfield = sculptedView((x, z) => x === 6 && z === 6 ? i * 400 : 0).floor.heightfield
+        load()
+        expect(engine.getRenderMetrics().refining).toBe(true)
+        expect(engine.pickPlacement(dry[0] + i * 6, dry[1] + i, options)).toEqual(points[i])
+        expect(engine.pickPlacement(...dry, { mode: 'ground' })).toBeNull()
+        expect(engine.pickPlacement(...dry, { ...options, previewVoid: true })).toBeNull()
+        expect(engine.tracePointer(...dry)).toBeUndefined()
+        expect(engine.getViewportRoot()).toBe(root)
+      }
+      const wet = clientAt(camera, new THREE.Vector3(8, 0, 8), new THREE.Vector3(8, 5, 9))
+      expect(engine.pickPlacement(...wet, options)).toBeNull()
+      const point = clientAt(camera, new THREE.Vector3(3, 0, 3), new THREE.Vector3(3, 5, 4))
+      doc.terrainAreas[1] = { ...doc.terrainAreas[1], polygonMm: rect(2000, 2000, 4000, 4000) }
+      load()
+      expect(engine.pickPlacement(...point, options)).toBeNull()
+      const player = prepareSpatialScene(filterSceneForAudience(doc, 'player'))
+      engine.loadView(player.floors[0], pack, { spatial: { scene: player, composition: 'single' } }, 'edit')
+      expect(engine.pickPlacement(...point, options)).toBeNull()
+    } finally { engine.dispose() }
+  })
 
   it('picks a tabletop, its room floor and each accessible side of a wall with independent selection', () => {
     const onSelect = vi.fn()
@@ -5891,5 +6583,74 @@ describe('buildPropNode', () => {
     expect(flat.getObjectByName('ground-decal')?.rotation.x).toBeCloseTo(-Math.PI / 2)
     expect(bakePropTopDownDataUrl(testProp, pack)).toBeNull()
     tracker.disposeAll()
+  })
+})
+
+describe('resident viewport settings', () => {
+  it('retains architecture through quality changes and refreshes lamp, weather and shadow budgets', async () => {
+    const { engine, renderer } = createTestEngine({ interactive: true })
+    const pack = mockPack({ getAtmosphere: () => ({ lighting, weather: { fogDensityMultiplier: 1, sunMultiplier: 1,
+      particleKind: 'rain', particleCount: 80, particleColor: '#ffffff' } }) })
+    const view = fixtureView({ rooms: [room], walls: [frontWall], buildings: [building] })
+    try {
+      engine.loadView(view, pack)
+      const root = engine.getViewportRoot()!, scene = root.parent!
+      const wall = meshNamed(root, 'wall-solid')
+      const rain = scene.getObjectByName('weather-rain') as THREE.LineSegments
+      const sun = scene.getObjectByProperty('type', 'DirectionalLight') as THREE.DirectionalLight
+      for (const quality of ['high', 'balanced'] as const) {
+        const high = quality === 'high'
+        if (high) await engine.prepareSettings(quality, 'pure-3d', new AbortController().signal)
+        else engine.setQuality(quality)
+        expect(engine.getViewportRoot()).toBe(root)
+        expect(meshNamed(root, 'wall-solid')).toBe(wall)
+        expect(engine.getRenderMetrics().effects!.performance!.installations).toBe(1)
+        expect(renderer.getPixelRatio()).toBe(high ? 2 : 1)
+        expect(scene.getObjectsByProperty('type', 'PointLight')).toHaveLength(high ? 24 : 12)
+        expect(rain.geometry.drawRange.count).toBe(high ? 160 : 80)
+        expect(sun.shadow.mapSize.x).toBe(high ? 2048 : 1024)
+      }
+    } finally { engine.dispose() }
+  })
+
+  it('keeps a resident world for a texture preference and avoids rescanning parked meshes on activation', async () => {
+    const { engine } = createTestEngine({ interactive: true })
+    const store = new WorldStore(createBlankWorld())
+    const upper = store.addFloor({ name: 'Upper', elevationMm: 6000 })!
+    store.addRoom({ floorId: upper, polygonMm: rect(3000, 3000, 6000, 6000) })
+    const scene = prepareSpatialScene(filterSceneForAudience(store.getSnapshot(), 'gm'))
+    const pack = mockPack()
+    const load = (i: number) => engine.loadView(scene.floors[i], pack, { spatial: { scene, composition: 'world' } }, 'edit')
+    try {
+      load(1)
+      const root = engine.getViewportRoot()!
+      const floor = meshNamed(root, 'room-floor')
+      const query = engine.getSpatialQuery()
+      await engine.prepareSettings('balanced', 'pure-3d', new AbortController().signal)
+      expect(engine.getViewportRoot()).toBe(root)
+      const scan = vi.spyOn(THREE.Box3.prototype, 'expandByObject')
+      load(0)
+      expect(scan.mock.calls.some(([obj]) => obj === floor)).toBe(false)
+      load(1)
+      expect(engine.getSpatialQuery()).toBe(query)
+      expect(meshNamed(engine.getViewportRoot()!, 'room-floor')).toBe(floor)
+      expect(engine.getRenderMetrics().effects!.performance).toMatchObject({ installations: 1, floorActivations: 2 })
+    } finally { engine.dispose() }
+  })
+
+  it('rebuilds when a sibling floor consumes the blend preference', async () => {
+    const { engine } = createTestEngine({ interactive: true })
+    vi.stubGlobal('requestAnimationFrame', (run: FrameRequestCallback) => queueMicrotask(() => run(16)))
+    const store = new WorldStore(createBlankWorld())
+    const upper = store.addFloor({ name: 'Upper', elevationMm: 6000 })!
+    store.addRoom({ floorId: upper, polygonMm: rect(3000, 3000, 6000, 6000) })
+    const doc = store.getSnapshot()
+    const scene = prepareSpatialScene(filterSceneForAudience({ ...doc,
+      rooms: doc.rooms.map(room => ({ ...room, floorTextureAssetId: 'painted-floor' })) }, 'gm'))
+    try {
+      engine.loadView(scene.floors[0], mockPack(), { spatial: { scene, composition: 'world' } })
+      await engine.prepareSettings('balanced', 'pure-3d', new AbortController().signal)
+      expect(engine.getRenderMetrics().effects!.performance!.installations).toBe(2)
+    } finally { engine.dispose() }
   })
 })

@@ -2,6 +2,7 @@ import * as THREE from 'three'
 import { lampAtlasId, plainLampShader } from './lamp-shadows.js'
 import { mergedSurfaceDetail } from './surface-detail.js'
 import { setGeometryBounds } from './geometry-bounds.js'
+import { copyOffsetIndices, packedAttribute, writeTransform } from './packed-vertices.js'
 
 export type MergedPropMesh = THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>
 
@@ -27,34 +28,30 @@ function isMergeMaterial(material: THREE.Material, stable = false): material is 
     }
     const expected = defaults[field]
     const actual = material[field]
+    if (actual === expected) continue
     if (expected instanceof THREE.Color) {
       if (!(actual instanceof THREE.Color) || !expected.equals(actual)) return false
     } else if (expected instanceof THREE.Vector2) {
       if (!(actual instanceof THREE.Vector2) || !expected.equals(actual)) return false
     } else if (expected instanceof THREE.Euler) {
       if (!(actual instanceof THREE.Euler) || !expected.equals(actual)) return false
-    } else if (actual !== expected) return false
+    } else return false
   }
   return true
 }
 
-const attributeNames = ['normal', 'position', 'uv']
-
 function compatibleGeometry(geometry: THREE.BufferGeometry, color: boolean, allowMissingUV: boolean): boolean {
-  const names = Object.keys(geometry.attributes)
   if (geometry.drawRange.start !== 0 || geometry.drawRange.count !== Infinity) return false
   if (Object.keys(geometry.morphAttributes).length > 0) return false
-  const count = geometry.getAttribute('position')?.count
+  const attributes = geometry.attributes
+  const count = attributes.position?.count
   if (!count || count > 4096) return false
   const index = geometry.getIndex()
-  if ((index?.count ?? count ?? 0) % 3 !== 0) return false
-  if (geometry.hasAttribute('color') !== color || !geometry.hasAttribute('normal') || (!allowMissingUV && !geometry.hasAttribute('uv'))) return false
-  return names.every(name => {
-    if (name !== 'color' && !attributeNames.includes(name)) return false
-    const attribute = geometry.getAttribute(name)
-    return attribute instanceof THREE.BufferAttribute && attribute.array instanceof Float32Array && !attribute.normalized
-      && attribute.count === count && attribute.itemSize === (name === 'uv' ? 2 : 3)
-  })
+  const uv = geometry.hasAttribute('uv')
+  if ((index?.count ?? count) % 3 !== 0 || (!uv && !allowMissingUV) || geometry.hasAttribute('color') !== color ||
+    Object.keys(attributes).length !== 2 + Number(uv) + Number(color)) return false
+  return packedAttribute(attributes.position, 3) && packedAttribute(attributes.normal, 3, count) &&
+    (!uv || packedAttribute(attributes.uv, 2, count)) && (!color || packedAttribute(attributes.color, 3, count))
 }
 
 export function mergePropMeshKey(mesh: THREE.Mesh<THREE.BufferGeometry, THREE.Material>, stable = false,
@@ -111,33 +108,6 @@ export function changedMergeMember(member: MergeMember): boolean {
     || attributes.some(({ name, attribute, version }) => geometry.getAttribute(name) !== attribute || attribute.version !== version)
 }
 
-/** Always transform the original attributes. Repeated moves must not
- * accumulate rounding error on the shared render buffer. */
-export function writeTransform(target: THREE.BufferGeometry, offset: number, source: THREE.BufferGeometry, matrix: THREE.Matrix4,
-  scratch = new THREE.Matrix3()) {
-  // compatibleGeometry guarantees tightly packed, unnormalized float triples.
-  const position = target.getAttribute('position').array, normal = target.getAttribute('normal').array
-  const points = source.getAttribute('position').array, normals = source.getAttribute('normal').array
-  const m = matrix.elements, n = scratch.getNormalMatrix(matrix).elements
-  for (let i = 0, j = offset * 3; i < points.length; i += 3, j += 3) {
-    // Same order and perspective divide as Vector3.applyMatrix4. Retain
-    // inverse-transpose normalization for unequal scale and shear.
-    const x = points[i], y = points[i + 1], z = points[i + 2]
-    const w = 1 / (m[3] * x + m[7] * y + m[11] * z + m[15])
-    position[j] = (m[0] * x + m[4] * y + m[8] * z + m[12]) * w
-    position[j + 1] = (m[1] * x + m[5] * y + m[9] * z + m[13]) * w
-    position[j + 2] = (m[2] * x + m[6] * y + m[10] * z + m[14]) * w
-    const a = normals[i], b = normals[i + 1], c = normals[i + 2]
-    const nx = n[0] * a + n[3] * b + n[6] * c
-    const ny = n[1] * a + n[4] * b + n[7] * c
-    const nz = n[2] * a + n[5] * b + n[8] * c
-    const inv = 1 / (Math.sqrt(nx * nx + ny * ny + nz * nz) || 1)
-    normal[j] = nx * inv
-    normal[j + 1] = ny * inv
-    normal[j + 2] = nz * inv
-  }
-}
-
 // Keep the members which moved, not a second copy of their vertex buffers.
 // A depth pass can then bound their displacement since its last capture.
 const moving = new WeakMap<THREE.BufferGeometry, Set<MergeMember>>()
@@ -191,9 +161,7 @@ export function buildMergedPropGeometry(members: MergeMember[], pulse?: THREE.Bu
     writeTransform(geometry, offset, part, matrix, normalMatrix)
     if (local) local.set(part.getAttribute('position').array, offset * 3)
     if (uv) uv.set(part.getAttribute('uv').array, offset * 2)
-    if (indices && part.index) {
-      for (let i = 0; i < part.index.count; i++) indices[cursor++] = part.index.getX(i) + offset
-    }
+    if (indices && part.index) cursor = copyOffsetIndices(indices, cursor, part.index, offset)
     if (pulse) { offset += count; continue }
     const { r, g, b } = material.color
     const input = material.vertexColors ? part.getAttribute('color').array : undefined

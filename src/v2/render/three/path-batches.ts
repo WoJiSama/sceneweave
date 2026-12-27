@@ -1,5 +1,5 @@
 import * as THREE from 'three'
-import { writeTransform } from './merged-prop-mesh.js'
+import { copyOffsetIndices, packedAttribute, writeTransform } from './packed-vertices.js'
 import { setGeometryBounds } from './geometry-bounds.js'
 import { mergedSurfaceDetail } from './surface-detail.js'
 import { finishBuild } from './build-steps.js'
@@ -23,10 +23,7 @@ function* pathGeometry(batch: Part[], path: THREE.Group, local: boolean) {
     const { position, normal, uv, color } = geometry.attributes
     if (!geometry.index || Object.keys(geometry.morphAttributes).length ||
       Object.keys(geometry.attributes).length !== (colored ? 4 : 3) ||
-      !(position instanceof THREE.BufferAttribute) || !(normal instanceof THREE.BufferAttribute) || !(uv instanceof THREE.BufferAttribute) ||
-      position.itemSize !== 3 || normal.itemSize !== 3 || uv.itemSize !== 2 || normal.count !== position.count || uv.count !== position.count ||
-      !(position.array instanceof Float32Array) || !(normal.array instanceof Float32Array) || !(uv.array instanceof Float32Array) ||
-      position.normalized || normal.normalized || uv.normalized ||
+      !packedAttribute(position, 3) || !packedAttribute(normal, 3, position.count) || !packedAttribute(uv, 2, position.count) ||
       colored && (!(color instanceof THREE.BufferAttribute) || !(color.array instanceof Uint8Array) ||
         !color.normalized || color.itemSize !== 3 || color.count !== position.count)) return
     count += position.count
@@ -59,8 +56,7 @@ function* pathGeometry(batch: Part[], path: THREE.Group, local: boolean) {
     uvs.set(uv.array, offset * 2)
     colors?.set(color.array, offset * 3)
     grain?.set(position.array, offset * 3)
-    const ids = mesh.geometry.index!
-    for (let i = 0; i < ids.count; i++) index[cursor++] = ids.getX(i) + offset
+    cursor = copyOffsetIndices(index, cursor, mesh.geometry.index!, offset)
     offset += position.count
   }
   setGeometryBounds(result, positions)

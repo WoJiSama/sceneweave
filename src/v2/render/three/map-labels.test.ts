@@ -53,4 +53,50 @@ describe('map labels across a composed world', () => {
     expect(ctx.fillText.mock.calls.map(call => call[0])).toEqual(['采石场'])
     expect(trace).toHaveBeenCalledTimes(2)
   })
+
+  it('tests visibility only for signs that fit, but rechecks the moving sight line before every draw', () => {
+    const { ground } = model()
+    const quarry = ground.terrainAreas.find(area => area.id === 'quarry')!
+    const areas = Array.from({ length: 100 }, (_, i) => ({ ...quarry, id: 'q' + i, mapLabel: { name: 'sign ' + i } }))
+    const view = { ...ground, terrainAreas: areas }
+    const ctx = { setTransform: vi.fn(), clearRect: vi.fn(), measureText: vi.fn(() => ({ width: 48 })),
+      beginPath: vi.fn(), roundRect: vi.fn(), fill: vi.fn(), stroke: vi.fn(), fillText: vi.fn() }
+    const label = new MapLabelLayer3D({ getContext: () => ctx, ownerDocument: {} } as unknown as HTMLCanvasElement, 'full')
+    const camera = new PerspectiveCamera(45, 1, .05, 200)
+    const shelter = { maxHeight: 5, contains: () => false, exposedFraction: vi.fn(() => 1) }
+    const drawAt = (x: number) => {
+      camera.position.set(x, 8, 8)
+      camera.lookAt(x, -6, 7)
+      camera.updateMatrixWorld()
+      label.draw(view, camera, 600, 600, 'exterior', shelter)
+    }
+    drawAt(7)
+    drawAt(7.05)
+    expect(shelter.exposedFraction).toHaveBeenCalledTimes(2)
+    expect(ctx.measureText).toHaveBeenCalledTimes(100)
+    expect(ctx.fillText.mock.calls.map(call => call[0])).toEqual(['sign 0', 'sign 0'])
+    shelter.exposedFraction.mockReturnValueOnce(.5)
+    drawAt(7.1)
+    expect(ctx.fillText.mock.calls.at(-1)?.[0]).toBe('sign 1')
+    expect(shelter.exposedFraction).toHaveBeenCalledTimes(4)
+    drawAt(50)
+    drawAt(51)
+    expect(shelter.exposedFraction).toHaveBeenCalledTimes(4)
+    expect(ctx.fillText).toHaveBeenCalledTimes(3)
+    expect(ctx.clearRect).toHaveBeenCalledTimes(3)
+  })
+
+  it('leaves an empty label canvas idle while orbiting', () => {
+    const { other } = model()
+    const getContext = vi.fn()
+    const layer = new MapLabelLayer3D({ getContext, ownerDocument: {} } as unknown as HTMLCanvasElement, 'auto')
+    const camera = new PerspectiveCamera()
+    for (let i = 0; i < 60; i++) {
+      camera.position.set(i, 8, -5)
+      camera.lookAt(7, 0, 7)
+      camera.updateMatrixWorld()
+      layer.draw(other, camera, 900, 900, 'floor')
+    }
+    expect(getContext).not.toHaveBeenCalled()
+  })
 })

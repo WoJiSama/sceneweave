@@ -28,39 +28,55 @@ export function overlapsWaterBounds(a: WaterBounds, b: WaterBounds): boolean {
 /** Query only nearby planar polygons. Broad sheets take one slot instead of occupying every bin. */
 export function indexWaterBounds<T extends { bounds: WaterBounds }>(entries: readonly T[]) {
   const stride = 8000
-  const wide: T[] = [], cells = new Map<string, T[]>()
+  const wide: T[] = [], columns = new Map<number, Map<number, T[]>>()
   const slots = ({ minX, minY, maxX, maxY }: WaterBounds) =>
     [Math.floor(minX / stride), Math.floor(minY / stride), Math.floor(maxX / stride), Math.floor(maxY / stride)] as const
   for (const entry of entries) {
     const [left, top, right, bottom] = slots(entry.bounds)
     if ((right - left + 1) * (bottom - top + 1) > 32) { wide.push(entry); continue }
-    for (let x = left; x <= right; x++) for (let y = top; y <= bottom; y++) {
-      const key = `${x}/${y}`
-      const cell = cells.get(key)
-      if (cell) cell.push(entry)
-      else cells.set(key, [entry])
+    for (let x = left; x <= right; x++) {
+      let column = columns.get(x)
+      if (!column) columns.set(x, column = new Map())
+      for (let y = top; y <= bottom; y++) {
+        const cell = column.get(y)
+        if (cell) cell.push(entry)
+        else column.set(y, [entry])
+      }
     }
   }
   const query = (bounds: WaterBounds): T[] => {
     const [left, top, right, bottom] = slots(bounds)
     if ((right - left + 1) * (bottom - top + 1) > 64) return entries.filter(entry => overlapsWaterBounds(entry.bounds, bounds))
     const nearby = new Set(wide.filter(entry => overlapsWaterBounds(entry.bounds, bounds)))
-    for (let x = left; x <= right; x++) for (let y = top; y <= bottom; y++) {
-      for (const entry of cells.get(`${x}/${y}`) ?? []) if (overlapsWaterBounds(entry.bounds, bounds)) nearby.add(entry)
+    for (let x = left; x <= right; x++) {
+      const column = columns.get(x)
+      if (!column) continue
+      for (let y = top; y <= bottom; y++) {
+        for (const entry of column.get(y) ?? []) if (overlapsWaterBounds(entry.bounds, bounds)) nearby.add(entry)
+      }
     }
     return [...nearby]
   }
-  function atPoint(point: PointMm, visit: (entry: T) => void) {
-    if (entries.length < 8) {
-      for (const entry of entries) visit(entry)
-      return
-    }
-    const key = `${Math.floor(point.x / stride)}/${Math.floor(point.y / stride)}`
-    for (const entry of cells.get(key) ?? []) visit(entry)
-    for (const entry of wide) {
+  function visitInside(items: readonly T[], x: number, y: number, visit: (entry: T) => void) {
+    for (let i = 0; i < items.length; i++) {
+      const entry = items[i]
       const { minX, minY, maxX, maxY } = entry.bounds
-      if (point.x >= minX && point.y >= minY && point.x <= maxX && point.y <= maxY) visit(entry)
+      if (x >= minX && x <= maxX && y >= minY && y <= maxY) visit(entry)
     }
+  }
+  // Terrain probes tend to stay in one cell for many samples. Keep only
+  // the bucket, never a point result, and preserve local-before-wide order.
+  let lastX = NaN, lastY = NaN, cell: T[] | undefined
+  function atPoint({ x, y }: PointMm, visit: (entry: T) => void) {
+    if (entries.length < 8) return visitInside(entries, x, y, visit)
+    const col = Math.floor(x / stride), row = Math.floor(y / stride)
+    if (col !== lastX || row !== lastY) {
+      lastX = col
+      lastY = row
+      cell = columns.get(col)?.get(row)
+    }
+    if (cell) visitInside(cell, x, y, visit)
+    if (wide.length) visitInside(wide, x, y, visit)
   }
   return Object.assign(query, { atPoint })
 }

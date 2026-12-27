@@ -166,6 +166,9 @@ describe('lazy built-in model loading', () => {
     expect(load).toHaveBeenCalledTimes(3)
     expect(meshes[0].material.map!.source).toBe(meshes[1].material.map!.source)
     expect(meshes[2].material.map!.source).not.toBe(meshes[1].material.map!.source)
+    const original = meshes[0].material.map!
+    original.needsUpdate = true
+    const revision = original.source.version
     const owners = [newTracker(), newTracker()]
     const [a, b] = owners.map((owner, i) => {
       const copy = owner.trackObject(clonePackAssetScene(models[i], owner))
@@ -174,6 +177,12 @@ describe('lazy built-in model loading', () => {
     a.wrapS = THREE.RepeatWrapping
     a.colorSpace = THREE.SRGBColorSpace
     expect(a.source).toBe(b.source)
+    expect(a.source.version).toBe(revision)
+    expect(a.version).toBeGreaterThan(0)
+    expect(b.version).toBeGreaterThan(0)
+    a.needsUpdate = true
+    expect(original.source.version).toBe(revision + 1)
+    expect(b.source.version).toBe(revision + 1)
     expect(b.wrapS).not.toBe(a.wrapS)
     expect(b.colorSpace).not.toBe(a.colorSpace)
     const retire = vi.spyOn(b, 'dispose')

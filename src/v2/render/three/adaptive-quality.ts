@@ -13,6 +13,8 @@ const steps = [
   { ratio: .64, detail: .4, pixelCap: 960_000, sun: 768, sunMs: 150, mirrorArea: Infinity, mirrorMs: 0, ao: 0, tiles: 0 },
 ] as const
 
+const defaultFrameMs = 1000 / 60
+
 export function passBudget(detail = 1) {
   return steps.find(step => detail >= step.detail) ?? steps[steps.length - 1]
 }
@@ -28,10 +30,15 @@ export function applySunShadowBudget(shadow: DirectionalLightShadow, maximum: nu
 
 export class AdaptiveQuality {
   private frames: number[] = []
+  private frameBudgetMs = defaultFrameMs
+  private candidateMs = 0
+  private missingCadence = 0
+  private sampledFrames = 0
+  private slowFrames = 0
   private duration = 0
   private late = 0
   private spare = 0
-  private readonly recovery: { ms: number; count: number; over17: number; over18: number }[] = []
+  private readonly recovery: { ms: number; count: number; aboveMedianLimit: number; aboveP95Limit: number }[] = []
   private cooldown = 0
   private enabled = false
   private index = 0
@@ -54,6 +61,9 @@ export class AdaptiveQuality {
 
   resetSample() {
     this.frames.length = this.duration = this.late = this.spare = 0
+    this.candidateMs = this.missingCadence = this.sampledFrames = this.slowFrames = 0
+    this.frameBudgetMs = defaultFrameMs
+    this.p95 = this.p99 = 0
     this.recovery.length = 0
     this.warmup = 500
     this.cooldown = 0
@@ -62,6 +72,7 @@ export class AdaptiveQuality {
   sample(gap: number, ignore = false): boolean {
     if (ignore || !Number.isFinite(gap) || gap <= 0 || gap >= 1000) {
       this.frames.length = this.duration = this.late = this.spare = 0
+      this.candidateMs = this.missingCadence = 0
       this.recovery.length = 0
       return false
     }
@@ -79,11 +90,16 @@ export class AdaptiveQuality {
     const time = this.duration
     this.p95 = percentile(.95)
     this.p99 = percentile(.99)
+    this.observeCadence(frames, percentile(.2))
+    const scale = this.frameBudgetMs / defaultFrameMs
+    this.sampledFrames = frames.length
+    this.slowFrames = 0
+    for (const ms of frames) if (ms > 20 * scale) this.slowFrames++
     const p80 = percentile(.8), median = percentile(.5)
     // One pipeline compilation or a single save hiccup is not a trend.
-    const slow = p80 > 23 || median > 20
+    const slow = p80 > 23 * scale || median > 20 * scale
     const recover = this.enabled && !this.cooldown && !this.retry && this.index > 0
-      && this.hasHeadroom(frames, time) && !slow
+      && this.hasHeadroom(frames, time, scale) && !slow
     this.frames.length = this.duration = 0
     if (!this.enabled || this.cooldown) return false
     this.late = slow ? this.late + time : 0
@@ -99,26 +115,57 @@ export class AdaptiveQuality {
     return true
   }
 
+  /** Require a repeatable cluster of fast RAF intervals in two successive
+   * windows. A few unusually early callbacks must not change a 60 Hz budget.
+   * Forget an absent cadence before downgrading on a slower display. */
+  private observeCadence(frames: number[], fast: number) {
+    const previous = this.frameBudgetMs
+    if (previous < defaultFrameMs) {
+      const observed = frames.some(ms => Math.abs(ms - previous) < previous * .08)
+      this.missingCadence = observed ? 0 : this.missingCadence + 1
+      if (this.missingCadence >= 3) this.frameBudgetMs = defaultFrameMs
+    }
+    let count = 0, total = 0
+    if (fast >= 2.5 && fast <= 14) {
+      for (const ms of frames) {
+        if (Math.abs(ms - fast) > fast * .06) continue
+        total += ms
+        count++
+      }
+    }
+    const candidate = count >= frames.length * .25 ? total / count : 0
+    if (candidate && Math.abs(candidate - this.candidateMs) <= candidate * .05 &&
+      Math.abs(candidate - previous) > previous * .08) this.frameBudgetMs = (candidate + this.candidateMs) / 2
+    this.candidateMs = candidate
+    if (previous !== this.frameBudgetMs) {
+      this.missingCadence = this.late = this.spare = 0
+      this.recovery.length = 0
+    }
+  }
+
+  /** Leave the same fraction of the frame for the compositor at high refresh. */
+  get workBudgetMs() { return 14 * (this.frameBudgetMs / defaultFrameMs) }
+
   /** Apply the same p50 / p95 limits to the complete trailing 8 s. At 60 Hz
    * two dropped frames can distort the p95 of a single half-second bucket. */
-  private hasHeadroom(frames: number[], ms: number) {
-    let over17 = 0, over18 = 0
+  private hasHeadroom(frames: number[], ms: number, scale: number) {
+    let aboveMedianLimit = 0, aboveP95Limit = 0
     for (const gap of frames) {
-      if (gap > 17) over17++
-      if (gap > 18) over18++
+      if (gap > 17 * scale) aboveMedianLimit++
+      if (gap > 18 * scale) aboveP95Limit++
     }
-    this.recovery.push({ ms, count: frames.length, over17, over18 })
+    this.recovery.push({ ms, count: frames.length, aboveMedianLimit, aboveP95Limit })
     this.spare += ms
     if (this.spare < 8000) return false
     while (this.spare - this.recovery[0].ms >= 8000) this.spare -= this.recovery.shift()!.ms
     let count = 0
-    over17 = over18 = 0
+    aboveMedianLimit = aboveP95Limit = 0
     for (const bucket of this.recovery) {
       count += bucket.count
-      over17 += bucket.over17
-      over18 += bucket.over18
+      aboveMedianLimit += bucket.aboveMedianLimit
+      aboveP95Limit += bucket.aboveP95Limit
     }
-    return over17 * 2 <= count && over18 * 20 <= count
+    return aboveMedianLimit * 2 <= count && aboveP95Limit * 20 <= count
   }
 
   get detail() { return this.enabled ? steps[this.index].detail : 1 }
@@ -131,6 +178,7 @@ export class AdaptiveQuality {
   }
 
   metrics() {
-    return { automatic: this.enabled, detailScale: this.detail, level: this.index, changes: this.switches, p95Ms: this.p95, p99Ms: this.p99 }
+    return { automatic: this.enabled, detailScale: this.detail, level: this.index, changes: this.switches, p95Ms: this.p95, p99Ms: this.p99,
+      frameBudgetMs: this.frameBudgetMs, sampledFrames: this.sampledFrames, slowFrames: this.slowFrames }
   }
 }

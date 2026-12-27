@@ -4,7 +4,7 @@ import {
 import { terrainRange } from './analysis.js'
 import { islandContacts } from './excavation.js'
 import { advance, difference, fluidRing, unit, type FluidRing } from './fluid-geometry.js'
-import type { GeologyV2 } from './geology.js'
+import { clearanceCeiling, type GeologyV2 } from './geology.js'
 import { islandMorphology, type IslandRoot } from './island-morphology.js'
 import type { RockMassProtectionIndex } from './rock-mass-protection.js'
 import {
@@ -61,9 +61,7 @@ function clearance(view: WorldViewV2, scene: AudienceSceneV2 | undefined, geolog
     for (const floor of lower) {
       if (floor.high + 2200 <= minimum) continue
       const bounds = { x: box.minX, y: box.minY, width: box.maxX - box.minX, height: box.maxY - box.minY }
-      for (const { a, b, c } of geology.facetsIn(floor.id, bounds, minimum - 2200)) {
-        minimum = Math.max(minimum, Math.ceil(Math.max(a.elevationMm, b.elevationMm, c.elevationMm)) + 2200)
-      }
+      minimum = clearanceCeiling(geology, floor.id, bounds, minimum - 2200) + 2200
     }
     return minimum
   }
@@ -86,13 +84,17 @@ function contacts(at: Sample, p: PointMm, shape: RockMassArchetype, [w, d, h]: R
   return bands
 }
 
-function fitLevel(box: RockMassBoxProxyMm, protection: RockMassProtectionIndex, bands: Interval[],
+function fitLevel(box: RockMassBoxProxyMm, protection: RockMassProtectionIndex, contacts: () => Interval[],
   minimum: number, maximum: number, target: number, pad: number) {
   const half = box.maxElevationMm
-  if (bands.length < 2 || minimum + 2 * half > maximum) return
+  if (minimum + 2 * half > maximum) return
   let best: number | undefined
+  let bands: Interval[] | undefined
   function gap(bottom: number, top: number) {
     if (bottom + 2 * half > top) return
+    // A shaft, landing or waterfall may already occupy the whole vertical
+    // interval. Probe the fitted shell only for a gap that can hold a stone.
+    bands ??= contacts()
     for (let i = 1; i < bands.length; i++) for (let j = 0; j < i; j++) {
       const low = Math.max(bottom + half, bands[i].low, bands[j].low)
       const high = Math.min(top - half, bands[i].high, bands[j].high)
@@ -375,30 +377,47 @@ export function collectIslandRockCandidates(
       const roll = coast || zone === 'shaft' ? Math.sign(bedding.roll) * (2.03 + .44 * rand(6)) * ROCK_DEG
         : root ? rockShallowDip(bedding.roll) : bedding.roll
       const id = 'rock:' + floorId + ':island:' + hostId + ':' + x + ':' + y + ':' + zone
+      const defaultWrap = lip ? 570 + 300 * rand(9) : 770 + 330 * rand(9)
+      const crownOffset = 70 + 15 * rand(11)
+      const turn = coast || zone === 'shaft' ? 0 : (rand(8) - .5) * .24
 
       function seat(dimensions: RockSizeMm, fit: RockFitHint) {
         const { slide = 0, lift = 0, insetMm = 0, archetype = shape } = fit
-        const wrap = fit.wrapMm ?? (lip ? 570 + 300 * rand(9) : 770 + 330 * rand(9))
+        const wrap = fit.wrapMm ?? defaultWrap
         const inset = coast ? Math.max(50, dimensions[1] * ROCK_SHAPE_CONTRACTS[archetype].frontZ - wrap) : insetMm
         const strike = { x: outward.y, y: -outward.x }
         const p = round(advance(advance(anchor, strike, slide), outward, -inset))
         const span = sameHost(p)
         if (!span || span.topElevationMm - span.bottomElevationMm < 140) return
-        const yaw = Math.atan2(outward.x, outward.y) + (coast || zone === 'shaft' ? 0 : (rand(8) - .5) * .24)
+        const yaw = Math.atan2(outward.x, outward.y) + turn
         const rotation: RockRotationRad = [pitch, yaw, roll]
         const box = rockProxyBox({ ...p, elevationMm: 0 }, dimensions, rotation)
         const top = span.topElevationMm
         const crest = lip && !fit.part ? sameHost(advance(p, outward, inset - 25))?.topElevationMm : top
         if (crest === undefined) return
-        const minimum = Math.max(Math.ceil(top - depth), minimumAt(top, authored, box))
         const maximum = Math.floor(top + 1e-6) - (lip ? 5 : 60)
-        if (minimum + 2 * box.maxElevationMm > maximum) return
+        const half = box.maxElevationMm
+        const shallowest = Math.ceil(top - depth)
+        if (shallowest + 2 * half > maximum) return
+        const crown = coast ? rockActualCrownMm(archetype, dimensions, pitch, roll) : 0
+        const contactLimit = fit.part ? 2050 : 110
+        if (lip) {
+          const high = maximum - half
+          if (Math.max(top, crest) - high - crown > contactLimit) return
+          // Any seat still touching the lip must cover this common core.
+          // Widen the allowed range by one millimetre for rounding. Reject a
+          // protected core before fitting the underside or sampling lower decks.
+          const low = Math.max(shallowest + half, Math.floor(Math.max(top, crest) - crown - contactLimit) - 1)
+          if (high - half <= low + half && protection.intersects({ ...box,
+            minElevationMm: high - half, maxElevationMm: low + half })) return
+        }
+        const minimum = Math.max(shallowest, minimumAt(top, authored, box))
+        if (minimum + 2 * half > maximum) return
         const available = top - minimum
-        const toe = rockActualToeMm(archetype, dimensions, pitch, roll)
-        const crown = rockActualCrownMm(archetype, dimensions, pitch, roll)
+        const toe = coast ? 0 : rockActualToeMm(archetype, dimensions, pitch, roll)
         let target: number
         if (coast) {
-          target = Math.min(top, crest) - (70 + 15 * rand(11)) - crown
+          target = Math.min(top, crest) - crownOffset - crown
         } else if (root) {
           if (!dominant && !primary) return
           target = (dominant ? top - available * root.fraction :
@@ -411,10 +430,13 @@ export function collectIslandRockCandidates(
           const drop = Math.min(.77, fraction + shallow * Math.min(.045, inward * .12))
           target = Math.max(limit, top - available * drop + lift) - toe
         }
-        const bands = contacts(solid, p, archetype, dimensions, rotation)
-        const elevationMm = fitLevel(box, protection, bands, minimum, maximum, target, rim ? 80 : 1)
+        if (root && (target - (maximum - half) > available * .028 || minimum + half - target > available * .028)) return
+        if (!coast && !root && (maximum - half < target - available * .04 ||
+          minimum + half + toe > span.bottomElevationMm - 35)) return
+        const elevationMm = fitLevel(box, protection, () => contacts(solid, p, archetype, dimensions, rotation),
+          minimum, maximum, target, rim ? 80 : 1)
         if (elevationMm === undefined) return
-        if (lip && Math.max(top, crest) - elevationMm - crown > (fit.part ? 2050 : 110)) return
+        if (lip && Math.max(top, crest) - elevationMm - crown > contactLimit) return
         if (root && Math.abs(elevationMm - target) > available * .028) return
         if (!coast && !root && (elevationMm < target - available * .04 || elevationMm + toe > span.bottomElevationMm - 35)) return
         return { point: { ...p, elevationMm }, pitch, yaw, roll, maximum, minimum }

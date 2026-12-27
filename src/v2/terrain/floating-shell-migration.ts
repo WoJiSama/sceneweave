@@ -1,5 +1,5 @@
 import {
-  filterSceneForAudience, hasNonZeroHeightfield, type GroundSupportV2, type WorldDocumentV2,
+  filterSceneForAudience, hasNonZeroHeightfield, isLayerHidden, type GroundSupportV2, type WorldDocumentV2,
 } from '@sceneweave/core'
 import { compileGeology } from './geology.js'
 import { groundPaints } from './floating.js'
@@ -19,6 +19,13 @@ export function migrateFloatingShells(doc: WorldDocumentV2): WorldDocumentV2 {
   const painted = new Set(doc.terrainAreas.filter(area => layers.has(area.floorId) && implicit(area.groundSupport)).map(area => area.floorId))
   if (!sculpted.length && !painted.size) return doc
   const sculptedIds = new Set(sculpted.map(floor => floor.id))
+  // An unmasked public paint with no enclosing space suppresses sculpted
+  // fallback for both audiences. No legacy shape exists to migrate there.
+  if (!painted.size && !doc.extensions && !doc.privacyMasks.length && !doc.rooms.some(r => r.visibility !== 'public')) {
+    const exposed = new Set(doc.terrainAreas.filter(a => a.kind === 'ground' && a.visibility === 'public' &&
+      a.spaceId === undefined && !isLayerHidden(doc.layers, a.layerId)).map(a => a.floorId))
+    if (sculpted.every(floor => exposed.has(floor.id))) return doc
+  }
   const gmScene = filterSceneForAudience(doc, 'gm')
   const playerScene = filterSceneForAudience(doc, 'player')
   // An implicit painted support still needs the full two-audience clearance

@@ -69,7 +69,10 @@ function rockExtentMm({ cos, sin, halfWidthMm, halfDepthMm }: RockEllipse, x: nu
   return Math.min(2500, Math.hypot((x * cos + y * sin) * halfWidthMm, (y * cos - x * sin) * halfDepthMm))
 }
 
-export function createFluidContacts(view: WorldViewV2, options: FluidContactOptions) {
+type ContactView = Pick<WorldViewV2, 'grid' | 'floor' | 'environment' | 'terrainAreas' | 'rooms' | 'props' |
+  'paths' | 'walls' | 'relations' | 'derivedRelations' | 'excavations'>
+
+export function createFluidContacts(view: ContactView, options: FluidContactOptions) {
   const { nearby, isFullyMasked, pierBottomMm, liquidLevelsAt } = options
   const grid = getTacticalGrid(view)
   const solids: SolidContact[] = []
@@ -218,8 +221,9 @@ export function createFluidContacts(view: WorldViewV2, options: FluidContactOpti
   }
 
   const index = spatialIndex(solids, contact => contact.shape.bounds)
-  const obstacleIndex = spatialIndex(solids.filter(solid => solid.obstacle), solid =>
-    padBounds(solid.shape.bounds, Math.min(6000, solid.obstacle!.radiusMm * 5 + 400)))
+  const wakeBounds = (solid: SolidContact) =>
+    padBounds(solid.shape.bounds, Math.min(6000, solid.obstacle!.radiusMm * 5 + 400))
+  const obstacleIndex = spatialIndex(solids.filter(solid => solid.obstacle), wakeBounds)
 
   // Only obstacles crossing this water level affect the horizontal flow.
   // Moving a dry rock up a hill must not invalidate every sample in the river.
@@ -253,6 +257,14 @@ export function createFluidContacts(view: WorldViewV2, options: FluidContactOpti
     return index.search(pointBounds(point, radiusMm), solid => ringDistance(solid.shape, point, radiusMm + 1e-6) <= radiusMm)
   }
 
+  // Unlike a wake, dry footprints and elevated decks also exclude plants.
+  // Match blocksDecoration's full index, including unprotected contacts.
+  function decorationInputs(bounds: BoundsMm) {
+    const shapes: PointMm[][] = []
+    index.search(bounds, solid => { shapes.push(solid.shape.points) })
+    return shapes
+  }
+
   function reaction(point: PointMm, levelMm: number, flow: PointMm) {
     let obstacle01 = 0, wake01 = 0, turn = 0
     obstacleIndex.search(pointBounds(point), solid => {
@@ -282,14 +294,15 @@ export function createFluidContacts(view: WorldViewV2, options: FluidContactOpti
 
   // Match the same spatial query as reaction(). Preserve traversal order for overlapping wakes.
   function obstacleInputs(bounds: BoundsMm, levelMm: number) {
-    const inputs: unknown[] = []
+    const inputs: { key: string; bounds: BoundsMm }[] = []
     obstacleIndex.search(bounds, solid => {
-      if (intersectsSurface(solid, levelMm)) inputs.push([solid.shape.points, solid.obstacle])
+      if (!intersectsSurface(solid, levelMm)) return
+      inputs.push({ key: JSON.stringify([solid.shape.points, solid.obstacle]), bounds: wakeBounds(solid) })
     })
     return inputs
   }
 
-  return { at, cuts, blocksDecoration, reaction, obstacleInputs }
+  return { at, cuts, blocksDecoration, decorationInputs, reaction, obstacleInputs }
 }
 
 function spanBounds({ startMm, endMm }: FluidCenterlineSegmentMm) { return segmentBounds(startMm, endMm) }

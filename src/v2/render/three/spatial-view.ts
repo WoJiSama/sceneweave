@@ -16,7 +16,7 @@ export function spaceVector(p: WorldPointMm) {
 }
 
 /** The host may pass a layer-filtered copy. Never bind a GM field to a player floor. */
-export function spatialViews(view: WorldViewV2, context?: Context) {
+export function spatialViews(view: WorldViewV2, context?: Context, overviewOnly = false) {
   if (!context) return { view, siblings: [] as WorldViewV2[] }
   const { scene, composition } = context
   if (scene.audience !== view.audience || scene.sourceId !== view.sourceId
@@ -26,17 +26,20 @@ export function spatialViews(view: WorldViewV2, context?: Context) {
   }
   const world = composition === 'world'
   const enclosures = (world ? scene.enclosures : view.enclosures ?? []).filter(e => !isLayerHidden(view.layers, e.layerId))
-  const geology = geologyForView(scene.floors.find(v => v.floor.id === view.floor.id)!)
+  const geology = !overviewOnly && geologyForView(scene.floors.find(v => v.floor.id === view.floor.id)!)
+  function bind(copy: WorldViewV2) {
+    if (!geology) return
+    bindGeologyToView(copy, geology)
+    bindRockMassScene(copy, scene)
+  }
   const siblings = world ? scene.floors.filter(v => v.floor.id !== view.floor.id).map(v => {
     // The active layer owns the only copy of each mask and shell.
     const copy = { ...v, enclosures, privacyVolumes: [], privacyMasks: v.privacyMasks }
-    bindGeologyToView(copy, geology)
-    bindRockMassScene(copy, scene)
+    bind(copy)
     return copy
   }) : []
   const copy = { ...view, enclosures, ...(world && { privacyVolumes: [...scene.privacyVolumes] }) }
-  bindGeologyToView(copy, geology)
-  bindRockMassScene(copy, scene)
+  bind(copy)
   return { view: copy, siblings }
 }
 
@@ -69,6 +72,19 @@ export function sameSpatialPrivacy(a?: Context, b?: Context) {
   const p = a.scene, q = b.scene
   return p === q || (p.sourceId === q.sourceId && p.audience === q.audience && p.floors.length === q.floors.length &&
     sameJsonValue(p.privacyVolumes, q.privacyVolumes) && p.floors.every((v, i) => sameFloorPrivacy(v, q.floors[i])))
+}
+
+/** The first sculpt on a legacy map can introduce a spatial projection.
+ * Keep the current GM frame while preparing that projection or its undo,
+ * only when the one visible floor has exactly the same disclosure rules. */
+export function sameSingleFloorPrivacy(before: WorldViewV2, after: WorldViewV2, a?: Context, b?: Context) {
+  const context = a ?? b
+  if (!context || (a && b) || context.staticExport || context.composition !== 'single' ||
+    before.audience !== 'gm' || after.audience !== 'gm' || before.privacyMasks.length || after.privacyMasks.length ||
+    before.privacyVolumes?.length || after.privacyVolumes?.length) return false
+  const { scene } = context
+  return scene.audience === 'gm' && scene.sourceId === before.sourceId && !scene.privacyVolumes.length &&
+    scene.floors.length === 1 && sameFloorPrivacy(before, after) && sameFloorPrivacy(before, scene.floors[0])
 }
 
 function plainLights(before: WorldViewV2, after: WorldViewV2) {

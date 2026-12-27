@@ -10,6 +10,9 @@ interface CaptureHook { scope: object; compile: Compile; upstream: Compile; deta
 const hooks = new WeakMap<THREE.Material, CaptureHook>()
 const staged = new WeakMap<object, Set<THREE.Material>>()
 const returns = new WeakMap<object, THREE.IUniform<THREE.Color>>()
+// Neighbouring materials commonly submit the same GLSL with different
+// uniforms. Keep one exact source per pass, never the material or uniforms.
+const fragments = new WeakMap<object, { source: string; sky: boolean; ground: boolean; shader: string }>()
 
 // A batch can inherit another material's hook. Follow the sky visibility
 // binding, which always belongs to the terrain tracker, across those copies.
@@ -53,8 +56,13 @@ export function requiresResolvedAlpha(material: THREE.Material) {
 /** Decorate the final lit shader, after the pack's indirect and AO operations.
  * Never encode in transmission, alpha-to-coverage, unlit or custom outputs. */
 export function installIndirectCapture(material: THREE.Material, scope: object) {
+  if (material && !requiresResolvedAlpha(material)) installOpaqueCapture(material, scope)
+}
+
+/** The transparent pass has already checked the current blend and transmission state. */
+export function installOpaqueCapture(material: THREE.Material, scope: object) {
   if (!(material instanceof THREE.MeshStandardMaterial || material instanceof THREE.MeshLambertMaterial ||
-    material instanceof THREE.MeshPhongMaterial) || requiresResolvedAlpha(material) || material.alphaToCoverage || !material.depthWrite) return
+    material instanceof THREE.MeshPhongMaterial) || material.alphaToCoverage || !material.depthWrite) return
   const installed = hooks.get(material)
   if (installed?.compile === material.onBeforeCompile && installed.scope === scope) return
   if (installed?.scope === scope && material.onBeforeCompile === installed.upstream) return stage(material, installed)
@@ -69,22 +77,39 @@ export function installIndirectCapture(material: THREE.Material, scope: object) 
   }
   const compile: THREE.Material['onBeforeCompile'] = function (this: THREE.Material, shader, renderer) {
     previous.call(this, shader, renderer)
-    let source = shader.fragmentShader
-    if (!source.includes('ReflectedLight reflectedLight') || !source.includes('#include <fog_fragment>')) return
+    const source = shader.fragmentShader
+    const sky = shader.uniforms.swSkyVisStrength
+    let result = fragments.get(scope)
+    if (!result || result.source !== source || result.sky !== !!sky) {
+      if (!source.includes('ReflectedLight reflectedLight') || !source.includes('#include <fog_fragment>')) return
+      const decorated = source.includes(marker)
+      const ground = !!sky && !decorated && source.includes('#include <lights_fragment_end>')
+      result = { source, sky: !!sky, ground, shader: decorated ? source : captureFragment(source, ground) }
+      fragments.set(scope, result)
+    }
     // A batch can copy an already decorated source. The outer binding wins.
-    Object.assign(shader.uniforms, indirectCaptureUniform(scope))
-    if (source.includes(marker)) return
-    if (shader.uniforms.swSkyVisStrength && source.includes('#include <lights_fragment_end>')) {
-      shader.uniforms.swGroundReturn = returnUniform(shader.uniforms.swSkyVisStrength)
-      source = 'uniform vec3 swGroundReturn;\n' + source.replace('#include <lights_fragment_end>', /* glsl */ `
+    shader.uniforms[A4_INDIRECT_CAPTURE_UNIFORM] = indirectCaptureUniform(scope)[A4_INDIRECT_CAPTURE_UNIFORM]
+    if (result.ground) shader.uniforms.swGroundReturn = returnUniform(sky)
+    shader.fragmentShader = result.shader
+  }
+  const hook = { scope, compile, upstream: previous, detail }
+  hooks.set(material, hook)
+  stage(material, hook)
+  if (plain) registerPlainOptics(material)
+  material.needsUpdate = true
+}
+
+function captureFragment(source: string, ground: boolean) {
+  if (ground) {
+    source = 'uniform vec3 swGroundReturn;\n' + source.replace('#include <lights_fragment_end>', /* glsl */ `
         #ifdef RE_IndirectDiffuse
           float facingGround = -dot(geometryNormal, viewMatrix[1].xyz);
           irradiance += swGroundReturn * smoothstep(-.18, .58, facingGround);
         #endif
         #include <lights_fragment_end>`)
-    }
-    const end = source.lastIndexOf('}')
-    shader.fragmentShader = marker + '\n' + source.slice(0, end) + /* glsl */ `
+  }
+  const end = source.lastIndexOf('}')
+  return marker + '\n' + source.slice(0, end) + /* glsl */ `
       #if defined(OPAQUE) && !defined(USE_TRANSMISSION)
       if (${A4_INDIRECT_CAPTURE_UNIFORM} > .5) {
         vec3 indirect = max(reflectedLight.indirectDiffuse, vec3(0.0));
@@ -100,12 +125,6 @@ export function installIndirectCapture(material: THREE.Material, scope: object) 
       }
       #endif
     ` + source.slice(end)
-  }
-  const hook = { scope, compile, upstream: previous, detail }
-  hooks.set(material, hook)
-  stage(material, hook)
-  if (plain) registerPlainOptics(material)
-  material.needsUpdate = true
 }
 
 export function stageIndirectCapture(root: THREE.Object3D, scope: object) {

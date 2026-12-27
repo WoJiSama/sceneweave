@@ -53,6 +53,36 @@ test('downloads each featured map as an editable project with four public story 
   await expect(page.locator('.sw-project-library .sw-empty-state')).toBeVisible()
 })
 
+test('keeps the opening orbit on the same canvas as the editable scene', async ({ page }) => {
+  allowLongThreeSequence(page, 2)
+  const file = new URL('../public/assets/home-scenes/projects/sky-island.sceneweave2.zip', import.meta.url)
+  const doc = importProjectArchiveV2(await readFile(file))
+  const opening = doc.opening3D
+  const pose = opening?.kind === 'viewpoint' && doc.cameraViewpoints?.find(v => v.id === opening.viewpointId)
+  if (!pose) throw new Error('Missing opening viewpoint')
+  const start = Math.atan2(pose.positionMm.x - pose.targetMm.x, pose.positionMm.y - pose.targetMm.y)
+  await page.goto('./')
+  await page.locator('[data-open-3d="sky-island"]').click()
+  const pane = page.locator('.sw-viewport-3d')
+  const early = pane.locator('[role="status"]').filter({ hasText: '正在加载细节' })
+  await expect(early).toBeVisible({ timeout: 30_000 })
+  const canvas = (await pane.locator('canvas').first().elementHandle())!
+  const box = (await canvas.boundingBox())!
+  const x = box.x + box.width * .5, y = box.y + box.height * .5
+  await page.mouse.move(x, y)
+  await page.mouse.down({ button: 'middle' })
+  await page.mouse.move(x + 100, y + 8, { steps: 4 })
+  await page.mouse.up({ button: 'middle' })
+  await expect(pane).toHaveAttribute('data-overview', 'true')
+  await expectThreeReady(page)
+  await expect(early).toHaveCount(0)
+  expect(await canvas.evaluate(el => el === document.querySelector('.sw-three-host canvas'))).toBe(true)
+  const metrics = (await page.evaluate(() => window.__sceneweave3dMetrics?.()))!
+  expect(Math.cos(metrics.azimuth! - start)).toBeLessThan(.999)
+  expect(metrics.effects?.performance?.installations).toBe(1)
+  expect(metrics.worldFloors).toBe(doc.floors.length)
+})
+
 for (const key of featuredKeys) {
   test(`opens ${key} directly in world mode and switches story views without saving`, async ({ page }) => {
     allowLongThreeSequence(page, 4)

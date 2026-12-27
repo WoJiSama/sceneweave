@@ -1,5 +1,5 @@
 import * as THREE from 'three'
-import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
+import { assembleArchitecture, boxShape, type ArchitecturalPart } from './architectural-parts.js'
 import type { BuildingV2, FacadeStyle3D, ThemePack3D, WallStyleKind, WallV2 } from '@sceneweave/core'
 import { terrainRandom } from './natural-samples.js'
 import type { ResourceTracker } from './resource-tracker.js'
@@ -78,26 +78,26 @@ function addFacadeMesh(group: THREE.Group, name: string, geometry: THREE.BufferG
 function cornerGeometry(
   { thickness, outward, length }: FacadeWall, { end, along }: FacadeCorner,
   width: number, bottom: number, height: number, relief: number,
-): THREE.BufferGeometry {
+): ArchitecturalPart {
   const inset = Math.min(0.008, thickness / 4)
-  const geometry = new THREE.BoxGeometry(width, height, inset + relief)
+  const shape = boxShape([width, height, inset + relief])
   const direction = end === 'start' ? 1 : -1
   const endpoint = end === 'start' ? 0 : length
   const face = outward * thickness / 2
   const centerZ = face + outward * (relief - inset) / 2
-  const positions = geometry.getAttribute('position')
-  for (let i = 0; i < positions.count; i++) {
-    const z = centerZ + positions.getZ(i)
-    const x = direction * positions.getX(i) < 0 ? endpoint + z * along : endpoint + face * along + direction * width
-    positions.setXYZ(i, x, bottom + height / 2 + positions.getY(i), z)
+  const positions = shape.vertices
+  for (let i = 0; i < positions.length; i += 3) {
+    const z = centerZ + positions[i + 2]
+    positions[i] = direction * positions[i] < 0 ? endpoint + z * along : endpoint + face * along + direction * width
+    positions[i + 1] += bottom + height / 2
+    positions[i + 2] = z
   }
-  geometry.computeVertexNormals()
-  return geometry
+  return { shape, at: [0, 0, 0] }
 }
 
 function addWallCorners(group: THREE.Group, wall: FacadeWall, corner: CornerFinish): void {
   const { outward, height, length, openings } = wall
-  const parts: THREE.BufferGeometry[] = []
+  const parts: ArchitecturalPart[] = []
   for (const join of wall.corners) {
     const { end, along, alternate } = join
     // The outer face extends away from a convex corner and stops short of a concave one.
@@ -123,9 +123,11 @@ function addWallCorners(group: THREE.Group, wall: FacadeWall, corner: CornerFini
     }
   }
   if (!parts.length) return
-  const geometry = mergeGeometries(parts)
-  for (const part of parts) part.dispose()
-  if (geometry) addFacadeMesh(group, 'wall-facade-corner', geometry, corner.material, true)
+  // Each course has its own vertices. One normal pass after combining is
+  // equivalent to recomputing the mitres on every temporary box.
+  const geometry = assembleArchitecture(parts)!
+  geometry.computeVertexNormals()
+  addFacadeMesh(group, 'wall-facade-corner', geometry, corner.material, true)
 }
 
 function exposedBase(wall: FacadeWall, inset: number): OpeningSpan[] {

@@ -14,12 +14,12 @@
 | 本机 MCP 测试 | `npm run test:mcp` | Node test runner 验证 stdio JSON-RPC 2.0 协议、受众隐私过滤与工作区路径隔离 |
 | 类型与生产构建 | `npm run typecheck` / `npm run build` | TypeScript 全量检查与 Vite 生产分包构建（`base: /sceneweave/`） |
 | 首页精选工程 | `npm run showcases:build -- --check` | 只在内存重建四份 ZIP 并比对发布文件。核对素材、编辑撤销、两种受众的机位和抵达点、飞瀑、围护体通行、暗门遮罩和叠洞。生产 E2E 另验首页 3 个 JS/CSS 响应合计低于 115 KiB gzip、相对 110,867 字节基线增量低于 819 字节，四张缩略图合计低于 180,000 字节。 [首页 E2E](../tests/studio-home.spec.ts) |
-| 打开卡顿 | `npm run bench:opening` | 空闲时串行冷开四张精选地图的 2D 和 3D。设置 `SCENEWEAVE_DIST` 与可选的 `SCENEWEAVE_BASELINE_DIST` 指向两个生产构建，交替测量三轮。每次打开的最长主线程任务、帧间隔和总等待分别写入 `work/opening-bench/`。加 `-- --budget` 检查每轮最长任务是否降至同轮基线的十分之一。 |
+| 打开卡顿 | `npm run bench:opening` | 空闲时串行冷开四张精选地图的 2D 和 3D。设置 `SCENEWEAVE_DIST` 与可选的 `SCENEWEAVE_BASELINE_DIST` 指向两个生产构建，交替测量三轮。记录从点击到首次可操作和完整就绪的时间、最长主线程任务、最大帧间隔，3D 另计视口出现到可以转镜的等待。简化场景只计转镜，完整帧还需核对楼层数、物件数和安装次数。结果写入 `work/opening-bench/`。加 `-- --budget` 逐图逐轮检查各耗时是否都降至对应基线的十分之一。 |
 | 立体地形 | `npm test -- src/v2/terrain` · `npm run test:e2e:production -- tests/escarpment-editor.spec.ts tests/spatial-world.spec.ts` | 检查岩体几何、浮岛岩壳与浏览器空间编辑。 [回归覆盖](#立体地形回归) |
 | 精选实机基准 | `npm run bench:showcases -- --budget` · `npm run check:showcase-glb` | 生产构建后分别设 `SCENEWEAVE_E2E_GPU=d3d11` 和 `vulkan`。High 首机位每图 3 轮各 120 帧，记录调用与三角面中位数、帧时间 P95、刷新峰值、冷开与机位切换。紧凑 GLB 须低于 25 MB 并可重读。 |
 | 开发环境 E2E | `npm run test:e2e` | Playwright 在开发服并行检查地图和棋子工坊。支持 `SCENEWEAVE_E2E_WORKERS` 覆盖并发数，本机自动启用硬件 ANGLE（可用 `SCENEWEAVE_E2E_GPU=off` 回退软件渲染）。 [起稿和扩图](../tests/map-start.spec.ts) · [地图场景](../tests/studio-v1.spec.ts) · [棋子场景](../tests/miniature-workshop.spec.ts) |
 | 生产构建 E2E | `npm run test:e2e:production` | 使用 `dist/` 的 `/sceneweave/` 预览全并行回归。设置 `SCENEWEAVE_CROSS_BROWSER=1` 可启用 Firefox 与 WebKit。 |
-| 编辑响应与卡顿 | `npm run build` 后单独运行 `npm run bench:edit` | 在 1440 × 900、像素比 1 的生产页面执行三轮真实键鼠操作，结果写入 `work/edit-latency.json`。任何动作的最长停顿超过 100 毫秒即失败。复测前另存上轮结果。 [基准脚本](../tools/edit-latency.mjs) |
+| 编辑响应与卡顿 | `npm run build` 后单独运行 `npm run bench:edit` | 在 1440 × 900、像素比 1 的生产页面，以侧栏布局执行三轮真实键鼠操作，结果写入 `work/edit-latency.json`。任何动作的最长停顿超过 100 毫秒即失败。可用 `SCENEWEAVE_BENCH_OUTPUT` 为编辑、冷开和精选基准分别指定输出目录，路径相对 `tools/`，以 `/` 结尾。 [基准脚本](../tools/edit-latency.mjs) |
 | 大场景性能 | `npm run bench:perf` 或 `npm run bench:perf -- --sustained` | 先完成生产构建，再比较 500 与 2,000 件物件在各视图和画质下的帧率、绘制调用与内存。长测额外采集 2,000 件流畅模式下连续转动的 1,440 帧。 [基准脚本](../tools/perf-benchmark.mjs) |
 | 智能画质逐档对照 | 生产构建后单独运行 `npm run bench:spatial -- --throughput` | 关闭帧率限制，以固定外景对照原画质、降 2 档、降 4 档和恢复后各 300 帧。每段均先撤去额外压力并预热 28 帧。均值包含尾帧的 GPU 等待时间。帧间隔、绘制量和离屏缓冲占用写入 `work/spatial-bench/throughput-<后端>.json`。对照需要设备能维持原画质，低配设备的自动调节用下方 `--pressure` 测量。 |
 | 空间组合与智能画质 | `npm run build` 后单独运行 `npm run bench:spatial -- --pressure` | 导入 112 × 92 米双层工程，测 2D 打开和 3D 就绪时间、三个机位的帧时间分位数、绘制调用、缓冲占用、加压降档和卸压恢复。在 3D 改围护体和洞腔，或从 2D 改洞后切回原 3D 视图，最长帧间隔超过 100 毫秒即失败。完整更新耗时单独记录。报告、截图和可直接在工坊打开的 `spatial-benchmark.sceneweave2.zip` 写入 `work/spatial-bench/`，复测前另存。可设置 `SCENEWEAVE_E2E_GPU=d3d11` 或 `vulkan` 切换后端，`SCENEWEAVE_DPR=2` 测试高像素密度屏幕，`SCENEWEAVE_CPU_RATE=4` 模拟浏览器 CPU 限速。限速测试在编辑结束后另测解除 CPU 限制和额外负载后的恢复情况，仍需单独实测低功耗显卡。 [基准脚本](../tools/spatial-benchmark.mjs) |
@@ -33,7 +33,7 @@ Chromium 在 CI 使用软件 WebGL 时，每个分片默认用一个工作进程
 
 **编辑延迟复测**时关闭其他图形负载。脚本覆盖空白室内外、溪岸、旅舍、其他主题、500 和 2,000 件物件、万棵林地、九片相交水域、批量填充、扩图、叠层以及动画和材质扩展。可用 `SCENEWEAVE_SCENES=river,bank` 选场景，`SCENEWEAVE_ROUNDS=1` 选轮数，`SCENEWEAVE_BROWSER_CHANNEL=chrome` 选本机 Chrome。Windows 默认用 Playwright Chromium 的 Vulkan 后端。
 
-每次操作记录所有按键、连点和拖动采样到下一帧的时间，另测 3D 帧号更新、最长帧间隔和主线程长任务。每次至少观察 350 毫秒，等细化结束后再观察八帧。首次切入、切换受众和更换楼层时仍可编辑平面，完整 3D 首帧等待单列，期间的页面停顿仍计入 100 毫秒上限。后台细化总时长单列。浏览器帧回调只能估计提交时间，屏幕实际显示和跨设备表现需另测。
+每次操作记录所有按键、连点和拖动采样到下一帧的时间，另测 3D 帧号更新、最长帧间隔和主线程长任务。每次至少观察 350 毫秒，等细化结束后再观察八帧。首次切入、切换受众和更换楼层时仍可编辑平面，3D 首帧等待单列，期间的页面停顿仍计入 100 毫秒上限。`first3D` 记录提交操作后首次观察到 3D 帧号更新的时间，`refined` 记录最后一段细化结束的时间，`settled3D` 还要求沙盘已显示、解除准备状态并提交新帧，避免把过渡中平面图绘制结束当成沙盘就绪。浏览器帧回调只能估计提交时间，屏幕实际显示和跨设备表现需另测。
 
 **3D 帧率复测**时关闭其他图形负载。默认窗口为 1280 × 800、像素比 1，可用 `--viewport=1920x1080` 更改窗口。记录显卡、实际绘图缓冲尺寸、三角形和绘制调用数。预热 10 帧后默认采样 60 帧，3D 用右键转镜并核对方位角变化，`--pan` 改用左键平移。每帧检查 WebGL 帧号递增且有实际绘制。首次加载、切换画质和细化等待另计。
 

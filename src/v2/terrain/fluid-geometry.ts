@@ -52,7 +52,27 @@ function enclosingBounds<T>(items: readonly SpatialItem<T>[]): BoundsMm {
     maxX = Math.max(maxX, box.x + box.width)
     maxY = Math.max(maxY, box.y + box.height)
   }
-  return { x, y, width: maxX - x, height: maxY - y }
+  return inclusiveBounds(x, y, maxX, maxY)
+}
+
+/** Index a polygon without first constructing its edges or their tree. */
+export function ringBounds(points: readonly PointMm[]): BoundsMm {
+  let x = Infinity, y = Infinity, maxX = -Infinity, maxY = -Infinity
+  for (const p of points) {
+    x = Math.min(x, p.x)
+    y = Math.min(y, p.y)
+    maxX = Math.max(maxX, p.x)
+    maxY = Math.max(maxY, p.y)
+  }
+  return inclusiveBounds(x, y, maxX, maxY)
+}
+
+function inclusiveBounds(x: number, y: number, maxX: number, maxY: number): BoundsMm {
+  // Subtracting a negative origin and adding it back can round an outer
+  // edge inward. The tree must include the same edge points as the grid.
+  const width = maxX - x, height = maxY - y
+  return { x, y, width: x + width < maxX ? width + width * Number.EPSILON : width,
+    height: y + height < maxY ? height + height * Number.EPSILON : height }
 }
 
 function buildNode<T>(items: SpatialItem<T>[], sortedOnX?: boolean): SpatialNode<T> {
@@ -68,8 +88,6 @@ function buildNode<T>(items: SpatialItem<T>[], sortedOnX?: boolean): SpatialNode
   return { bounds, left: buildNode(items.slice(0, middle), horizontal), right: buildNode(items.slice(middle), horizontal) }
 }
 
-// A terrain column can visit many leaves. Keep traversal order and early
-// exit semantics without allocating a closure for every visited leaf.
 function searchNode<T>(node: SpatialNode<T>, bounds: BoundsMm, visit: (value: T) => boolean | void): boolean {
   if (!overlaps(bounds, node.bounds)) return false
   if ('items' in node) {
@@ -79,11 +97,52 @@ function searchNode<T>(node: SpatialNode<T>, bounds: BoundsMm, visit: (value: T)
   return searchNode(node.left, bounds, visit) || searchNode(node.right, bounds, visit)
 }
 
+/** Repeated local probes can use a single cell instead of descending from
+ * the root for every sample. Keep leaf order for ties and early exits.
+ * Larger rectangles and the nearest projection still use the original tree. */
+function probeGrid<T>(root: SpatialNode<T>, size: number) {
+  const { x, y, width, height } = root.bounds
+  if (!(width > 0 && height > 0) || !Number.isFinite(width + height)) return
+  const side = Math.min(64, Math.ceil(Math.sqrt(size * 2)))
+  const cells: SpatialItem<T>[][] = []
+  const sx = side / Math.max(width, 1), sy = side / Math.max(height, 1)
+  const col = (v: number) => Math.max(0, Math.min(side - 1, Math.floor((v - x) * sx)))
+  const row = (v: number) => Math.max(0, Math.min(side - 1, Math.floor((v - y) * sy)))
+  let remaining = size * 14
+  function fill(node: SpatialNode<T>): boolean {
+    if (!('items' in node)) return fill(node.left) && fill(node.right)
+    for (const item of node.items) {
+      const b = item.bounds
+      const i = col(b.x), j = row(b.y), end = col(b.x + b.width), last = row(b.y + b.height)
+      remaining -= (end - i + 1) * (last - j + 1)
+      if (remaining < 0) return false
+      for (let r = j; r <= last; r++) for (let c = i; c <= end; c++) (cells[r * side + c] ??= []).push(item)
+    }
+    return true
+  }
+  return fill(root) ? { cells, side, col, row } : undefined
+}
+
 export function spatialIndex<T>(items: readonly T[], boundsOf: (item: T) => BoundsMm) {
-  const root = items.length ? buildNode(items.map(value => ({ value, bounds: boundsOf(value) }))) : undefined
+  const size = items.length
+  const root = size ? buildNode(items.map(value => ({ value, bounds: boundsOf(value) }))) : undefined
+  let grid: ReturnType<typeof probeGrid<T>>
+  let probes = size >= 16 && size <= 8192 ? Math.max(128, size) : 0
 
   function search(bounds: BoundsMm, visit: (value: T) => boolean | void): boolean {
-    return root ? searchNode(root, bounds, visit) : false
+    if (!root) return false
+    if (probes && --probes === 0) grid = probeGrid(root, size)
+    if (grid) {
+      if (!overlaps(bounds, root.bounds)) return false
+      const { x, y, width, height } = bounds
+      const c = grid.col(x), r = grid.row(y)
+      if ((!width || c === grid.col(x + width)) && (!height || r === grid.row(y + height))) {
+        const cell = grid.cells[r * grid.side + c]
+        if (cell) for (const item of cell) if (overlaps(bounds, item.bounds) && visit(item.value) === true) return true
+        return false
+      }
+    }
+    return searchNode(root, bounds, visit)
   }
 
   function nearest<R extends { separationMm: number }>(point: PointMm, project: (value: T) => R | undefined, limitMm = Infinity): R | undefined {

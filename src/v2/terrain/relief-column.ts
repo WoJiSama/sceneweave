@@ -14,8 +14,9 @@ export function hasRelief(host: Host, bounds: BoundsMm, patches: GroundPatch[]) 
 // The grid is only a clipping window. Each panel keeps its own affine
 // equation, including where it crosses a void, a cell diagonal or a seam.
 export function reliefPieces(host: Host, original: Face, bounds: BoundsMm, patches: GroundPatch[], cuts: Cavity[],
-  visit: (face: Face, spans: BedSpan[], edges: Edge[]) => void) {
+  visit: (face: Face, spans: BedSpan[], edges: Edge[]) => void, occupancyOnly = false) {
   const faces = [original], edges: Edge[] = []
+  let complete = true
   function border(a: PointMm, b: PointMm, cut?: Cavity, cliff?: string, patch?: GroundPatch) {
     if (!overlaps(bounds, segmentBounds(a, b))) return
     const d = difference(b, a), l = Math.hypot(d.x, d.y)
@@ -56,8 +57,11 @@ export function reliefPieces(host: Host, original: Face, bounds: BoundsMm, patch
   if (cuts.length && edges.length > 1) edges.sort((a, b) => Number(!!b.cut) - Number(!!a.cut))
   for (const face of faces) {
     const p = centroid(face)
-    const rock = host.column(p, 'host')
-    if (!rock.length) continue
+    const rock = host.column(p, 'host', occupancyOnly)
+    if (!rock.length) {
+      complete = false
+      continue
+    }
     if (!cuts.length) { visit(face, rock, edges); continue }
     const active = cuts.filter(cut => cut.ring.contains(p))
     if (!active.length) { visit(face, rock, edges); continue }
@@ -79,6 +83,9 @@ export function reliefPieces(host: Host, original: Face, bounds: BoundsMm, patch
     if (pieces.length === 1) visit(face, host.excavate(p, rock), edges)
     else for (const piece of pieces) visit(piece, host.column(centroid(piece)), edges)
   }
+  // A horizontal section may collapse a full triangle only when the visitor
+  // saw every piece, including any empty gap between overlapping ledges.
+  return complete
 }
 
 function onEdge({ a, b, nx, ny }: Edge, p: PointMm) {

@@ -8,6 +8,7 @@ import { buildCampus } from './perf-campus.mjs'
 
 // Run serially on an idle GPU. A production build avoids dev tooling and HMR.
 const root = new URL('../', import.meta.url)
+const output = new URL(process.env.SCENEWEAVE_BENCH_OUTPUT ?? '../work/', import.meta.url)
 const outDir = process.env.SCENEWEAVE_DIST ?? 'dist'
 const channel = process.env.SCENEWEAVE_BROWSER_CHANNEL
 const gpu = process.env.SCENEWEAVE_E2E_GPU ?? (!channel && process.platform === 'win32' ? 'vulkan' : 'auto')
@@ -82,7 +83,8 @@ function observe() {
     const m = window.__sceneweave3dMetrics?.()
     const refining = !!m?.refining || !!document.querySelector('.sw-canvas2d[data-refining]')
     const saving = !!document.querySelector('.sw-workspace[data-saving]')
-    samples.push({ time: performance.now(), frame: m?.frame, refining, saving, chunks: m?.grass?.chunks })
+    const visible = !!m?.drawCalls && !!document.querySelector('.sw-viewport-3d[data-preparing="false"] .sw-three-host canvas')
+    samples.push({ time: performance.now(), frame: m?.frame, visible, refining, saving, chunks: m?.grass?.chunks })
     requestAnimationFrame(sample)
   }
   sample()
@@ -110,6 +112,10 @@ function observe() {
       const submitted = frames.find(f => f.time >= commit.time && f.frame !== commit.frame && f.frame != null)
       const after = frames.filter(f => f.time >= commit.time)
       const busy = after.findLastIndex(f => f.refining)
+      // A plan can finish its own refinement while a new 3D audience is
+      // still hidden. Keep the original timings, and additionally require a
+      // visible post-input frame after the last observed background work.
+      const settled = after.find((f, i) => i > busy && f.visible && f.frame !== commit.frame)
       const saving = after.findLastIndex(f => f.saving)
       const tasks = longTasks.filter(e => e.time + e.duration >= start.time)
       const presented = paints.filter(e => e.time >= start.time)
@@ -130,6 +136,7 @@ function observe() {
       return {
         firstFrame: ms(after[0].time - (commit.sent ?? commit.time)),
         first3D: submitted ? ms(submitted.time - (commit.sent ?? commit.time)) : null,
+        settled3D: settled ? ms(settled.time - (commit.sent ?? commit.time)) : null,
         refined: busy >= 0 ? ms(after[busy + 1].time - (commit.sent ?? commit.time)) : null,
         saved: saving >= 0 ? ms(after[saving + 1].time - (commit.sent ?? commit.time)) : null,
         maxInputDelay: ms(Math.max(0, ...inputs.map(e => e.time - e.sent))),
@@ -156,7 +163,8 @@ async function run(page, scenario, round, report) {
     await rail('地形水域').click()
     await button('工具：雕塑').click()
   }
-  const ready = () => page.waitForFunction(() => window.__sceneweave3dMetrics?.().drawCalls > 0)
+  const ready = () => page.waitForFunction(() => window.__sceneweave3dMetrics?.()?.drawCalls > 0 &&
+    document.querySelector('.sw-viewport-3d[data-preparing="false"] .sw-three-host canvas'))
   const metrics = () => page.evaluate(() => window.__sceneweave3dMetrics?.())
   const plan = page.getByLabel('编辑战术地图', { exact: true })
   const canvas = page.locator('.sw-three-host canvas')
@@ -337,12 +345,13 @@ async function run(page, scenario, round, report) {
       await measure('floor-new', async () => { await button('新增楼层').click(); await ready() }, m => assert.equal(m.propCount, 0))
     }
     const stack = () => button('叠层透视').click()
+    const unstack = () => button('单层').click()
     const stacked = m => assert(m.stackedFloors > 0)
     const single = m => assert.equal(m.stackedFloors, undefined)
     await measure('stack', stack, stacked)
     const start = await xy(canvas, 0.3, 0.35)
     await measure('stack-orbit', () => drag(start, 70, -25), stacked)
-    await measure('stack-off', stack, single)
+    await measure('stack-off', unstack, single)
     await measure('stack-on', stack, stacked)
     if (floors) {
       const change = label => async () => {
@@ -354,7 +363,7 @@ async function run(page, scenario, round, report) {
       await measure('floor-return', change('1F'), checkFirst)
       await measure('floor-hop', change('2F'), stacked)
       await measure('floor-return', change('1F'), checkFirst)
-    } else await measure('stack-off', stack, single)
+    } else await measure('stack-off', unstack, single)
     return
   }
   if (scenario === 'bank') {
@@ -495,7 +504,8 @@ async function run(page, scenario, round, report) {
     assert(await original.evaluate(el => el === document.querySelector('.sw-three-host canvas')))
   })
 
-  const target = () => campus ? xy(canvas, 0.5, 0.59) : xy(canvas, river ? 0.39 : 0.47, river ? 0.82 : 0.50)
+  // Keep the entire stamp and sculpt burst on dry ground, off the bridge.
+  const target = () => campus ? xy(canvas, 0.5, 0.59) : xy(canvas, river ? 0.20 : 0.47, river ? 0.87 : 0.50)
   {
     const [x, y] = await target()
     await page.mouse.move(x, y)
@@ -528,18 +538,18 @@ async function run(page, scenario, round, report) {
   for (const mode of ['room', 'terrain', 'water']) {
     await solid.selectOption(mode)
     // Both corners need a dry placement surface.
-    const [left, top] = campus ? [0.46, 0.57] : river ? [0.37, 0.812] : [0.45, 0.492]
+    const [left, top] = campus ? [0.46, 0.57] : river ? [0.19, 0.835] : [0.42, 0.46]
     const [x, y] = await xy(canvas, left, top)
-    const next = await xy(canvas, left + 0.055, top + 0.048)
+    const next = await xy(canvas, left + (campus ? 0.055 : 0.16), top + (river ? 0.095 : 0.05))
     const before = await metrics()
-    await page.keyboard.down('Alt')
+    // Alt now gives the 3D gesture to the camera. Check the second-corner
+    // prompt specifically, since the resting hint also mentions diagonals.
     await measure(mode + '-corner', () => page.mouse.click(x, y))
-    assert.match(await page.locator('.sw-ws-hint').innerText(), /对角/)
+    assert.match(await page.locator('.sw-ws-hint').innerText(), /请点选对角/)
     await measure(mode, () => page.mouse.click(...next), async m => {
       await valid()
       if (mode === 'water') assert((m.fluid?.surfaces ?? 0) > (before.fluid?.surfaces ?? 0))
     })
-    await page.keyboard.up('Alt')
     await measure('undo-' + mode, undo)
   }
   await solid.selectOption('prop')
@@ -567,7 +577,8 @@ async function run(page, scenario, round, report) {
   }, props(1))
   await button('暖光提灯').click()
   await measure('place-lamp', () => page.mouse.click(x + 20, y + 12), props(2))
-  const inspector = page.getByRole('region', { name: '所选物件', exact: true })
+  const properties = page.getByRole('complementary', { name: '对象属性', exact: true })
+  const inspector = properties.getByRole('region', { name: '所选物件', exact: true })
   if (await inspector.isVisible()) await button('收起属性').click()
   await measure('inspect-prop', async () => {
     await button('属性').click()
@@ -580,7 +591,17 @@ async function run(page, scenario, round, report) {
   const elevation = inspector.getByRole('spinbutton', { name: '离地高度', exact: true })
   const angle = await rotation.inputValue(), height = await elevation.inputValue()
   await measure('rotate', () => button('+15°').click(), async () => assert.notEqual(await rotation.inputValue(), angle))
+  // The support toggle is beside the inspector. The drawing toolbar also
+  // has a checkbox with this label, which affects future stamps only.
+  const airborne = properties.getByRole('checkbox', { name: '允许悬空', exact: true })
+  assert.equal(await airborne.isChecked(), false)
+  await measure('allow-airborne', () => airborne.check(), async m => {
+    props(2)(m)
+    assert(await airborne.isChecked())
+  })
   await measure('elevate', () => button('+0.1 米').click(), async () => assert.notEqual(await elevation.inputValue(), height))
+  const position = () => Promise.all(['位置 X', '位置 Y'].map(name => inspector.getByRole('spinbutton', { name, exact: true }).inputValue()))
+  const origin = await position()
   await measure('drag-prop', async () => {
     await page.keyboard.down('Shift')
     await page.mouse.move(x + 20, y + 12)
@@ -588,9 +609,13 @@ async function run(page, scenario, round, report) {
     await page.mouse.move(x + 53, y + 4, { steps: 10 })
     await page.mouse.up()
     await page.keyboard.up('Shift')
-  }, props(2))
+  }, async m => {
+    props(2)(m)
+    assert.notDeepEqual(await position(), origin, 'Drag did not move the selected prop')
+  })
   await measure('undo-drag-prop', undo, async m => {
     props(2)(m)
+    assert.deepEqual(await position(), origin)
     assert.notEqual(await elevation.inputValue(), height, 'Drag did not create a history entry')
   })
   await measure('duplicate', key('Control+d'), props(3))
@@ -613,7 +638,11 @@ async function run(page, scenario, round, report) {
   for (const label of ['玩家', '主持人 GM']) {
     await measure(label, async () => { await button(label).click(); await ready() })
   }
-  for (const label of ['剖切', '分层', '带顶']) await measure(label, () => button(label).click())
+  // Some maps start cut away. Visit each roof state with a real transition.
+  const cutaway = await button('剖切').getAttribute('aria-pressed') === 'true'
+  for (const label of cutaway ? ['分层', '剖切', '带顶'] : ['剖切', '分层', '带顶']) {
+    await measure(label, () => button(label).click(), async () => assert.equal(await button(label).getAttribute('aria-pressed'), 'true'))
+  }
   await solid.selectOption('terrain-sculpt')
   if (!await button('无限远景山丘').isVisible()) await page.getByText('3D 舞台边缘', {exact: true}).click()
   const originalStage = await button('无限远景山丘').getAttribute('aria-pressed') === 'true'
@@ -631,8 +660,9 @@ async function run(page, scenario, round, report) {
     await measure('mist-' + value, () => fog.fill(value), async () => assert.equal(await fog.inputValue(), value))
   }
   for (const label of ['流畅模式', '高画质', '纯 3D PBR', '2D 血脉融合']) {
-    await measure(label, async () => { await button(label).click(); await ready() }, m => {
+    await measure(label, async () => { await button(label).click(); await ready() }, async m => {
       props(2)(m)
+      assert.equal(await button(label).getAttribute('aria-pressed'), 'true')
       if (label === '流畅模式' || label === '高画质') assert.equal(m.quality, label === '流畅模式' ? 'balanced' : 'high')
     })
   }
@@ -670,11 +700,14 @@ try {
   for (let round = 1; round <= rounds; round++) for (const scenario of scenarios) {
     const page = await browser.newPage({ viewport, deviceScaleFactor: 1 })
     try {
+      // Coordinate-based edits need the inspector and the 3D tool selector
+      // docked, just like the map editor's interactive regression tests.
+      await page.addInitScript(() => localStorage.setItem('sceneweave.v2.workspace-layout', 'professional'))
       await page.goto(url)
       await run(page, scenario, round, report)
     } catch (error) {
-      await mkdir(new URL('work/', root), { recursive: true })
-      await page.screenshot({ path: fileURLToPath(new URL(`work/edit-latency-${scenario}-${round}.png`, root)) })
+      await mkdir(output, { recursive: true })
+      await page.screenshot({ path: fileURLToPath(new URL(`edit-latency-${scenario}-${round}.png`, output)) })
       throw error
     } finally { await page.close() }
   }
@@ -684,6 +717,6 @@ try {
 } finally {
   await browser?.close()
   await server.close()
-  await mkdir(new URL('work/', root), { recursive: true })
-  await writeFile(new URL('work/edit-latency.json', root), JSON.stringify(report, null, 2) + '\n')
+  await mkdir(output, { recursive: true })
+  await writeFile(new URL('edit-latency.json', output), JSON.stringify(report, null, 2) + '\n')
 }

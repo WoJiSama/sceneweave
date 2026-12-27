@@ -1,8 +1,13 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { createBlankWorld, WorldStore } from '@sceneweave/core'
-import { compileSpatialQuery, geologyForView, migrateFloatingShells, spatialSceneWithEnvironment } from '@sceneweave/terrain'
+import {
+  compileSpatialQuery, createPlacementSupport, createSupportEditPolicy, editorSupportScene, geologyForView, migrateFloatingShells,
+  prepareSpatialScene, resolveSupportedFloors, spatialSceneWithEnvironment,
+} from '@sceneweave/terrain'
 import { makeWorkspaceSession } from './open-project.js'
-import { escarpmentPlacementSupport, openingView, prepareOpeningScene, previousFloatingGeometry, projectForExport, projectWorkspace, workspaceProjection } from './spatial-scene.js'
+import { placementChecks } from './placement-support.js'
+import { escarpmentPlacementSupport, openingNavigation, openingView, prepareOpeningScene, preparePlayerSwitch, previousFloatingGeometry, projectForExport, projectWorkspace, workspaceProjection,
+  workspacePublicScene } from './spatial-scene.js'
 
 function workshop() {
   const store = new WorldStore(createBlankWorld({ widthMm: 12000, heightMm: 12000 }))
@@ -18,6 +23,103 @@ function workshop() {
 }
 
 describe('workshop scene projection', () => {
+  it('prepares only the player projection and shares it only with identical portal inputs', async () => {
+    const { store, upper, secret } = workshop()
+    const doc = store.getSnapshot()
+    const gm = projectWorkspace(doc, 'gm', upper, 'world')
+    await preparePlayerSwitch(doc, new AbortController().signal)
+    const player = projectWorkspace(doc, 'player', upper, 'world')
+    expect(player.scene).not.toBe(gm.scene)
+    expect(player.scene!.audience).toBe('player')
+    expect(player.view.rooms[0].elevationMm).toBe(30000)
+    expect(player.scene!.floors.map(v => v.floor.id)).not.toContain(secret)
+    expect(JSON.stringify(player.scene)).not.toContain('Private layer')
+    expect(workspacePublicScene(doc, 'gm', true, [])).toBe(player.scene)
+    expect(workspacePublicScene(doc, 'gm', true, ['rooms'])).not.toBe(player.scene)
+    expect(projectForExport(doc, 'player', upper, true).scene).not.toBe(player.scene)
+    expect(store.undo()).toBe(true)
+    expect(projectWorkspace(store.getSnapshot(), 'player', upper, 'world').view.rooms).toEqual([])
+  })
+
+  it('keeps player masks intact when the GM hides them and isolates camera, door and note secrets during background work', async () => {
+    const { store, upper } = workshop()
+    const wall = store.getSnapshot().walls.find(item => item.floorId === upper)!
+    const door = store.addOpening(wall.id, { kind: 'door', centerOffsetMm: 1800, widthMm: 800, secret: true })!
+    expect(door).toBeTruthy()
+    expect(store.addNote({ floorId: upper, visibility: 'gm', text: 'GM text', kind: 'note',
+      positionMm: { x: 3600, y: 3400 } })).toBeTruthy()
+    expect(store.addPrivacyMask({ floorId: upper, preservePublicRooms: false, polygonMm: [
+      { x: 7500, y: 7700 }, { x: 9100, y: 7700 }, { x: 9100, y: 9200 }, { x: 7500, y: 9200 },
+    ] })).toBeTruthy()
+    expect(store.addCameraViewpoint({ name: 'Host pose', floorId: upper, composition: 'world',
+      roofMode: 'exterior', verticalFovDeg: 50, positionMm: { x: 4000, y: 8000, elevationMm: 35000 },
+      targetMm: { x: 5000, y: 3000, elevationMm: 28000 } })).toBeTruthy()
+    const doc = store.getSnapshot()
+    const unprepared = projectWorkspace({ ...doc }, 'player', upper, 'world')
+    const hidden = workspacePublicScene(doc, 'gm', true, ['privacyMasks'])!
+    expect(hidden.floors.flatMap(layer => layer.privacyMasks)).toEqual([])
+    await preparePlayerSwitch(doc, new AbortController().signal)
+    const portal = workspacePublicScene(doc, 'gm', true, [])!
+    const player = projectWorkspace(doc, 'player', upper, 'world', ['privacyMasks'])
+    expect(player.scene).toEqual(unprepared.scene)
+    expect(portal).toBe(player.scene)
+    expect(portal).not.toBe(hidden)
+    expect(player.view.privacyMasks.length).toBeGreaterThan(0)
+    expect(() => player.view.privacyMasks.splice(0)).toThrow()
+    expect(() => { player.view.rooms[0].elevationMm = 0 }).toThrow()
+    expect(player.view.walls.flatMap(item => item.openings).some(item => item.id === door)).toBe(false)
+    expect(JSON.stringify(portal)).not.toMatch(/Host pose|Private layer|GM text/)
+    expect(workspacePublicScene(doc, 'player', true, [])).toBeUndefined()
+    expect(projectForExport(doc, 'player', upper, true).scene).not.toBe(portal)
+    expect(projectWorkspace(doc, 'gm', upper, 'world').view.notes[0].text).toBe('GM text')
+  })
+
+  it('lets a real switch finish paused player work and never caches speculative mutable inputs', async () => {
+    const { store, upper } = workshop()
+    const doc = store.getSnapshot()
+    const controller = new AbortController()
+    const postTask = vi.fn(async (task: () => void) => {
+      task()
+      if (postTask.mock.calls.length === 3) controller.abort()
+    })
+    vi.stubGlobal('scheduler', { postTask })
+    let clock = 0
+    const now = vi.spyOn(performance, 'now').mockImplementation(() => clock += 6)
+    try {
+      await preparePlayerSwitch({ ...doc }, controller.signal)
+      expect(postTask).not.toHaveBeenCalled()
+      await expect(preparePlayerSwitch(doc, controller.signal)).rejects.toMatchObject({ name: 'AbortError' })
+      expect(postTask).toHaveBeenCalledWith(expect.any(Function), { priority: 'background' })
+      const player = projectWorkspace(doc, 'player', upper, 'world')
+      expect(player.view.rooms[0].elevationMm).toBe(30000)
+      expect(workspacePublicScene(doc, 'gm', true, [])).toBe(player.scene)
+      expect(projectWorkspace(doc, 'gm', upper, 'world').scene).not.toBe(player.scene)
+    } finally {
+      now.mockRestore()
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('defers support resolution only for an unedited direct 3D open and hands off the exact projected floors', async () => {
+    const { store, upper, secret } = workshop()
+    const original = store.getSnapshot()
+    const session = await makeWorkspaceSession(original, false, null, undefined, true, true)
+    const snapshot = session.store.getSnapshot()
+    expect(openingNavigation({ ...snapshot })).toBeUndefined()
+    expect(openingNavigation(Object.freeze({ ...snapshot }))).toBeUndefined()
+    const opening = openingNavigation(snapshot)!
+    const preview = opening.project(upper)
+    expect(preview.scene.audience).toBe('gm')
+    expect(preview.view.rooms[0].elevationMm).toBe(original.rooms[0].elevationMm)
+    await expect(opening.resolve(upper, AbortSignal.abort())).rejects.toMatchObject({ name: 'AbortError' })
+    const ready = await opening.resolve(upper, new AbortController().signal)
+    expect(ready.view.rooms[0].elevationMm).toBe(30000)
+    expect(ready.scene).toBe(projectWorkspace(snapshot, 'gm', upper, 'world').scene)
+    expect(ready.view).toBe(projectWorkspace(snapshot, 'gm', upper, 'single').view)
+    expect(projectWorkspace(snapshot, 'player', secret, 'world').scene).toBeUndefined()
+    expect(openingNavigation(snapshot)).toBeUndefined()
+  })
+
   it('prepares the same geometry for local, new and preview maps with independent edits and save state', async () => {
     const { store, upper } = workshop()
     const doc = store.getSnapshot()
@@ -64,6 +166,97 @@ describe('workshop scene projection', () => {
     expect(workspaceProjection(doc, 'gm', 'world')(secret).scene).not.toBe(scene)
     expect(workspaceProjection(doc, 'player', 'world', [], true)(upper).scene).not.toBe(scene)
     expect(JSON.stringify(scene)).not.toContain('Private layer')
+  })
+
+  it('reuses complete GM contacts across floors without accepting a filtered or player preview', () => {
+    const { store, secret, upper } = workshop()
+    const base = { floorId: 'ground', positionMm: { x: 8500, y: 8500 }, layer: 'object' as const, rotationDeg: 0,
+      sizeMm: { width: 500, depth: 500, height: 800 } }
+    expect(store.addProp({ ...base, id: 'table', name: 'Private table', visibility: 'gm', category: 'trestle-table', elevationMm: 0 })).toBe('table')
+    expect(store.addProp({ ...base, id: 'crate', name: 'Crate', visibility: 'public', category: 'crate',
+      elevationMm: 30800, supportElevationMm: 30800 })).toBe('crate')
+    const doc = store.getSnapshot()
+    const other = projectWorkspace(doc, 'gm', upper, 'world')
+    expect(Object.isFrozen(other.view.rooms[0])).toBe(true)
+    const inspection = placementChecks(doc, other.view, other.scene)!.diagnostics()
+    while (!inspection.next().done) { /* finish diagnostics */ }
+    expect(createPlacementSupport(doc).diagnostics().next().done).toBe(true)
+    const filtered = projectWorkspace(doc, 'gm', 'ground', 'single', ['props'])
+    expect(filtered.view.props).toEqual([])
+    const hiddenScan = placementChecks(doc, filtered.view, filtered.scene)!.diagnostics()
+    expect(hiddenScan.next().done).toBe(false)
+    while (!hiddenScan.next().done) { /* finish the independent preview */ }
+    const player = projectWorkspace(doc, 'player', 'ground', 'world')
+    expect(placementChecks(doc, player.view, player.scene)).toBeUndefined()
+    expect(JSON.stringify(player.scene)).not.toContain('Private table')
+    const home = projectWorkspace(doc, 'gm', secret, 'xray')
+    expect(placementChecks(doc, home.view, home.scene)!.diagnostics().next().done).toBe(true)
+    store.setSupportEditPolicy(createSupportEditPolicy(() => 'gm'))
+    expect(store.deleteProp('table')).toBe(true)
+    const after = store.getSnapshot()
+    expect(after.props[0]).toMatchObject({ id: 'crate', elevationMm: 30000, supportElevationMm: 30000 })
+    expect(createPlacementSupport(after).diagnostics().next().done).toBe(false)
+    expect(store.undo()).toBe(true)
+    expect(store.getSnapshot()).toBe(doc)
+  })
+
+  it('leaves nested caller-owned rows mutable even when the draft root is frozen', () => {
+    const draft = createBlankWorld()
+    const shallow = Object.freeze(draft)
+    const host = projectWorkspace(shallow, 'gm', 'ground', 'world')
+    expect(Object.isFrozen(host.scene)).toBe(false)
+    expect(Object.isFrozen(draft.assets)).toBe(false)
+    expect(Object.isFrozen(draft.props)).toBe(false)
+    expect(Object.isFrozen(draft.floors[0])).toBe(false)
+  })
+
+  it('keeps authored foundation offsets independent from a previously prepared presentation wrapper', () => {
+    const { store, upper } = workshop()
+    const input = editorSupportScene(store.getSnapshot())
+    const preview = prepareSpatialScene({ ...input })
+    const editable = prepareSpatialScene(input)
+    expect(editable).not.toBe(preview)
+    const room = (scene: typeof input) => scene.floors.find(view => view.floor.id === upper)!.rooms[0]
+    expect(Object.isFrozen(room(resolveSupportedFloors(input)))).toBe(true)
+    expect(Object.isFrozen(room(preview))).toBe(false)
+    room(preview).elevationMm = 100
+    expect(room(editable).elevationMm).toBe(30000)
+  })
+
+  it('shares only the unmodified player projection between portal lighting and repeated audience switches', () => {
+    const { store, upper } = workshop()
+    const doc = store.getSnapshot()
+    const host = projectWorkspace(doc, 'gm', upper, 'world')
+    const portal = workspacePublicScene(doc, 'gm', true, [])
+    const hidden = workspacePublicScene(doc, 'gm', true, ['rooms'])
+    expect(hidden!.floors.find(v => v.floor.id === upper)!.rooms).toEqual([])
+    const player = projectWorkspace(doc, 'player', upper, 'world')
+    expect(player.scene).toBe(portal)
+    expect(player.scene).not.toBe(hidden)
+    expect(player.view.rooms).toHaveLength(1)
+    expect(JSON.stringify(player.scene)).not.toContain('Private layer')
+    expect(projectWorkspace(doc, 'gm', upper, 'world').scene).toBe(host.scene)
+    expect(projectWorkspace(doc, 'player', upper, 'single').scene).toBe(player.scene)
+    expect(projectForExport(doc, 'player', upper, true).scene).not.toBe(player.scene)
+    store.undo()
+    expect(projectWorkspace(store.getSnapshot(), 'player', upper, 'world').view.rooms).toEqual([])
+  })
+
+  it('isolates legacy floor caches by audience and skips mutable or extension-bearing documents', () => {
+    const { store, upper } = workshop()
+    const doc = new WorldStore({ ...store.getSnapshot(), relations: undefined }).getSnapshot()
+    const source = (input: typeof doc, audience: 'gm' | 'player') => projectWorkspace(input, audience, upper, 'single').view
+    const host = source(doc, 'gm')
+    const player = source(doc, 'player')
+    expect(source(doc, 'gm')).toBe(host)
+    expect(source(doc, 'player')).toBe(player)
+    expect(player).not.toBe(host)
+    const mutable = { ...doc }
+    expect(source(mutable, 'gm')).not.toBe(source(mutable, 'gm'))
+    const shallow = Object.freeze({ ...doc })
+    expect(source(shallow, 'gm')).not.toBe(source(shallow, 'gm'))
+    const dynamic = Object.freeze({ ...doc, extensions: {} })
+    expect(source(dynamic, 'player')).not.toBe(source(dynamic, 'player'))
   })
 
   it('prioritises an explicit arrival and never opens a private saved shot for the player', () => {

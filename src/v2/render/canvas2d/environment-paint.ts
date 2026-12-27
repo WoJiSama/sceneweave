@@ -9,8 +9,12 @@ export function planEnvironment(view: WorldViewV2, local: LocalEnvironment): Pla
   if (!view.enclosures?.some(item => item.sealMedium)) return local
   const field = compileEnclosures(view.enclosures)
   const { id, elevationMm: datum } = view.floor
-  const geology = view.floor.heightfield || view.floor.surfaceHostFloorId ? geologyForView(view) : undefined
-  const sealed = (x: number, y: number) => field.contains({ x, y, elevationMm: geology?.groundAt(id, { x, y }) ?? datum })
+  const terrain = view.floor.heightfield || view.floor.surfaceHostFloorId
+  let geology: ReturnType<typeof geologyForView> | undefined
+  const sealed = (x: number, y: number) => {
+    const height = terrain ? (geology ??= geologyForView(view)).groundAt(id, { x, y }) : undefined
+    return field.contains({ x, y, elevationMm: height ?? datum })
+  }
   const base = local ?? { pixels: new Uint8Array(), tiles: new Map(), cols: 0, rows: 0, span: 0, bounds: view.boundsMm,
     fog: undefined, light: false, low: 0, relief: 0 }
   return { ...base, sealed, sheltering: true, shelter: (x, y) => sealed(x, y) ? 1 : local?.shelter(x, y) ?? 0 }

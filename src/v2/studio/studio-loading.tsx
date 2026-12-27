@@ -78,14 +78,14 @@ class StudioChunkBoundary extends Component<RecoveryProps, { failed: boolean }> 
 
   render() {
     if (!this.state.failed) return this.props.children
-    return <main className="sw-recovery" role="alert">
+    return <div className="sw-recovery" role="alert">
       <h1>暂时无法打开</h1>
       <p>加载所需的文件失败。请检查网络连接后重试。</p>
       <div className="sw-actions">
         <button type="button" className="sw-button sw-button-primary" onClick={this.props.onRetry}>重试加载</button>
         <button type="button" className="sw-button" onClick={this.props.onBack}>{this.props.backLabel}</button>
       </div>
-    </main>
+    </div>
   }
 }
 
@@ -96,13 +96,22 @@ interface StudioLazyProps {
 }
 
 export function lazyStudioView<Props extends object>(load: () => Promise<{ default: (props: Props) => ReactNode }>) {
-  return function StudioLazyView({ loading, onBack, backLabel = '返回首页', ...props }: Props & StudioLazyProps) {
-    const [{ View, attempt }, setView] = useState(() => ({ View: lazy(load), attempt: 0 }))
+  let ready: ((props: Props) => ReactNode) | undefined
+  async function preload() {
+    const module = await load()
+    ready = module.default
+    return module
+  }
+  // An already resolved chunk (including its styles) can render on the
+  // first commit. React.lazy would suspend once even for a settled promise.
+  function StudioLazyView({ loading, onBack, backLabel = '返回首页', ...props }: Props & StudioLazyProps) {
+    const [{ View, attempt }, setView] = useState(() => ({ View: ready ?? lazy(preload), attempt: 0 }))
     return <StudioChunkBoundary key={attempt} onBack={onBack} backLabel={backLabel}
-      onRetry={() => setView(current => ({ View: lazy(load), attempt: current.attempt + 1 }))}>
-      <Suspense fallback={<main className="sw-recovery" role="status">{loading}</main>}>
+      onRetry={() => setView(current => ({ View: lazy(preload), attempt: current.attempt + 1 }))}>
+      <Suspense fallback={<div className="sw-recovery" role="status">{loading}</div>}>
         <View {...props as Props} />
       </Suspense>
     </StudioChunkBoundary>
   }
+  return Object.assign(StudioLazyView, { preload })
 }

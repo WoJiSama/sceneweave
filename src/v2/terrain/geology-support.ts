@@ -14,13 +14,13 @@ function foundationLevel(geology: GeologyV2, host: string, room: RoomV2, datum: 
   for (const facet of geology.facetsIn(host, ring.bounds, Math.ceil(level - 1e-6))) {
     if (facet.kind !== 'ground' && facet.kind !== 'excavation-floor') continue
     const { a, b, c } = facet
+    if (a.elevationMm <= level && b.elevationMm <= level && c.elevationMm <= level) continue
     if (facet.cliffId && Math.abs(support({ x: (a.x + b.x + c.x) / 3, y: (a.y + b.y + c.y) / 3 })
         - (a.elevationMm + b.elevationMm + c.elevationMm) / 3) > 1e-3) continue
     const points = [a, b, c]
-    if (points.every(p => p.elevationMm <= level)) continue
     for (let k = 0; k < 3; k++) {
       const a = points[k], b = points[(k + 1) % 3]
-      if (ring.contains(a)) level = Math.max(level, a.elevationMm)
+      if (a.elevationMm > level && ring.contains(a)) level = a.elevationMm
       if (a.elevationMm <= level && b.elevationMm <= level) continue
       const v = difference(b, a)
       ring.index.search(segmentBounds(a, b), edge => {

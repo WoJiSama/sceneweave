@@ -106,7 +106,7 @@
 @media (max-width: 960px) {
   .sw-workspace[data-opening="split"] .sw-viewport-3d { top: 50%; }
 }
-.sw-viewport-3d[data-preparing="true"] .sw-three-host { visibility: hidden; }
+.sw-viewport-3d[data-preparing="true"]:not([data-overview]) .sw-three-host { visibility: hidden; }
 /* Retain the previous canvas at its actual size, below the editor controls. */
 .sw-viewport-pane[data-leaving] {
   position: absolute;

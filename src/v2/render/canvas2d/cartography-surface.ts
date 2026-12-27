@@ -229,7 +229,11 @@ function createPaperGrainTile(doc: Document, styleId: CartographyStyleId, aged: 
   const canvas = doc.createElement('canvas')
   canvas.width = PAPER_TILE_PX
   canvas.height = PAPER_TILE_PX
-  const tileCtx = canvas.getContext('2d', { willReadFrequently: true })
+  // This tile is drawn into once and sampled by a repeating pattern. Asking
+  // for a readback-optimized context can force the main map canvas onto a
+  // software path in Chromium. The tile never calls getImageData, so the
+  // default accelerated context is the correct choice.
+  const tileCtx = canvas.getContext('2d')
   if (!tileCtx) return undefined
 
   const recipe = CARTOGRAPHY_STYLES[styleId]

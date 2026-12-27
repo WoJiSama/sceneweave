@@ -3,13 +3,14 @@ import { useEffect, useRef } from 'react'
 import type { ChangeEvent, KeyboardEvent, ReactNode } from 'react'
 import { StudioMapDirectory } from './StudioMapDirectory.js'
 import type { StudioMapDirectoryProps } from './StudioMapDirectory.js'
-import { StudioTokenHome, type StudioTokenHomeProps } from './StudioTokenHome.js'
+import type { StudioTokenHomeProps } from './StudioTokenHome.js'
 import { StudioHomeStatus, StudioStarterCards, type HomeActionError } from './studio-home-ui.js'
-import { useHomeIntent, type HomeIntentHandlers } from './studio-loading.js'
+import { lazyStudioView, useHomeIntent, type HomeIntentHandlers } from './studio-loading.js'
 import { innPlan, type StarterShowcaseKey } from './studio-types.js'
 import { showcaseCover, showcaseGroups, showcases, type ShowcaseGroup, type ShowcaseProgress } from './studio-showcases.js'
 import type { UiTheme } from './ui-theme.js'
 
+const StudioTokenHome = lazyStudioView(async () => ({ default: (await import('./StudioTokenHome.js')).StudioTokenHome }))
 const tabs = ['maps', 'tokens', 'assets'] as const
 export type HomeTab = typeof tabs[number]
 const tabLabels: Record<HomeTab, string> = { maps: '地图工坊', tokens: 'Token 棋子', assets: '素材库' }
@@ -247,6 +248,7 @@ export function StudioHome(props: StudioHomeProps) {
         </div>
         <div role="tabpanel" id="sw-home-panel-tokens" aria-labelledby="sw-home-tab-tokens" hidden={!tokensActive}>
           {tokensActive && <StudioTokenHome {...props.tokens} busy={isBusy} intent={tokenIntent}
+            loading="正在加载棋子库…" onBack={() => props.onChangeTab('maps')} backLabel="返回地图工坊"
             drafts={props.directory.directory.maps.filter(map => map.packId === 'miniatures')} />}
         </div>
         <section id="sw-home-panel-assets" role="tabpanel" aria-labelledby="sw-home-tab-assets" hidden={!assetsActive}>

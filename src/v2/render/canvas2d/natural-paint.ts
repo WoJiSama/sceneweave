@@ -1,49 +1,45 @@
 import type { ArtStyle2D, BoundsMm, WorldViewV2 } from '@sceneweave/core'
-import { createNaturalField, mapLight, naturalChanges, rainField, rainFieldSteps, naturalNoise, sameRainField, type NaturalSample } from '@sceneweave/terrain'
+import { createNaturalField, mapLight, naturalChanges, rainField, rainFieldSteps, naturalNoise, sameRainField } from '@sceneweave/terrain'
+import { naturalStep, paddedCells, sampleTile, tileCells, tileLimit, tileRange, type TileSamples } from './natural-tiles.js'
+import { planSamples } from './plan-ground.js'
 import { addGrassTuft, type GrassTuft } from './grass-paint.js'
-
-const tileCells = 24
-const paddedCells = tileCells + 2
-const tileLimit = 180
-const sampleLimit = 65_536
 
 interface GroundRaster {
   view: WorldViewV2
   showProtection: boolean
-  field: ReturnType<typeof createNaturalField>
+  field?: ReturnType<typeof createNaturalField>
   paintKey: string
   tiles: Map<string, ReturnType<typeof paintTile>>
 }
 
-// Each canvas keeps its own filtered scene and a bounded set of reusable tiles for panning.
-const rasters = new WeakMap<CanvasRenderingContext2D, GroundRaster>()
+// The editor keeps a single bounded tile set with the other plan layers.
+// Standalone drawings and exports remain isolated by their canvas context.
+export class PlanSurfaceCache2D {
+  ground?: GroundRaster
+  rain?: RainSheet
+
+  clear() {
+    this.ground = this.rain = undefined
+  }
+}
+
+const surfaceCaches = new WeakMap<CanvasRenderingContext2D, PlanSurfaceCache2D>()
+function canvasSurface(ctx: CanvasRenderingContext2D) {
+  let surface = surfaceCaches.get(ctx)
+  if (!surface) surfaceCaches.set(ctx, surface = new PlanSurfaceCache2D())
+  return surface
+}
 
 const styleWash: Record<ArtStyle2D, number> = { original: 0.08, handDrawn: 0.26, tea: 0.42, lineArt: 0.8 }
 const storybookMeadow = [144, 202, 92] as const
 const channelShifts = [16, 8, 0] as const
 const protectionColor = [146, 104, 187] as const
 
-// Keep sampled contacts separate from the pigment and blades. Changing the
-// style, protection overlay or grass appearance need not sample the world again.
-function sampleTile(raster: GroundRaster, left: number, top: number, step: number) {
-  const cells = paddedCells ** 2
-  const colors = new Uint32Array(cells), coverage = new Float64Array(cells), protection = new Float64Array(cells)
-  const blocked = new Uint8Array(cells)
-  let sample: NaturalSample | undefined
-  for (let row = 0; row < paddedCells; row++) for (let col = 0; col < paddedCells; col++) {
-    const i = row * paddedCells + col
-    sample = raster.field.sample(left + (col - 0.5) * step, top + (row - 0.5) * step, sample)
-    colors[i] = Number.parseInt(sample.color.slice(1), 16)
-    coverage[i] = sample.grass
-    protection[i] = sample.locked
-    blocked[i] = Number(!!(sample.indoor || sample.water || sample.road))
-  }
-  return { colors, coverage, protection, blocked }
-}
-
 function paintTile(document: Document, raster: GroundRaster, left: number, top: number, step: number,
-  prior?: { tile: HTMLCanvasElement; samples: ReturnType<typeof sampleTile> }) {
-  const samples = prior?.samples ?? sampleTile(raster, left, top, step)
+  prior?: { tile: HTMLCanvasElement; samples: TileSamples }, prepared?: TileSamples) {
+  const samples: TileSamples = prior?.samples ?? prepared ?? sampleTile({
+    field: raster.field ??= createNaturalField(raster.view), tiles: raster.tiles,
+  }, left, top, step)
   const tile = prior?.tile ?? document.createElement('canvas')
   if (!prior) tile.width = tile.height = paddedCells
   const ctx = tile.getContext('2d', { willReadFrequently: true })!
@@ -97,7 +93,6 @@ interface RainSheet {
   key: string
   pending?: Generator<void>
 }
-const films = new WeakMap<CanvasRenderingContext2D, RainSheet>()
 
 function* finishFilm(cache: RainSheet) {
   cache.field = yield* rainFieldSteps(cache.view)
@@ -108,10 +103,10 @@ function* finishFilm(cache: RainSheet) {
 }
 
 export function paintRainFilm(ctx: CanvasRenderingContext2D, view: WorldViewV2, progress: number, sun: ReturnType<typeof mapLight>,
-  defer?: (tiles: Generator<void>) => void, owner = ctx) {
+  defer?: (tiles: Generator<void>) => void, owner = canvasSurface(ctx)) {
   const drying = view.environment.weather === 'rain' ? 0 : progress
   if (drying >= 100 || !ctx.canvas?.ownerDocument) return
-  let cache = films.get(owner)
+  let cache = owner.rain
   if (!cache || !sameRainField(cache.view, view, drying === 0)) {
     const refine = defer && view.boundsMm.width * view.boundsMm.height > 4096 * 150 * 150
     const field = rainField(view, refine ? 2048 : undefined)
@@ -120,7 +115,7 @@ export function paintRainFilm(ctx: CanvasRenderingContext2D, view: WorldViewV2, 
     sheet.height = field.height
     cache = { view, field, sheet, key: '' }
     if (refine) cache.pending = finishFilm(cache)
-    films.set(owner, cache)
+    owner.rain = cache
   }
   if (cache.pending) {
     if (defer) defer(cache.pending)
@@ -158,10 +153,11 @@ export function paintRainFilm(ctx: CanvasRenderingContext2D, view: WorldViewV2, 
 }
 
 export function* drawNaturalGround2D(ctx: CanvasRenderingContext2D, view: WorldViewV2, visible: BoundsMm,
-  mmPerPixel: number, showProtection: boolean, coarse = false, defer?: (tiles: Generator<void>) => void, owner = ctx): Generator<void, GrassTuft[]> {
+  mmPerPixel: number, showProtection: boolean, coarse = false, defer?: (tiles: Generator<void>) => void,
+  owner = canvasSurface(ctx)): Generator<void, GrassTuft[]> {
   const tufts: GrassTuft[] = []
   if (visible.width <= 0 || visible.height <= 0) return tufts
-  let raster = rasters.get(owner)
+  let raster = owner.ground
   if (raster?.view !== view || raster.showProtection !== showProtection) {
     const { grass } = view.floor.nature!
     const prior = raster?.view.floor.nature
@@ -175,54 +171,56 @@ export function* drawNaturalGround2D(ctx: CanvasRenderingContext2D, view: WorldV
     if (changes) for (const [key, { bounds: b }] of tiles) {
       if (changes.some(r => r.x <= b.x + b.width && r.y <= b.y + b.height && r.x + r.width >= b.x && r.y + r.height >= b.y)) tiles.delete(key)
     }
-    const field = changes?.length === 0 && raster ? raster.field : createNaturalField(view)
+    const field = changes?.length === 0 ? raster?.field : undefined
     const paintKey = [view.packId, view.environment.artStyle2D, showProtection, grass.rootColor, grass.tipColor, grass.density, grass.heightMm].join('/')
     raster = { view, showProtection, field, tiles, paintKey }
-    rasters.set(owner, raster)
+    owner.ground = raster
     yield
   }
-  let step = 2 ** Math.ceil(Math.log2(Math.max(8, mmPerPixel * 3.5, Math.sqrt(visible.width * visible.height / sampleLimit))))
-    * (coarse ? 2 : 1)
+  let step = naturalStep(visible, mmPerPixel)
   const document = ctx.canvas.ownerDocument
+  const opening = defer && planSamples(document, view, step)
   const { tiles } = raster
   function getTile(step: number, col: number, row: number) {
     const key = `${step}/${col}/${row}`
     const span = tileCells * step
     const cached = tiles.get(key)
-    const tile = cached?.paintKey === raster!.paintKey ? cached : paintTile(document, raster!, col * span, row * span, step, cached)
+    const tile = cached?.paintKey === raster!.paintKey ? cached
+      : paintTile(document, raster!, col * span, row * span, step, cached, opening?.tiles.get(key)?.samples)
     if (cached) tiles.delete(key)
     else if (tiles.size >= tileLimit) tiles.delete(tiles.keys().next().value!)
     tiles.set(key, tile)
     return tile
   }
-  function range(step: number) {
-    const span = tileCells * step
-    return {
-      firstCol: Math.floor(visible.x / span), firstRow: Math.floor(visible.y / span),
-      endCol: Math.ceil((visible.x + visible.width) / span), endRow: Math.ceil((visible.y + visible.height) / span),
-    }
-  }
   // A new editor or zoom level may need the entire raster. Keep small edits
   // at full detail, and fill a large miss offscreen before one final repaint.
-  if (defer && !coarse) {
+  if (coarse || defer) {
     const target = step
-    const { firstRow, firstCol, endRow, endCol } = range(target)
-    let missing = 0
+    const { firstRow, firstCol, endRow, endCol } = tileRange(visible, target)
+    let missing = 0, ready = 0
     for (let row = firstRow; row < endRow; row++) for (let col = firstCol; col < endCol; col++) {
-      if (!tiles.has(`${target}/${col}/${row}`)) missing++
+      const key = `${target}/${col}/${row}`
+      if (tiles.has(key)) continue
+      missing++
+      if (opening?.tiles.has(key)) ready++
     }
-    if (missing > 12 && (endRow - firstRow) * (endCol - firstCol) <= tileLimit) {
+    // Publish full detail on the first pass if the worker has already
+    // finished, or a wheel step retained the same tile resolution.
+    if (ready === missing) opening?.release()
+    else if (coarse) step *= 2
+    else if (defer && missing > 12 && (endRow - firstRow) * (endCol - firstCol) <= tileLimit) {
       step *= 4
       defer((function* () {
         for (let row = firstRow; row < endRow; row++) for (let col = firstCol; col < endCol; col++) {
           getTile(target, col, row)
           yield
         }
+        opening?.release()
       })())
-    }
+    } else opening?.release()
   }
   const span = tileCells * step
-  const { firstRow, firstCol, endRow, endCol } = range(step)
+  const { firstRow, firstCol, endRow, endCol } = tileRange(visible, step)
 
   ctx.save()
   ctx.imageSmoothingQuality = 'low'

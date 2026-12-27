@@ -1,11 +1,11 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
-  createBlankWorld, filterWorldForAudience, type BoundsMm, type OpeningV2, type PathV2, type PointMm,
+  createBlankWorld, filterWorldForAudience, terrainHeightfieldSchema, WorldStore, type BoundsMm, type OpeningV2, type PathV2, type PointMm,
   type PropV2, type RoomV2, type TerrainAreaV2, type TerrainHeightfieldV2, type WallV2,
 } from '@sceneweave/core'
 import {
   applyTerrainBrush, compileColliders, createEmptyHeightfield, createTerrainProvider, decodeHeightfieldRle,
-  encodeHeightfieldRle, hasNonZeroHeightfield, heightfieldFromGrayscale, sampleHeightfieldMm, sampleHeightfieldNormal,
+  editorSupportScene, encodeHeightfieldRle, hasNonZeroHeightfield, heightfieldFromGrayscale, prepareSpatialScene, sampleHeightfieldMm, sampleHeightfieldNormal,
   type WorldKitColliderV2,
 } from './index.js'
 
@@ -43,6 +43,27 @@ function containsXZ(box: WorldKitColliderV2, x: number, z: number) {
 }
 
 describe('millimetre heightfields', () => {
+  it('shares only validated editor grids and keeps the decoder result private to each caller', () => {
+    const doc = world()
+    doc.floors[0].heightfield = grid(3, 2, [-7, 2, 53, 53, 1, 2])
+    const view = prepareSpatialScene(editorSupportScene(new WorldStore(doc).getSnapshot())).floors[0]
+    const hf = view.floor.heightfield!
+    const parse = vi.spyOn(terrainHeightfieldSchema, 'parse')
+    try {
+      const first = decodeHeightfieldRle(hf)
+      first[0] = 9
+      const calls = parse.mock.calls.length
+      expect(decodeHeightfieldRle(hf)[0]).toBe(-7)
+      expect(parse).toHaveBeenCalledTimes(calls)
+      const mutable = Object.freeze({ ...hf, rleMm: [...hf.rleMm] })
+      expect(decodeHeightfieldRle(mutable)[0]).toBe(-7)
+      mutable.rleMm[1] = 400
+      expect(decodeHeightfieldRle(mutable)[0]).toBe(400)
+      mutable.rleMm[0] = 0
+      expect(() => decodeHeightfieldRle(mutable)).toThrow()
+    } finally { parse.mockRestore() }
+  })
+
   it('quantizes and merges signed row-major runs, validates dimensions before decoding and returns independent samples', () => {
     const samples = Float64Array.of(-2.4, -2, -1.6, 0, -0.25, 1.6, 2, 1.51)
     const rleMm = encodeHeightfieldRle(samples)

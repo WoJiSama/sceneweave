@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
+import * as THREE from 'three'
 import { describe, expect, it } from 'vitest'
 import type { PropV2 } from '@sceneweave/core'
 import { allowsExternalPackModel, createFantasyMedievalPack } from './index.js'
@@ -44,6 +45,30 @@ describe('fantasy-medieval external model activation', () => {
 })
 
 describe('quaternius PBR surface catalog', () => {
+  it('keeps the first configured loader and owns each surface once across shared material slots', () => {
+    const store = createQuaterniusSurfaces()
+    const files: string[] = [], disposed: string[] = []
+    store.setSurfaceTextureLoader((three, file) => {
+      files.push(file)
+      const texture = new three.Texture()
+      texture.addEventListener('dispose', () => disposed.push(file))
+      return texture
+    })
+    store.setSurfaceTextureLoader(() => { throw new Error('loader was replaced') })
+    try {
+      const brick = store.get(THREE, 'brick')
+      const red = store.get(THREE, 'red-brick')
+      expect(brick.map).not.toBe(red.map)
+      expect(brick.normalMap).toBe(red.normalMap)
+      expect(brick.roughnessMap).toBe(red.roughnessMap)
+      expect(brick.map?.colorSpace).toBe(THREE.SRGBColorSpace)
+      expect(brick.normalMap?.colorSpace).toBe(THREE.NoColorSpace)
+      expect(files).toHaveLength(4)
+    } finally { store.disposeAll() }
+    store.disposeAll()
+    expect(disposed).toEqual(files)
+  })
+
   it('exports all 11 PBR surfaces including red-brick with valid texture filenames', () => {
     expect(QUATERNIUS_SURFACE_KEYS).toEqual([
       'plaster', 'brick', 'red-brick', 'uneven-stone', 'cobble',

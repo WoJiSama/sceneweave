@@ -106,6 +106,8 @@ interface ClipVertex {
   v: number
 }
 
+type ClipTriangle = [ClipVertex, ClipVertex, ClipVertex]
+
 const CLIP_EPS = 1e-6
 const AREA_EPS = 1e-8
 
@@ -806,7 +808,6 @@ function buildGeometryFromTriangles(
   hasNormal: boolean,
   hasUv: boolean,
 ): THREE.BufferGeometry {
-  const out = new THREE.BufferGeometry()
   const count = triangles.length * 3
   const positions = new Float32Array(count * 3)
   const normals = hasNormal ? new Float32Array(count * 3) : undefined
@@ -829,11 +830,16 @@ function buildGeometryFromTriangles(
       vi++
     }
   }
+  return clippedGeometry(positions, normals, uvs)
+}
+
+function clippedGeometry(positions: Float32Array, normals?: Float32Array, uvs?: Float32Array) {
+  const out = new THREE.BufferGeometry()
   out.setAttribute('position', new THREE.BufferAttribute(positions, 3))
   if (normals) out.setAttribute('normal', new THREE.BufferAttribute(normals, 3))
   if (uvs) out.setAttribute('uv', new THREE.BufferAttribute(uvs, 2))
-  if (!hasNormal && count > 0) out.computeVertexNormals()
-  if (count) setGeometryBounds(out, positions)
+  if (!normals && positions.length) out.computeVertexNormals()
+  if (positions.length) setGeometryBounds(out, positions)
   else {
     out.computeBoundingBox()
     out.computeBoundingSphere()
@@ -1066,6 +1072,8 @@ function projectedBoundsOverlap(a: ReturnType<typeof ringBounds2D>, b: ReturnTyp
     && a.maxZ >= b.minZ - CLIP_EPS && a.minZ <= b.maxZ + CLIP_EPS
 }
 
+type ClipGroup = { bounds: TileBounds3D; volumes: RoofVolume[]; keepCoplanar: boolean }
+
 function subtractConvexVolume(
   tri: [ClipVertex, ClipVertex, ClipVertex],
   planes: readonly RoofPlane[],
@@ -1119,7 +1127,7 @@ export function clipRoofGeometryAgainstNeighbours(
     maxZ: bb.max.z,
   }
 
-  const active: Array<{ bounds: TileBounds3D; volumes: RoofVolume[]; keepCoplanar: boolean }> = []
+  const active: ClipGroup[] = []
   for (const neighbour of neighbourEnvelopes) {
     if (neighbour === ownEnvelope || neighbour.id === ownEnvelope.id) continue
     if (!neighbour.planes.length && !neighbour.facets?.length && !neighbour.body) continue
@@ -1138,10 +1146,33 @@ export function clipRoofGeometryAgainstNeighbours(
 
   if (!active.length) return geometry
 
+  const { position, normal, uv } = geometry.attributes
+  const index = geometry.index
+  const packed = (attribute: typeof position, size: number) => attribute instanceof THREE.BufferAttribute &&
+    attribute.itemSize === size && !attribute.normalized && attribute.array instanceof Float32Array
+  if (index && !index.normalized && index.itemSize === 1 && index.count >= 256 &&
+    (index.array instanceof Uint16Array || index.array instanceof Uint32Array) &&
+    packed(position, 3) && packed(normal, 3) && packed(uv, 2)) {
+    return clipIndexed(geometry, active, index.array, position.array as Float32Array, normal.array as Float32Array, uv.array as Float32Array)
+  }
   const { triangles, hasNormal, hasUv } = readTriangles(geometry)
+  const current = subtractNeighbours(triangles, active)
+  if (current.length === triangles.length && current.every((triangle, index) => triangle === triangles[index])) return geometry
+  const clipped = buildGeometryFromTriangles(current, hasNormal, hasUv)
+  if (geometry.index) indexInDrawOrder(clipped)
+  return clipped
+}
+
+function indexInDrawOrder(geometry: THREE.BufferGeometry) {
+  const indices = new Uint32Array(geometry.attributes.position.count)
+  for (let i = 0; i < indices.length; i++) indices[i] = i
+  geometry.setIndex(new THREE.BufferAttribute(indices, 1))
+}
+
+function subtractNeighbours(triangles: ClipTriangle[], active: ClipGroup[]) {
   let current = triangles
   for (const { bounds, volumes, keepCoplanar } of active) {
-    const next: [ClipVertex, ClipVertex, ClipVertex][] = []
+    const next: ClipTriangle[] = []
     for (const tri of current) {
       const box = triangleBounds(tri)
       if (!boundsOverlap(box, bounds, CLIP_EPS)) {
@@ -1164,10 +1195,94 @@ export function clipRoofGeometryAgainstNeighbours(
     if (!current.length) break
   }
 
-  if (current.length === triangles.length && current.every((triangle, index) => triangle === triangles[index])) return geometry
-  const clipped = buildGeometryFromTriangles(current, hasNormal, hasUv)
-  if (geometry.index) clipped.setIndex(new THREE.BufferAttribute(Uint32Array.from({ length: current.length * 3 }, (_, index) => index), 1))
-  return clipped
+  return current
+}
+
+// Outside triangles pass through unchanged. Strictly buried triangles vanish.
+// Send every ambiguous case (including the epsilon band) through the same
+// ordered clipping as a stand-alone triangle.
+function classifyTriangle(box: TileBounds3D, active: ClipGroup[]) {
+  for (const { bounds, volumes } of active) {
+    if (!boundsOverlap(box, bounds, CLIP_EPS)) continue
+    for (const { bounds: footprint, planes } of volumes) {
+      if (!projectedBoundsOverlap(box, footprint)) continue
+      const status = classifyBoxAgainstVolume(box, planes, -2 * CLIP_EPS)
+      if (status !== 'outside') return status
+    }
+  }
+  return 'outside'
+}
+
+/** Merged fittings often have thousands of indexed triangles and touch a
+ * neighbour only along a short seam. Keep spans of untouched indices in
+ * source order. Expand attributes and interpolate only at possible cuts. */
+function clipIndexed(geometry: THREE.BufferGeometry, active: ClipGroup[],
+  ids: Uint16Array | Uint32Array, p: Float32Array, n: Float32Array, uv: Float32Array) {
+  const box: TileBounds3D = { minX: 0, maxX: 0, minY: 0, maxY: 0, minZ: 0, maxZ: 0 }
+  const vertex = (i: number): ClipVertex => ({
+    x: p[i * 3], y: p[i * 3 + 1], z: p[i * 3 + 2],
+    nx: n[i * 3], ny: n[i * 3 + 1], nz: n[i * 3 + 2], u: uv[i * 2], v: uv[i * 2 + 1],
+  })
+  const cuts: { start: number; end: number; parts?: ClipTriangle[] }[] = []
+  const limit = ids.length - ids.length % 3
+  let count = limit, changed = false
+  for (let i = 0; i < limit; i += 3) {
+    const a = ids[i] * 3, b = ids[i + 1] * 3, c = ids[i + 2] * 3
+    const ax = p[a], ay = p[a + 1], az = p[a + 2]
+    const bx = p[b], by = p[b + 1], bz = p[b + 2]
+    const cx = p[c], cy = p[c + 1], cz = p[c + 2]
+    const ux = bx - ax, uy = by - ay, uz = bz - az
+    const vx = cx - ax, vy = cy - ay, vz = cz - az
+    const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx
+    // Match readTriangles on degenerates, including the identity return
+    // when no valid triangle changes. Most faces need no length calculation.
+    if (Math.max(Math.abs(nx), Math.abs(ny), Math.abs(nz)) > AREA_EPS * 2 || Math.hypot(nx, ny, nz) > AREA_EPS) {
+      box.minX = Math.min(ax, bx, cx); box.maxX = Math.max(ax, bx, cx)
+      box.minY = Math.min(ay, by, cy); box.maxY = Math.max(ay, by, cy)
+      box.minZ = Math.min(az, bz, cz); box.maxZ = Math.max(az, bz, cz)
+      const status = classifyTriangle(box, active)
+      if (status === 'outside') continue
+      if (status === 'overlap') {
+        const tri: ClipTriangle = [vertex(ids[i]), vertex(ids[i + 1]), vertex(ids[i + 2])]
+        const parts = subtractNeighbours([tri], active)
+        if (parts.length === 1 && parts[0] === tri) continue
+        if (parts.length) {
+          changed = true
+          cuts.push({ start: i, end: i + 3, parts })
+          count += (parts.length - 1) * 3
+          continue
+        }
+      }
+      changed = true
+    }
+    count -= 3
+    const last = cuts.at(-1)
+    if (last && !last.parts && last.end === i) last.end += 3
+    else cuts.push({ start: i, end: i + 3 })
+  }
+  if (!changed) return geometry
+  const positions = new Float32Array(count * 3), normals = new Float32Array(count * 3), uvs = new Float32Array(count * 2)
+  let first = 0, dest = 0
+  cuts.push({ start: limit, end: limit })
+  for (const { start, end, parts } of cuts) {
+    for (let i = first; i < start; i++, dest++) {
+      const src = ids[i], j = src * 3, k = dest * 3
+      positions[k] = p[j]; positions[k + 1] = p[j + 1]; positions[k + 2] = p[j + 2]
+      normals[k] = n[j]; normals[k + 1] = n[j + 1]; normals[k + 2] = n[j + 2]
+      uvs[dest * 2] = uv[src * 2]; uvs[dest * 2 + 1] = uv[src * 2 + 1]
+    }
+    if (parts) for (const part of parts) for (const v of part) {
+      const k = dest * 3
+      positions[k] = v.x; positions[k + 1] = v.y; positions[k + 2] = v.z
+      normals[k] = v.nx; normals[k + 1] = v.ny; normals[k + 2] = v.nz
+      uvs[dest * 2] = v.u; uvs[dest * 2 + 1] = v.v
+      dest++
+    }
+    first = end
+  }
+  const out = clippedGeometry(positions, normals, uvs)
+  indexInDrawOrder(out)
+  return out
 }
 
 export function containsProjectedPoint(polygon: PlanPolygon, x: number, z: number): boolean {
@@ -1217,6 +1332,7 @@ export function sampleRoofSurface(envelope: RoofEnvelope3D, neighbours: readonly
 function classifyBoxAgainstVolume(
   box: TileBounds3D,
   planes: readonly RoofPlane[],
+  insideLimit = CLIP_EPS,
 ): 'outside' | 'inside' | 'overlap' {
   let allInside = true
   for (const { nx, ny, nz, d } of planes) {
@@ -1224,7 +1340,7 @@ function classifyBoxAgainstVolume(
     if (nx * (nx < 0 ? box.maxX : box.minX) + ny * (ny < 0 ? box.maxY : box.minY)
       + nz * (nz < 0 ? box.maxZ : box.minZ) - d > CLIP_EPS) return 'outside'
     if (nx * (nx < 0 ? box.minX : box.maxX) + ny * (ny < 0 ? box.minY : box.maxY)
-      + nz * (nz < 0 ? box.minZ : box.maxZ) - d > CLIP_EPS) allInside = false
+      + nz * (nz < 0 ? box.minZ : box.maxZ) - d > insideLimit) allInside = false
   }
   return allInside ? 'inside' : 'overlap'
 }

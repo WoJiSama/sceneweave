@@ -3,7 +3,7 @@ import * as THREE from 'three'
 import { mediumOptics, type OpticalUniforms } from './medium-optics.js'
 import { releaseMaterial } from './material-link.js'
 import type { A4WarmupJob } from './a4-contract.js'
-import { installIndirectCapture, requiresResolvedAlpha } from './indirect-capture.js'
+import { installOpaqueCapture, requiresResolvedAlpha } from './indirect-capture.js'
 import { plainLampShader, registerPlainOptics } from './lamp-shadows.js'
 
 // A batch may copy the source material's shader hooks. A later lamp or
@@ -53,6 +53,8 @@ const empty = () => {}
 export class MediumTransparency {
   private readonly opaque = new Set<THREE.Material>()
   private readonly transparent = new Set<THREE.Material>()
+  private readonly drawList: THREE.Object3D[] = []
+  private compactScene?: THREE.Scene
   private readonly writes: THREE.Material[] = []
   private readonly hooks = new Map<THREE.Material, () => void>()
   private readonly bubbles: THREE.Points<THREE.BufferGeometry, THREE.ShaderMaterial>
@@ -122,22 +124,35 @@ export class MediumTransparency {
   private transport = true
 
   private readonly collect = (node: THREE.Object3D) => {
+    // A batched leaf with no layers cannot enter either camera or shadow
+    // draws. Staging still visits it, as do draws with a mutable scene.
+    if (this.compactScene && !node.layers.mask && !node.children.length && !(node as THREE.LOD).isLOD) return
     const draw = node as THREE.Object3D & { material?: THREE.Material | THREE.Material[] }
-    if (!draw.material) return
+    let resolved = false
     if (Array.isArray(draw.material)) {
-      for (const m of draw.material) this.include(m, node.name)
-    } else this.include(draw.material, node.name)
+      for (const m of draw.material) if (this.include(m, node.name)) resolved = true
+    } else if (draw.material) resolved = this.include(draw.material, node.name)
+    if (!this.compactScene) return
+    // Group ordering and automatic LOD depend on traversal of the original
+    // tree. A non-leaf draw would visit its children a second time.
+    if ((node as THREE.LOD).isLOD || (node.renderOrder && (node as THREE.Group).isGroup)) this.compactScene = undefined
+    else if (node.layers.mask && (resolved || (node as THREE.Light).isLight)) {
+      if (node.children.length) this.compactScene = undefined
+      else this.drawList.push(node)
+    }
   }
 
   private include(m: THREE.Material, name: string) {
-    if (!m.visible) return
+    if (!m.visible || this.opaque.has(m)) return false
+    if (this.transparent.has(m)) return true
     if (!requiresResolvedAlpha(m)) {
-      if (this.captureScope) installIndirectCapture(m, this.captureScope)
+      if (this.captureScope) installOpaqueCapture(m, this.captureScope)
       this.opaque.add(m)
-      return
+      return false
     }
     if (this.transport) this.bind(m, name)
     this.transparent.add(m)
+    return true
   }
 
   bubbleJob(camera: THREE.Camera, world: THREE.Scene, target: A4WarmupJob['target']): A4WarmupJob {
@@ -151,19 +166,37 @@ export class MediumTransparency {
   }
 
   stage(scene: THREE.Object3D, transport = true) {
+    this.prepare(scene, transport)
+  }
+
+  private clearDrawList() {
+    this.compactScene = undefined
+    this.drawList.length = 0
+  }
+
+  private prepare(scene: THREE.Object3D, transport: boolean, compact?: THREE.Scene) {
     this.transport = transport
     this.opaque.clear()
     this.transparent.clear()
+    this.compactScene = compact
+    this.drawList.length = 0
     scene.traverseVisible(this.collect)
   }
 
   get hasTransparent() { return this.transparent.size > 0 }
 
   drawOpaque(scene: THREE.Scene, draw: () => void, transport = true) {
-    this.stage(scene, transport)
+    // In the engine's batch scope all world matrices and layer masks are
+    // already set for both passes. Borrow the exact same leaves and lights.
+    const stable = !scene.matrixWorldAutoUpdate && !scene.overrideMaterial &&
+      scene.onBeforeRender === THREE.Scene.prototype.onBeforeRender && scene.onAfterRender === THREE.Scene.prototype.onAfterRender
+    this.prepare(scene, transport, stable ? scene : undefined)
     try {
       for (const m of this.transparent) m.visible = false
       draw()
+    } catch (error) {
+      this.clearDrawList()
+      throw error
     } finally {
       for (const m of this.transparent) m.visible = true
     }
@@ -171,16 +204,21 @@ export class MediumTransparency {
 
   drawTransparent(scene: THREE.Scene, renderer: THREE.WebGLRenderer, camera: RenderCamera,
     amount: number, elapsed: number, viewportHeight: number) {
-    const { background } = scene
+    const { background, children } = scene
     const { autoClear } = renderer
     this.count = this.transport && this.uniforms.swOcean.value.x > 0 ? Math.round(amount * 1450) : 0
     if (!this.transparent.size && !this.count) {
       this.opaque.clear()
+      this.clearDrawList()
       return false
     }
     try {
       renderer.autoClear = false
       scene.background = null
+      // Three tests the frustum and updates buffers before inspecting
+      // material.visible. Omit opaque-only branches from this second pass.
+      if (this.compactScene === scene && !scene.matrixWorldAutoUpdate && !renderer.shadowMap.autoUpdate &&
+        !renderer.shadowMap.needsUpdate) scene.children = this.drawList
       for (const m of this.opaque) m.visible = false
       for (const m of this.transparent) {
         if (m.depthWrite) this.writes.push(m)
@@ -198,6 +236,8 @@ export class MediumTransparency {
     } finally {
       this.uniforms.swProject.value = false
       this.bubbles.removeFromParent()
+      if (scene.children === this.drawList) scene.children = children
+      this.clearDrawList()
       for (const m of this.writes) m.depthWrite = true
       this.writes.length = 0
       for (const m of this.opaque) m.visible = true
@@ -210,6 +250,7 @@ export class MediumTransparency {
 
   reset() {
     for (const release of this.hooks.values()) release()
+    this.clearDrawList()
     this.opaque.clear()
     this.transparent.clear()
     this.count = 0

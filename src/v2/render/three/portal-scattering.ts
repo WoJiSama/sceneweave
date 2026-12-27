@@ -4,8 +4,8 @@ import {
   propFixtureGlow, propGlowPoint, propModuleKind, sameJsonValue, type AudienceSceneV2, type PointMm, type ResolvedMaskPolygonV2,
   type ResolvedMaskVolumeV2, type SpatialQueryV2, type TerrainExcavationV2, type WorldPointMm, type WorldViewV2,
 } from '@sceneweave/core'
-import { A4_PORTAL_USERDATA_KEY, compileRockMassPlanSteps, compileSpatialQuery, geologyForView, hasRockMassHosts, prepareSpatialScene,
-  resolveSupportedFloors, spatialSceneWithEnvironment, type PortalApertureV3, type RockMassInstanceV3 } from '@sceneweave/terrain'
+import { A4_PORTAL_USERDATA_KEY, geologyForView, prepareLightQuerySteps, prepareSpatialScene,
+  resolveSupportedFloors, spatialSceneWithEnvironment, type LightQuery, type PortalApertureV3 } from '@sceneweave/terrain'
 import {
   A4_PORTAL_SHAPE_TYPE, BALANCED_PORTAL_SLOTS, MAX_PORTAL_SLOTS, PORTAL_RECORDS_PER_SLOT,
   type A4LookCalibration, type PortalUniformBuffers,
@@ -149,6 +149,17 @@ export class PortalScattering {
   private selected: Candidate[] = []
   private generation = 0
 
+  /** Keep the fully filtered geometry of a detached view. Recompute camera
+   * selection and uniforms when its exact projection becomes active again. */
+  copyProjection() {
+    const copy = new PortalScattering()
+    copy.views = this.views
+    copy.masks = this.masks
+    copy.sight = this.sight
+    copy.clusters = this.clusters
+    return copy
+  }
+
   clear() {
     this.generation++
     this.data.fill(0)
@@ -201,11 +212,10 @@ export class PortalScattering {
     const water = scene.environment.globalWaterLevelMm
     if (!lights.some(l => water === undefined || l.p.elevationMm > water)) return
     const scope = world ? undefined : { activeFloorId: active.floor.id, composition: 'single' as const }
-    const query = compileSpatialQuery(scene, scope)
+    const query = yield* prepareLightQuerySteps(scene, scope, options.publicScene && options.spatial?.scene)
     const seals = scene.enclosures.filter(e => e.sealMedium && e.visibility === 'public'
       && views.some(v => v.floor.id === e.floorId && visible(v, e)))
     const sight = new PortalSight(query, seals, water)
-    if (world) yield* sight.indexRocks(scene)
     const eligible: Emitter[] = []
     for (const light of lights) {
       if (sight.air(light.p, light.owner)) eligible.push(light)
@@ -483,25 +493,10 @@ function passage(mouth: Aperture, door: Aperture) {
 }
 
 class PortalSight {
-  private readonly rocks: RockMassInstanceV3[] = []
   private readonly eyes = new Map<string, Map<Cluster, boolean>>()
 
-  constructor(readonly query: SpatialQueryV2, readonly seals: AudienceSceneV2['enclosures'],
+  constructor(readonly query: LightQuery, readonly seals: AudienceSceneV2['enclosures'],
     readonly water?: number) {}
-
-  // Only the whole-world query includes exactly these floors. This is the
-  // same prepared player snapshot and rock plan that query.mediumAt needs.
-  *indexRocks(scene: AudienceSceneV2): BuildSteps<void> {
-    for (const floor of scene.floors) {
-      if (!hasRockMassHosts(floor)) continue
-      const plan = yield* compileRockMassPlanSteps(floor, scene)
-      for (const rock of plan.instances) {
-        if (rock.role === 'structural') this.rocks.push(rock)
-      }
-      yield
-    }
-    this.rocks.sort((a, b) => a.proxyMm.minX - b.proxyMm.minX)
-  }
 
   forEye(p: WorldPointMm) {
     const key = [p.x, p.y, p.elevationMm].join('/')
@@ -511,39 +506,6 @@ class PortalSight {
     const visibility = new Map<Cluster, boolean>()
     this.eyes.set(key, visibility)
     return visibility
-  }
-
-  /** A light trace needs only a blocker, not the nearest hit. Test strict
-   * crossings of the same structural box solids before requesting potentially
-   * unbuilt geology along the entire segment. Leave tangencies, near misses
-   * and all other solids to the authoritative light query. */
-  private throughRock(a: WorldPointMm, b: WorldPointMm, owner?: string) {
-    const left = Math.min(a.x, b.x), right = Math.max(a.x, b.x)
-    const top = Math.min(a.y, b.y), bottom = Math.max(a.y, b.y)
-    const near = Math.min(a.elevationMm, b.elevationMm), far = Math.max(a.elevationMm, b.elevationMm)
-    let start = 0, end = 1
-    const crosses = (x: number, d: number, min: number, max: number) => {
-      // Inset by one micron to stay well inside the spatial query's edge
-      // tolerance. An accepted interval must have positive length.
-      min += .001
-      max -= .001
-      if (!d) return x > min && x < max
-      const lo = (min - x) / d, hi = (max - x) / d
-      start = Math.max(start, Math.min(lo, hi))
-      end = Math.min(end, Math.max(lo, hi))
-      return start < end
-    }
-    for (const { proxyMm: box, id } of this.rocks) {
-      if (box.minX >= right) break
-      if (id === owner || box.maxX <= left || box.minY >= bottom || box.maxY <= top
-        || box.minElevationMm >= far || box.maxElevationMm <= near) continue
-      start = 0
-      end = 1
-      if (crosses(a.x, b.x - a.x, box.minX, box.maxX)
-        && crosses(a.y, b.y - a.y, box.minY, box.maxY)
-        && crosses(a.elevationMm, b.elevationMm - a.elevationMm, box.minElevationMm, box.maxElevationMm)) return true
-    }
-    return false
   }
 
   air(p: WorldPointMm, owner?: string) {
@@ -557,9 +519,7 @@ class PortalSight {
 
   clear(from: WorldPointMm, to: WorldPointMm, owner?: string) {
     if (this.seals.some(shell => enclosureInterval(shell, from, to))) return false
-    if (this.rocks.length && this.throughRock(from, to, owner)) return false
-    const hit = this.query.traceSegment(from, to, 'light', owner ? { excludeEntityId: owner } : undefined)
-    return !hit
+    return !this.query.blocksLight(from, to, owner)
   }
 }
 
@@ -584,19 +544,25 @@ function inwardDepth(a: Aperture, ring: PointMm[], offset: number) {
   return exit
 }
 
-function measureCavity(a: Aperture, cut: TerrainExcavationV2, query: SpatialQueryV2): Cavity {
+function measureCavity(a: Aperture, cut: TerrainExcavationV2, query: SpatialQueryV2): Cavity | undefined {
   const width = 2 * a.halfWidthMm, height = 2 * a.halfHeightMm
   const shortMm = Math.min(width, height), longMm = Math.max(width, height)
   const depthMm = inwardDepth(a, cut.polygonMm, 0)
-  const clear = [-width / 4, 0, width / 4].map(offset => {
+  const clearance = (offset: number) => {
     const limit = offset === 0 ? depthMm : inwardDepth(a, cut.polygonMm, offset)
     if (!limit) return 0
     const hit = query.traceSegment(point(a, 0, offset, 0), point(a, -limit, offset, 0), 'light')
     return Math.min(limit, hit?.distanceMm ?? limit)
-  }).sort((x, y) => x - y)[1]
+  }
   const { smoothstep } = THREE.MathUtils
-  const enclosure = smoothstep(clear / width, .60, .90) * smoothstep(clear / height, .35, .65)
-    * smoothstep(shortMm / longMm, .35, .75)
+  const aspect = smoothstep(shortMm / longMm, .35, .75)
+  if (!depthMm || !aspect) return
+  const weight = (d: number) => smoothstep(d / width, .60, .90) * smoothstep(d / height, .35, .65) * aspect
+  // This response is monotone. If two traces already give the same
+  // weight, the third cannot affect the median (including saturation).
+  const center = weight(clearance(0)), left = weight(clearance(-width / 4))
+  const enclosure = center === left ? center : [left, center, weight(clearance(width / 4))].sort((x, y) => x - y)[1]
+  if (!enclosure) return
   return { enclosure, shortMm, longMm, depthMm }
 }
 
@@ -620,10 +586,7 @@ function* clusterLights(scene: AudienceSceneV2, views: readonly WorldViewV2[], m
     const view = views.find(v => v.floor.id === aperture.floorId)!
     if (protectedRegion(view, scene.privacyVolumes, center, w, h)) continue
     const cut = ownerCut(aperture)
-    const cavity = cut && measureCavity(aperture, cut, sight.query)
-    if (cavity && (!cavity.enclosure || !cavity.depthMm)) continue
-    const points = probes(aperture, view).filter(p => sight.air(p))
-    if (!points.length) continue
+    let cavity: Cavity | undefined, points: WorldPointMm[] | undefined
     const illuminated = new Set<WorldPointMm>()
     const color = new THREE.Color(0)
     let power = 0, side = 0
@@ -635,12 +598,18 @@ function* clusterLights(scene: AudienceSceneV2, views: readonly WorldViewV2[], m
       if (d > range) continue
       const offset = along(aperture, light.p)
       let recessWeight = 1
-      if (cut && cavity) {
-        recessWeight = THREE.MathUtils.smoothstep(-offset / cavity.shortMm, .12, .25)
+      // Don't generate terrain along a cavity or probe an unlit jamb
+      // until a source passes the floor, range and ownership tests.
+      if (cut) {
+        recessWeight = THREE.MathUtils.smoothstep(-offset / (2 * Math.min(w, h)), .12, .25)
         if (!recessWeight || !insideCavity(cut, light.p)) continue
         if (!match && !sight.query.terrainIntervalsAt(cut.terrainFloorId, light.p, 'excavated').some(span =>
           span.bottom === 'excavation-ceiling' && span.bottomEntityId === cut.id && span.bottomElevationMm > light.p.elevationMm)) continue
+        cavity ??= measureCavity(aperture, cut, sight.query)
+        if (!cavity) break
       }
+      points ??= probes(aperture, view).filter(p => sight.air(p))
+      if (!points.length) break
       let clear = 0
       for (const p of points) {
         if (sight.clear(light.p, p, light.owner)) {

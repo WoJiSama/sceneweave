@@ -543,7 +543,8 @@ export class NaturalGrassRendering {
     this.pending = true
   }
 
-  inherit(previous: NaturalGrassRendering | undefined): void {
+  inherit(previous: NaturalGrassRendering | undefined, retainPrevious = false): void {
+    if (previous === this) return
     if (previous?.footprints && this.settings.grass.bend > 0) this.enableFootprints().inherit(previous.footprints)
     if (!previous || previous.budget !== this.budget || this.view.audience !== 'gm') return
     if (previous.relief) previous.followRelief(previous.view.floor.heightfield)
@@ -555,7 +556,13 @@ export class NaturalGrassRendering {
     // for the blade slope. Include one full grid interval in either direction.
     const pad = 300 + Math.max(500, this.view.boundsMm.width / 256, this.view.boundsMm.height / 256)
     for (const [key, chunk] of previous.chunks) {
-      if (touchesChunk(key, changes, pad)) chunk.dirty = true
+      // A reversible edit keeps each version's changed cells. Only the
+      // unchanged geometry moves back and forth between the two trackers.
+      if (this.chunks.has(key) || this.emptyChunks.has(key)) continue
+      if (touchesChunk(key, changes, pad)) {
+        if (retainPrevious) continue
+        chunk.dirty = true
+      }
       this.prepared.delete(key)
       previous.tracker.transferGeometry(chunk.mesh.geometry, this.tracker)
       chunk.mesh.material = this.material
@@ -563,7 +570,14 @@ export class NaturalGrassRendering {
       this.chunks.set(key, chunk)
       previous.chunks.delete(key)
     }
-    for (const key of previous.emptyChunks) if (!touchesChunk(key, changes, pad)) this.emptyChunks.add(key)
+    for (const key of previous.emptyChunks) {
+      if (!this.chunks.has(key) && !touchesChunk(key, changes, pad)) this.emptyChunks.add(key)
+    }
+    // Undo can reactivate the donor without moving the camera at all.
+    for (const grass of [this, previous]) {
+      grass.outsideView.clear()
+      grass.pending = true
+    }
   }
 
   pressureAt(xM: number, zM: number, elapsedSec: number): number {

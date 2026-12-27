@@ -4,6 +4,7 @@ export { drawChimneySmoke2D, EnvironmentMotion2D, PlanLayerCache2D } from './env
 export type { SmokeOptions2D } from './environment-motion.js'
 export { getIllustratedPropSprite, hasIllustratedPropSprite, registerCustomCartographySprite } from './cartography-sprites.js'
 export type { IllustratedPropSpriteRequest } from './cartography-sprites.js'
+export { preparePlanWorker, prewarmPlanClouds, prewarmPlanGround, prewarmPlanSamples } from './plan-ground.js'
 export type { FluidDiagnostic2D, FluidEditMode2D, FluidEditorOptions2D } from './fluid-edit2d.js'
 export type { DistrictEditOverlay } from './district-edit2d.js'
 export { drawOnionSkin2D, type OnionSkinConfig2D } from './onion-skin2d.js'

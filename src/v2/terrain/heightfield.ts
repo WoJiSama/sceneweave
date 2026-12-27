@@ -65,6 +65,13 @@ export function encodeHeightfieldRle(samplesMm: ArrayLike<number>): number[] {
 // made here. Imported fields, spread copies and the editable source take the schema path.
 const previewSamples = new WeakMap<TerrainHeightfieldV2, Int32Array>()
 
+// Admission is restricted to an editor projection from a validated immutable
+// store snapshot. A caller freezing a draft cannot bypass schema validation.
+const editorSamples = new WeakMap<TerrainHeightfieldV2, WeakRef<Int32Array> | null>()
+export function registerEditorHeightfield(hf: TerrainHeightfieldV2) {
+  if (!editorSamples.has(hf)) editorSamples.set(hf, null)
+}
+
 export function heightfieldDraft(grid: TerrainHeightfieldV2, samples: Int32Array): TerrainHeightfieldV2 {
   const { cols, rows, originMm, cellSizeMm } = grid
   // Validate the dimensions with a constant-sized run. The encoder validates each elevation.
@@ -80,13 +87,21 @@ export function heightfieldDraft(grid: TerrainHeightfieldV2, samples: Int32Array
 export function decodeHeightfieldRle(hf: TerrainHeightfieldV2): Int32Array {
   const preview = previewSamples.get(hf)
   if (preview) return preview.slice()
+  const cache = editorSamples.get(hf)
+  const previous = cache?.deref()
+  if (previous) return previous.slice()
   const { cols, rows, rleMm } = terrainHeightfieldSchema.parse(hf)
   const samples = new Int32Array(cols * rows)
   let offset = 0
   for (let i = 0; i < rleMm.length; i += 2) {
     const end = offset + rleMm[i]
-    samples.fill(rleMm[i + 1], offset, end)
+    if (rleMm[i] === 1) samples[offset] = rleMm[i + 1]
+    else samples.fill(rleMm[i + 1], offset, end)
     offset = end
+  }
+  if (cache !== undefined) {
+    editorSamples.set(hf, new WeakRef(samples))
+    return samples.slice()
   }
   return samples
 }

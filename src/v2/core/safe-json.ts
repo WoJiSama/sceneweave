@@ -6,7 +6,7 @@ export function isSafeJsonKey(key: string): boolean {
 }
 
 /** Inspect descriptors before reading values, so validating or copying input never invokes its accessors. */
-function visitJson(input: unknown, mode: JsonMode): unknown {
+function visitJson(input: unknown, mode: JsonMode, previous?: ReadonlySet<object>): unknown {
   const copying = mode !== 'keys'
   const ancestors = new Set<object>()
   const checked = new Map<object, unknown>()
@@ -17,6 +17,7 @@ function visitJson(input: unknown, mode: JsonMode): unknown {
         || (typeof value === 'number' && Number.isFinite(value))) return value
       throw new Error('Expected a finite JSON value')
     }
+    if (previous?.has(value)) return
     if (checked.has(value)) return checked.get(value)
     if (ancestors.has(value)) throw new Error('Blueprint input contains a circular reference')
     const array = Array.isArray(value)
@@ -54,6 +55,12 @@ function visitJson(input: unknown, mode: JsonMode): unknown {
 /** Check raw input before a schema can strip unknown keys or traverse extras. */
 export function assertSafeJsonKeys(input: unknown): void {
   visitJson(input, 'keys')
+}
+
+/** Internal command path. Skip only objects from the previous validated
+ * snapshot, never new data merely carrying the same IDs or field values. */
+export function assertEditKeys(input: unknown, previous: ReadonlySet<object>) {
+  visitJson(input, 'keys', previous)
 }
 
 /** An owned copy of a JSON value. Reject anything which would be lost or coerced by a JSON round trip. */

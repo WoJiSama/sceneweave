@@ -1,11 +1,13 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
   createBlankWorld, filterSceneForAudience, parseWorldBlueprint, serializeWorldBlueprint, WorldStore,
   type LightV2, type PathV2, type PropV2, type WorldDocumentV2,
 } from '@sceneweave/core'
 import {
-  collectSupportDiagnostics, createSupportEditPolicy, evaluateEntitySupport, NO_SUPPORT_PLANE, resolveSupportPlane, supportDiagnosticSteps,
+  collectSupportDiagnostics, compileEditingSupportQuery, compileGeology, createPlacementSupport, createSupportEditPolicy, evaluateEntitySupport,
+  NO_SUPPORT_PLANE, prepareSpatialScene, resolveSupportPlane, supportDiagnosticSteps,
 } from './index.js'
+import { inclinedPathSpans } from './spatial-solids.js'
 
 const point = (x: number, y: number) => ({ x, y })
 const rect = (a: number, b: number, c: number, d: number) => [point(a, b), point(c, b), point(c, d), point(a, d)]
@@ -30,6 +32,47 @@ function prop(positionMm = point(3000, 4000), elevationMm = skyMm): PropV2 {
 }
 
 describe('editor support planes', () => {
+  it('matches a full placement pass for an independent room on continuous ground, including a water bed', () => {
+    const doc = createBlankWorld({ widthMm: 24000, heightMm: 16000 })
+    const floorId = doc.floors[0].id
+    doc.terrainAreas.push({ id: 'pool', floorId, kind: 'water', material: 'water-stream', priority: 1,
+      polygonMm: rect(3000, 3000, 9000, 5000), elevationMm: 0, visibility: 'public' })
+    doc.props.push({ ...prop(point(4000, 4500), 0), floorId },
+      { ...prop(point(6200, 6000), 0), floorId, id: 'lantern', category: 'lantern' })
+    doc.lights.push({ id: 'light', floorId, positionMm: point(16000, 9000), elevationMm: 2400,
+      color: '#ffffff', radiusMm: 3000, intensity: 1, visibility: 'public' })
+    const store = setUp(doc)
+    const before = store.getSnapshot()
+    expect(store.addRoom({ floorId, polygonMm: rect(2000, 2000, 6200, 8000) })).toBeTruthy()
+    const after = store.getSnapshot()
+    // An independent copy lacks the immutable row identities, forcing
+    // the complete old/new scene comparison with exactly the same data.
+    expect(createSupportEditPolicy()(before, structuredClone(after))).toEqual(after)
+    expect(after.props).toBe(before.props)
+    expect(after.lights).toBe(before.lights)
+    expect(store.undo()).toBe(true)
+    expect(store.getSnapshot()).toBe(before)
+    expect(store.redo()).toBe(true)
+    expect(store.getSnapshot()).toBe(after)
+  })
+
+  it('does not assume a flat slab outside bounds, on a terrain-free floor or inside a gap', () => {
+    const doc = createBlankWorld({ widthMm: 12000, heightMm: 10000 })
+    const ground = doc.floors[0]
+    const empty = { ...doc, floors: [{ ...ground, terrainDomain: 'none' as const }] }
+    for (const [input, id, ring] of [
+      [doc, ground.id, rect(16000, 2000, 22000, 9000)],
+      [empty, ground.id, rect(2000, 2000, 6500, 9000)],
+      [islands(), floorId, rect(6000, 1000, 9000, 5000)],
+    ] as const) {
+      const store = setUp(input)
+      const before = store.getSnapshot()
+      expect(store.addRoom({ floorId: id, polygonMm: ring })).toBeNull()
+      expect(store.getLastError()).toBe(NO_SUPPORT_PLANE)
+      expect(store.getSnapshot()).toBe(before)
+    }
+  })
+
   it('floats only declared hulls, following tides with the same draft and undoing water removal atomically', () => {
     const doc = createBlankWorld()
     doc.environment.globalWaterLevelMm = 4200
@@ -113,6 +156,17 @@ describe('editor support planes', () => {
     expect(store.getSnapshot()).toBe(before)
   })
 
+  it('keeps the full diagonal reach of a scaled wall lamp at the contact boundary', () => {
+    const store = setUp(islands())
+    const wall = store.addWall({ floorId, startMm: point(2000, 2000), endMm: point(2000, 6000) })!
+    const doc = store.getSnapshot()
+    const limit = 2000 + Math.floor(doc.walls[0].thicknessMm / 2 + 600 * Math.SQRT2 + 30)
+    const lamp: PropV2 = { ...prop(point(limit, 4000), skyMm + 1100), category: 'lantern', rotationDeg: 45, scale: 2 }
+    const view = scene(doc)
+    expect(evaluateEntitySupport(view, lamp).plane).toMatchObject({ kind: 'wall', entityId: wall })
+    expect(evaluateEntitySupport(view, { ...lamp, positionMm: point(limit + 1, 4000) }).supported).toBe(false)
+  })
+
   it('recognizes both ceiling and sidewall contact without treating the entire cave as a mount', () => {
     const doc = createBlankWorld({ widthMm: 12000, heightMm: 12000 })
     const rock = doc.floors[0]
@@ -141,6 +195,45 @@ describe('editor support planes', () => {
     const issues = collectSupportDiagnostics(view)
     expect(issues.map(issue => issue.id)).toEqual(['crate', 'second'])
     expect(supportDiagnosticSteps(view).next()).toEqual({ done: true, value: issues })
+  })
+
+  it('does not share a draft or a filtered preview with the authoritative placement check', () => {
+    const doc = islands()
+    expect(createPlacementSupport(doc).supports(prop())).toBe(true)
+    const before = setUp(doc).getSnapshot()
+    doc.terrainAreas = []
+    expect(createPlacementSupport(doc).supports(prop())).toBe(false)
+    expect(createPlacementSupport(before, scene(doc)).supports(prop())).toBe(false)
+    expect(createPlacementSupport(before).supports(prop())).toBe(true)
+  })
+
+  it('allows a placement to finish an interrupted foundation index and reuse only complete matching treads', () => {
+    const doc = createBlankWorld({ widthMm: 24000, heightMm: 12000 })
+    doc.paths.push({ id: 'ramp', floorId: doc.floors[0].id, kind: 'ramp', centerlineMm: [point(2000, 2000), point(21000, 2000)],
+      widthMm: 1200, elevationMm: 260, toElevationMm: 525, material: 'stone-floor', visibility: 'public' })
+    const projection = prepareSpatialScene(scene(doc))
+    const view = projection.floors[0]
+    const field = compileGeology(projection)
+    const query = compileEditingSupportQuery(projection)
+    const trace = vi.spyOn(field, 'traceSegment')
+    try {
+      const scan = supportDiagnosticSteps(projection)
+      while (!trace.mock.calls.length) expect(scan.next().done).toBe(false)
+      const before = trace.mock.calls.length
+      const spans = query.solidIntervalsAt(point(20300, 2200))
+      expect(spans.some(span => span.entityId === 'ramp' && span.bottomElevationMm === 0)).toBe(true)
+      expect(trace.mock.calls.length).toBeGreaterThan(before)
+      expect(query.prepareSolids().next().done).toBe(true)
+      while (!scan.next().done) { /* finish diagnostics */ }
+      const measured = trace.mock.calls.length
+      const ramp = view.paths[0]
+      const cached = inclinedPathSpans(view, ramp, field)
+      expect(cached.some(span => !!span.footings)).toBe(true)
+      expect(trace.mock.calls).toHaveLength(measured)
+      ramp.toElevationMm = 950
+      expect(inclinedPathSpans(view, ramp, field).at(-1)?.endHeightMm).toBe(950)
+      expect(trace.mock.calls.length).toBeGreaterThan(measured)
+    } finally { trace.mockRestore() }
   })
 
   it('preserves legacy rows and validates explicit permission through JSON round trips', () => {
@@ -185,14 +278,26 @@ describe('editor support planes', () => {
     expect(store.getSnapshot().props[1]).toMatchObject({ airborne: true, elevationMm: skyMm + 100 })
   })
 
-  it('drops a stack onto the next surface in the deletion command and undoes both as one edit', () => {
+  it.each(['none', 'complete', 'interrupted', 'player'])('drops and undoes a stack atomically after inspection (%s)', mode => {
     const store = setUp(islands())
-    expect(store.addProp({ ...prop(), id: 'table', category: 'trestle-table' })).toBe('table')
+    expect(store.addProp({ ...prop(), id: 'table', category: 'trestle-table', visibility: 'gm' })).toBe('table')
     expect(store.addProp(prop())).toBe('crate')
     expect(store.addProp({ ...prop(), id: 'key', supportElevationMm: skyMm + 1600,
       sizeMm: { width: 200, depth: 200, height: 100 } })).toBe('key')
     const before = store.getSnapshot()
     expect(before.props.map(item => item.elevationMm)).toEqual([skyMm, skyMm + 800, skyMm + 1600])
+    if (mode !== 'none') {
+      const inspection = createPlacementSupport(before, mode === 'player' ? scene(before, 'player') : undefined).diagnostics()
+      if (mode === 'interrupted') {
+        expect(inspection.next().done).toBe(false)
+        inspection.return([])
+      } else {
+        let step = inspection.next()
+        while (!step.done) step = inspection.next()
+        expect(step.value.map(issue => issue.id)).toEqual(mode === 'player' ? ['crate', 'key'] : [])
+        if (mode === 'complete') expect(createPlacementSupport(before).diagnostics().next()).toEqual({ done: true, value: [] })
+      }
+    }
     expect(store.deleteProp('table')).toBe(true)
     expect(store.getSnapshot().props.map(item => item.elevationMm)).toEqual([skyMm, skyMm + 800])
     expect(store.undo()).toBe(true)

@@ -1,9 +1,10 @@
 import { strToU8, zipSync } from 'fflate'
 import type { Zippable } from 'fflate'
-import { parseWorldBlueprint } from '@sceneweave/core'
+import { parseWorldBlueprint, parseWorldBlueprintJson } from '@sceneweave/core'
 import type { WorldDocumentV2 } from '@sceneweave/core'
 
-import { assertArchiveSize, assetExtensions, decodeBase64, encodeBase64, isAssetEntry, maxUncompressedBytes, unpackArchive, verifyBinaryBytes, type ArchivedAsset } from './archive-io.js'
+import { assertArchiveSize, assetExtensions, decodeBase64, maxUncompressedBytes, unpackArchive, verifyBinaryBytes, type ArchivedAsset } from './archive-io.js'
+import { readArchiveAssets } from './opening-archive.js'
 
 const worldEntry = 'world.json'
 
@@ -34,24 +35,8 @@ export function exportProjectArchiveV2(doc: WorldDocumentV2): Uint8Array {
 
 export function importProjectArchiveV2(bytes: Uint8Array): WorldDocumentV2 {
   const files = unpackArchive(bytes)
-  const raw: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(files.get(worldEntry)))
-  const doc = parseWorldBlueprint(raw)
-  const archiveAssets = (raw as { assets: Record<string, { archiveEntry?: unknown }> }).assets
-  files.delete(worldEntry)
-  for (const [id, asset] of Object.entries(doc.assets)) {
-    const entry = archiveAssets[id].archiveEntry
-    if (asset.dataUrl !== undefined) throw new Error(`Asset ${id} must use a binary archive entry`)
-    if (entry === undefined) continue
-    if (typeof entry !== 'string' || !isAssetEntry(entry) || !entry.endsWith(`.${assetExtensions[asset.mimeType]}`)) {
-      throw new Error(`Invalid archive entry for asset ${id}`)
-    }
-    const assetBytes = files.get(entry)
-    if (!assetBytes) throw new Error(`Missing or duplicate archive entry for asset ${id}`)
-    verifyBinaryBytes(asset, assetBytes)
-    asset.dataUrl = `data:${asset.mimeType};base64,${encodeBase64(assetBytes)}`
-    files.delete(entry)
-  }
-  if (files.size) throw new Error('Project archive contains unreferenced asset entries')
+  const { source: raw, doc } = parseWorldBlueprintJson(new TextDecoder('utf-8', { fatal: true }).decode(files.get(worldEntry)))
+  for (const [id, url] of readArchiveAssets(files, raw)) doc.assets[id].dataUrl = url
   // The schema already owns and validated the whole document. The only
   // additions are canonical URLs constructed here from verified bytes.
   return doc

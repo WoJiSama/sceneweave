@@ -4,7 +4,10 @@ import {
   type RoomV2, type SpatialQueryV2, type TerrainAreaV2, type TerrainExcavationV2, type WorldPointMm, type WorldViewV2,
 } from '@sceneweave/core'
 import { compileGeology, deriveSpills, createTerrainProvider, encodeHeightfieldRle, geologyForView, resolveSupportedFloors,
-  type GeologyV2 } from './index.js'
+  type GeologyFacetV2, type GeologyV2 } from './index.js'
+import { prepareHost } from './excavation.js'
+import { appendCell, tileExtents } from './excavation-mesh.js'
+import { clearanceCeiling, slopeGroundSampler } from './geology.js'
 
 const p = (x: number, y: number) => ({ x, y })
 const pos = (x: number, y: number, elevationMm: number) => ({ x, y, elevationMm })
@@ -36,6 +39,58 @@ function field(v: WorldViewV2, height: (x: number, y: number) => number) {
     rleMm: encodeHeightfieldRle(Array.from({ length: cols * rows }, (_, i) => height(i % cols, Math.floor(i / cols)))) }
 }
 
+it('samples the exact exposed slope, including the underside of a tunnel and a covered apron', () => {
+  const ground = view('mountain', 6500)
+  field(ground, (x, y) => x * 130 + y * 51)
+  ground.escarpments = [{ id: 'ledge', floorId: 'mountain', visibility: 'public', highSide: 'left',
+    guideMm: [p(0, 8100), p(12000, 8100)], seed: 0,
+    stations: [{ distanceMm: 0, bottomElevationMm: 1200, topElevationMm: 8100, overhangMm: 400 }] }]
+  const geo = compileGeology(scene([ground], [cavity('tunnel')]))
+  const sample = slopeGroundSampler(geo, 'mountain')
+  let bare = 0, covered = 0, tunnel = 0
+  for (const x of [-1, 0, 2300, 3750.25, 6000, 11500, 12000]) for (const y of [0, 1700, 2777, 6100, 8050, 8100, 9100]) {
+    const point = p(x, y)
+    const span = geo.terrainIntervalsAt('mountain', point, 'excavated').at(-1)
+    const result = sample(point)
+    if (!span || span.top !== 'ground' || span.topCliffId !== undefined) {
+      if (span?.topCliffId) covered++
+      expect(result).toBeUndefined()
+      continue
+    }
+    if (span.bottomEntityId === 'tunnel') tunnel++
+    bare++
+    expect(result?.topElevationMm).toBe(span.topElevationMm)
+    expect(result?.bottomElevationMm).toBe(span.bottomElevationMm)
+    expect(result?.entityId).toBe(span.entityId)
+    expect(result?.topNormal).toEqual(span.topNormal)
+    expect(sample(point, false)?.topElevationMm).toBe(span.topElevationMm)
+  }
+  expect(bare).toBeGreaterThan(tunnel)
+  expect(covered).toBeGreaterThan(0)
+  expect(tunnel).toBeGreaterThan(0)
+})
+
+it('matches clearance against exact facet bounds before and after meshing, including a shared cell edge', () => {
+  const ground = view('mountain', 0)
+  field(ground, (x, y) => (x === 5 && y === 3 ? 7000 : 21 * x * x - 78 * y))
+  for (const cuts of [[], [cavity('tunnel')]]) {
+    const geo = compileGeology(scene([ground], cuts))
+    for (const meshed of [false, true]) {
+      if (meshed) Array.from(geo.tiles('mountain'))
+      for (const x of [-8000, -210, 0, 3999.999999, 4000, 4000.000001, 4800, 7700, 12000, 13000]) {
+        for (const minimum of [-2600, 0, 2000, 7100]) {
+          const box = { x, y: 2400, width: 125, height: 2300 }
+          let exact = minimum
+          for (const { a, b, c } of geo.facetsIn('mountain', box, minimum)) {
+            exact = Math.max(exact, Math.ceil(Math.max(a.elevationMm, b.elevationMm, c.elevationMm)))
+          }
+          expect(clearanceCeiling(geo, 'mountain', box, minimum)).toBe(exact)
+        }
+      }
+    }
+  }
+})
+
 function room(id: string, floorId: string, elevationMm: number): RoomV2 {
   return { id, floorId, elevationMm, polygonMm: rect(3500, 2500, 8500, 7500), visibility: 'public',
     name: id, purpose: '', floorMaterial: 'wood-floor' }
@@ -64,6 +119,52 @@ function looseEdges(geology: GeologyV2, id: string, allowBorder: boolean, extent
 }
 
 describe('one rock model for geometry, sections and spatial queries', () => {
+  it('matches the full mesh on rays under an arch, through a concave notch and near the cut floor', () => {
+    const cut = cavity('notch', { polygonMm: [p(2000,1000), p(10000,1000), p(10000,8000),
+      p(5680,8000), p(5680,3000), p(5450,3000), p(5450,8000), p(2000,8000)] })
+    const make = () => compileGeology(scene([view('mountain', 9000)], [cut]))
+    const eager = make(), lazy = make()
+    expect([...eager.tiles('mountain')]).not.toHaveLength(0)
+    const rays = [
+      [pos(2500,2200,1800), pos(9600,2200,3300)],
+      [pos(2500,3300,1800), pos(9600,3300,1800)],
+      [pos(9500,5800,1200), pos(2100,5800,3100)],
+      [pos(9500,5800,3380), pos(2100,5800,4400)],
+      [pos(3500,2100,1001), pos(6500,2100,999)],
+      [pos(5600,2500,3400), pos(5600,2500,6000)],
+    ]
+    for (const [i, [a,b]] of rays.entries()) {
+      const expected = eager.traceSegment(a, b), observed = lazy.traceSegment(a, b)
+      if (!i) { expect(expected).toBeUndefined(); expect(observed).toBeUndefined(); continue }
+      expect(expected).toBeDefined()
+      expect(observed?.kind).toBe(expected?.kind)
+      expect(observed?.distanceMm).toBeCloseTo(expected!.distanceMm, 5)
+    }
+  })
+
+  it('matches individual cells on clear tiles, partial grid edges and overlapping ground finishes', () => {
+    const land = view('plain', 0)
+    land.boundsMm = land.floor.boundsMm = { x: -255, y: -70, width: 50290, height: 17130 }
+    field(land, (x, y) => x * 1300 - y * 100)
+    const base: TerrainAreaV2 = { id: 'base', floorId: land.floor.id, kind: 'ground', material: 'ground-rock',
+      elevationMm: 0, priority: 1, visibility: 'public', polygonMm: rect(-5000, -5000, 60000, 25000) }
+    land.terrainAreas = [base, { ...base, id: 'paint', priority: 2, polygonMm: rect(42100, 1200, 45100, 14600) }]
+    const host = prepareHost(land, [], () => undefined)
+    const tiles = [...compileGeology(scene([land])).tiles(land.floor.id)]
+    for (const [i, extent] of [...tileExtents(host, land.boundsMm)].entries()) {
+      const cells: GeologyFacetV2[] = []
+      for (let j = extent.y; j < extent.endY; j++) {
+        for (let k = extent.x; k < extent.endX; k++) appendCell(host, cells, k, j)
+      }
+      expect(tiles[i].facets).toEqual(cells)
+      const heights = cells.flatMap(f => [f.a.elevationMm, f.b.elevationMm, f.c.elevationMm])
+      expect(tiles[i].minElevationMm).toBe(Math.min(...heights))
+      expect(tiles[i].maxElevationMm).toBe(Math.max(...heights))
+    }
+    expect(tiles[0].castsShadow).toBe(true)
+    expect(tiles.at(-1)?.castsShadow).toBe(false)
+  })
+
   it('grades shallow oblique banks across the geological grid and keeps the wet bed finish submerged', () => {
     const land = view('plain', 0)
     field(land, () => 240)
@@ -350,7 +451,7 @@ describe('one rock model for geometry, sections and spatial queries', () => {
       blocksSight: true, openings: [] }]
     const source = scene([host, top])
     const projected = resolveSupportedFloors(source)
-    compileGeology(projected)
+    expect(compileGeology(projected)).toBe(compileGeology(source))
     const high = projected.floors[1]
     expect(high.rooms.map(r => r.elevationMm)).toEqual([30000, 30000])
     expect(high.walls[0].elevationMm).toBe(30000)

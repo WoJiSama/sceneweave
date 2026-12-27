@@ -7,15 +7,16 @@ export { excavationSchema, enclosureSchema, viewpointSchema, groundSupportSchema
 export * from './spatial/enclosures.js'
 export * from './visuals.js'
 export {
-  assertSafeJsonKeys, autoArchIntentSchema, autoBridgeIntentSchema, autoDoorIntentSchema, autoStairIntentSchema,
+  assertSafeJsonKeys, autoArchIntentSchema, autoBridgeIntentSchema, autoDoorIntentSchema, autoStairIntentSchema, type OpeningAssets,
   buildingAttachmentKindSchema, buildingAttachmentOverrideSchema, buildingAttachmentsSchema, buildingFaceOverrideSchema,
   buildingProfileSchema, buildingStoreysSchema, districtGenerationPacksSchema, environmentPaintSchema, environmentSchema,
   facadeStyleKindSchema, fluidSettingsSchema, frontageSchema, mapTokenAppearanceSchema, nameOriginSchema,
-  naturalSurfaceSchema, openingAssetRefSchema, openingSchema, openingStyleKindSchema, packIdSchema, parseWorldBlueprint, propSchema, roofSchema, roomFusionModeSchema,
+  naturalSurfaceSchema, openingAssetRefSchema, openingSchema, openingStyleKindSchema, packIdSchema, parseSafeJsonText, parseWorldBlueprint, parseWorldBlueprintJson,
+  propSchema, roofSchema, roomFusionModeSchema,
   roundTowerSpecSchema, serializeWorldBlueprint, streetPatternSchema, surfaceAssetRefSchema, tacticalGridSchema, terrainHeightfieldSchema, tokenFootprintSchema, userLayerSchema,
   worldRelationsConfigSchema,
 } from './validate.js'
-export { sameJsonValue } from './safe-json.js'
+export { freezeSnapshot, sameJsonValue } from './safe-json.js'
 export * from './audience.js'
 export { boundsOfPointsMm } from './assembly-geometry.js'
 export { onRingBoundary } from './spatial/privacy.js'
@@ -67,6 +68,7 @@ export * from './natural-surface.js'
 export * from './pack.js'
 export * from './pack-assets.js'
 export * from './pack-labels.js'
+export { prepareVertexDeformation } from './vertex-template.js'
 export * from './theme-plan-appearance.js'
 export * from './cartography-style.js'
 export * from './registry.js'

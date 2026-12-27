@@ -2,8 +2,9 @@ import { describe, expect, it } from 'vitest'
 import * as THREE from 'three'
 import { createBlankWorld, filterWorldForAudience, type TerrainAreaV2, type WorldViewV2 } from '@sceneweave/core'
 import { createFantasyMedievalPack } from '@sceneweave/pack-fantasy-medieval'
-import { createFluidField } from '@sceneweave/terrain'
+import { createFluidField, createTerrainProvider, fluidHeightSampler } from '@sceneweave/terrain'
 import { createFluidRendering } from './fluid.js'
+import { addFluidDecorations } from './fluid-decorations.js'
 import { cancelBuild, finishBuild } from './build-steps.js'
 import { FluidMeshCache } from './fluid-mesh-cache.js'
 import { ResourceTracker } from './resource-tracker.js'
@@ -38,7 +39,7 @@ describe('per-view CPU fluid samples', () => {
     const profile = createFluidField(view).profile(left)!
     const ring = left.polygonMm.map(p => [p.x / 1000, p.y / 1000] as [number, number])
     const build = (budget = 1) => cache.mesh(profile, [[ring]], 'high', budget)
-    cache.begin(view, ids)
+    const host = cache.begin(view, ids)
     const first = finishBuild(build())
     const interrupted = build(0.9)
     expect(interrupted.next().done).toBe(false)
@@ -50,6 +51,10 @@ describe('per-view CPU fluid samples', () => {
     cache.begin(filterWorldForAudience(doc, 'player'), ids)
     const player = finishBuild(build(0.8))
     expect(finishBuild(old).samples).toEqual(player.samples)
+    expect(finishBuild(build(0.8)).samples).toBe(player.samples)
+    const lateHost = finishBuild(cache.mesh(profile, [[ring]], 'high', 0.8, host))
+    expect(lateHost.samples).not.toBe(player.samples)
+    expect(lateHost.decorations).toBeUndefined()
     expect(finishBuild(build(0.8)).samples).toBe(player.samples)
   })
 
@@ -72,7 +77,8 @@ describe('per-view CPU fluid samples', () => {
         const surface = fluid.surfaces[0].geometry
         const stones = group.getObjectByName('bank-stones') as THREE.InstancedMesh
         return [bed.attributes.position, bed.attributes.normal, bed.attributes.color, surface.attributes.fluidControl,
-          surface.attributes.fluidDecorationFlow, surface.attributes.color, stones.instanceMatrix].map(a => a.array)
+          surface.attributes.fluidDecorationFlow, surface.attributes.color, stones.instanceMatrix, surface.attributes.position,
+          surface.attributes.normal, surface.attributes.uv, surface.attributes.fluidFlow, surface.index!].map(a => a.array)
       } finally { tracker.disposeAll() }
     }
     const same = (a: ReturnType<typeof render>, b: ReturnType<typeof render>) => {
@@ -82,10 +88,27 @@ describe('per-view CPU fluid samples', () => {
       }
     }
     try {
-      const initial = render(0.12, cache), raised = render(0.91, cache)
+      const initial = render(0.12, cache)
+      const warm = render(0.12, cache)
+      same(warm, initial)
+      for (const attribute of warm.slice(3)) attribute[0] = 777
+      same(render(0.12, cache), initial)
+      const raised = render(0.91, cache)
       expect(raised[0].some((h, i) => h !== initial[0][i])).toBe(true)
       expect(raised[4].some((v, i) => v !== initial[4][i])).toBe(true)
       same(raised, render(0.91))
+      same(render(0.91, cache), raised)
+      same(render(0.12, cache), initial)
+      doc.props = [{ id: 'pile', name: 'Pile', category: 'generic', floorId: 'ground', layer: 'object', visibility: 'public',
+        positionMm: { x: 2210, y: 2240 }, sizeMm: { width: 320, depth: 380, height: 600 }, elevationMm: 100, rotationDeg: 25 }]
+      const dry = render(0.12, cache)
+      doc.props[0].elevationMm = -100
+      const wet = render(0.12, cache)
+      expect(wet[10].some((n, i) => n !== dry[10][i])).toBe(true)
+      same(wet, render(0.12))
+      doc.props[0].positionMm.x += 700
+      same(render(0.12, cache), render(0.12))
+      doc.props.length = 0
       same(render(0.12, cache), initial)
       left.fluid.erosion = 0
       same(render(0.12, cache), render(0.12))
@@ -113,6 +136,146 @@ describe('per-view CPU fluid samples', () => {
     expect(render('player')[0].sampleDecoration(1800, 1750)).not.toBe(a)
   })
 
+  it('keeps exact stage cuts, elevations, texture repeats and palettes across sampled land edits', () => {
+    const { doc, left } = setup()
+    left.fluid = { mode: 'still', liquid: 'water', bank: 'soil', surfaceElevationMm: 0, decorationDensity: 1, seed: 13 }
+    const land: TerrainAreaV2 = { ...pond('land', 900), kind: 'ground', elevationMm: 0, material: 'ground-grass' }
+    doc.terrainAreas = [left, land]
+    doc.floors[0].heightfield = { originMm: { x: 0, y: 0 }, cellSizeMm: 2000, rows: 3, cols: 3, rleMm: [9, 90] }
+    const original = createFantasyMedievalPack(), cache = new FluidMeshCache()
+    let repeat = 1, tint = '#bfcc11', extra = 1.831
+    function build(reuse?: FluidMeshCache) {
+      const tracker = new ResourceTracker(), group = new THREE.Group()
+      const view = filterWorldForAudience(doc, 'gm')
+      const areas = view.terrainAreas.filter(a => a.kind === 'ground')
+      const ground = createTerrainProvider(view).getGroundHeightAt
+      const shore = createTerrainProvider({ ...view, paths: [], derivedRelations: undefined, terrainAreas: areas }).getGroundHeightAt
+      const edges: [number, number][] = []
+      let reads = 0
+      try {
+        const fluid = createFluidRendering(view, [{ area: left, ring: left.polygonMm.map(p => [p.x / 1000, p.y / 1000]) }], {
+          ...original,
+          fluidStyle: { shallow: tint, deep: '#216545', foam: '#eeeeee', stone: [tint], foliage: [tint] },
+          getSurfaceMaterial: (three, category) => ({ ...original.getSurfaceMaterial(three, category), repeatMeters: [repeat, 2] }),
+        }, tracker, 'balanced', (x, z) => ground(x, z), reuse)
+        finishBuild(fluid.mount(group, ground, {
+          x: [0, 1, 2, 3, 4], z: [0, 1, 2.3, 3.4, 4], boundaryPoints: [[extra, 1]],
+          recordStageEdge: (x, z) => { edges.push([x, z]) },
+        }, (x, z) => { reads++; return shore(x, z) }, areas))
+        tracker.trackObject(group)
+        const data: unknown[] = [edges]
+        group.traverse(node => {
+          if (!(node instanceof THREE.Mesh)) return
+          const geometry = node.geometry as THREE.BufferGeometry
+          data.push(node.name, geometry.index?.array, ...Object.values(geometry.attributes).map(v => v.array))
+          if (node instanceof THREE.InstancedMesh) data.push(node.instanceMatrix.array, node.instanceColor?.array)
+        })
+        return { reads, data }
+      } finally { tracker.disposeAll() }
+    }
+    const compare = () => {
+      const actual = build(cache)
+      expect(actual.data).toEqual(build().data)
+      return actual
+    }
+    try {
+      const initial = compare()
+      expect(initial.reads).toBeGreaterThan(0)
+      expect(compare().reads).toBe(0)
+      repeat = 2.34
+      tint = '#aa3232'
+      expect(compare().data).not.toEqual(initial.data)
+      extra = 2.492
+      expect(compare().reads).toBeGreaterThan(0)
+      expect(compare().reads).toBe(0)
+      doc.floors[0].heightfield.rleMm = [4, 90, 1, 740, 4, 90]
+      expect(compare().reads).toBeGreaterThan(0)
+      expect(compare().reads).toBe(0)
+      land.elevationMm = 733
+      expect(compare().reads).toBeGreaterThan(0)
+      land.material = 'ground-rock'
+      compare()
+      left.fluid.bank = 'rock'
+      compare()
+      compare()
+      repeat = 0.83
+      compare()
+    } finally { original.disposeTextures() }
+  })
+
+  it('replays only identical decoration inputs, including dry blockers, sculpting, materials and audience', () => {
+    const { doc, left } = setup()
+    left.fluid = { mode: 'river', liquid: 'water', bank: 'soil', surfaceElevationMm: 0, speedMmPerSec: 950,
+      centerlineMm: [{ x: 1000, y: 2200 }, { x: 4000, y: 2200 }], decorationDensity: 1, seed: 31 }
+    const pack = createFantasyMedievalPack(), cache = new FluidMeshCache()
+    const shape = left.polygonMm.map(p => [p.x / 1000, p.y / 1000] as [number, number])
+    let rise = 0.1, exterior = 0.05
+    function render(audience: WorldViewV2['audience'], reuse = new FluidMeshCache()) {
+      const view = filterWorldForAudience(doc, audience)
+      const profile = createFluidField(view).profile(left)!
+      reuse.begin(view, new Set([left.id]))
+      const { geometry, samples, sampleDecoration, decorations } = finishBuild(reuse.mesh(profile, [[shape]], 'balanced', 1))
+      const height = fluidHeightSampler(profile, (x, z) => x < 2.5 && z < 2.1 ? rise : 0.12)
+      const before = decorations?.placement
+      const tracker = new ResourceTracker(), parent = new THREE.Group()
+      try {
+        const attachment = finishBuild(addFluidDecorations(parent, profile, height, () => exterior, pack,
+          'balanced', 1, sampleDecoration, decorations))
+        tracker.trackObject(parent)
+        const flow = attachment.flow(geometry.points, samples)
+        const instances = attachment.group.children.map(node => {
+          const mesh = node as THREE.InstancedMesh
+          const { center, radius } = mesh.boundingSphere!
+          return { name: mesh.name, matrix: new Float32Array(mesh.instanceMatrix.array), tint: new Float32Array(mesh.instanceColor!.array),
+            sphere: [...center.toArray(), radius] }
+        })
+        // A mounted geometry can be modified independently of the retained CPU data.
+        const first = attachment.group.children[0] as THREE.InstancedMesh
+        if (first) first.instanceMatrix.array[0] = -500
+        return { reused: !!before && decorations?.placement === before, samples, data: { flow, instances } }
+      } finally { tracker.disposeAll() }
+    }
+    function compare(reused: boolean, audience: WorldViewV2['audience'] = 'gm') {
+      const result = render(audience, cache)
+      expect(result.reused).toBe(reused)
+      expect(result.data).toEqual(render(audience).data)
+      return result
+    }
+    try {
+      const initial = compare(false)
+      compare(true)
+      const pebble = initial.data.instances.find(item => item.name === 'riverbed-pebbles')!.matrix
+      doc.props.push({ id: 'dry', category: 'crate', name: 'Dry', floorId: 'ground', layer: 'object', visibility: 'gm',
+        positionMm: { x: Math.round(pebble[12] * 1000), y: Math.round(pebble[14] * 1000) }, elevationMm: 1500,
+        sizeMm: { width: 350, depth: 350, height: 200 }, rotationDeg: 0 })
+      const blocked = compare(false)
+      expect(blocked.samples).toBe(initial.samples)
+      expect(blocked.data.instances).not.toEqual(initial.data.instances)
+      compare(true)
+      expect(compare(false, 'player').data).toEqual(initial.data)
+      compare(true, 'player')
+      compare(false)
+      doc.props[0].positionMm.x = 13500
+      expect(compare(false).data).toEqual(initial.data)
+      doc.props[0].positionMm.x = 15000
+      compare(true)
+      rise = 0.96
+      expect(compare(false).data).not.toEqual(initial.data)
+      compare(true)
+      exterior = 1.88
+      compare(false)
+      rise = 0.1
+      exterior = 0.05
+      expect(compare(false).data).toEqual(initial.data)
+      left.fluid.bank = 'sand'
+      compare(false)
+      compare(true)
+      left.fluid.decorationDensity = 0.45
+      compare(false)
+      compare(true)
+    } finally { pack.disposeTextures() }
+  })
+
   it('keeps dry props out of the flow key and refreshes wakes as they enter or leave water', () => {
     const { render, doc, left } = setup()
     left.fluid = { liquid: 'water', mode: 'still', bank: 'soil', surfaceElevationMm: 0 }
@@ -131,6 +294,60 @@ describe('per-view CPU fluid samples', () => {
     expect(at(-700)).toEqual(dry)
     expect(at(-100)).toEqual(wet)
     expect(at(100)).toEqual(dry)
+  })
+
+  it('updates only local wakes on a long river, preserving clipped edges and overlap order across cancellation', () => {
+    const { doc, left } = setup()
+    left.polygonMm[1].x = left.polygonMm[2].x = 18103
+    left.polygonMm[1].y = 1367
+    left.fluid = { mode: 'river', liquid: 'water', bank: 'soil', surfaceElevationMm: 0, speedMmPerSec: 940,
+      centerlineMm: [{ x: 1000, y: 2200 }, { x: 18103, y: 2220 }], seed: 11 }
+    const ring = left.polygonMm.map(p => [p.x / 1000, p.y / 1000] as [number, number])
+    const cache = new FluidMeshCache()
+    const build = (target = cache) => {
+      const view = filterWorldForAudience(doc, 'gm')
+      target.begin(view, new Set([left.id]))
+      return target.mesh(createFluidField(view).profile(left)!, [[ring]], 'balanced', 1)
+    }
+    const sample = (target?: FluidMeshCache) => {
+      const { samples, sampleDecoration, sampleShore } = finishBuild(build(target))
+      return { samples, near: sampleDecoration(3300, 2200), far: sampleShore(9400, 2200) }
+    }
+    const start = sample()
+    const compare = (before: typeof start) => {
+      const after = sample()
+      expect(after).toEqual(sample(new FluidMeshCache()))
+      const changed = after.samples.filter((s, i) => s !== before.samples[i]).length
+      expect(changed).toBeGreaterThan(0)
+      expect(changed).toBeLessThan(after.samples.length / 2)
+      expect(after.far).toBe(start.far)
+      return after
+    }
+    const post = { id: 'post', name: 'Post', category: 'generic', floorId: 'ground', layer: 'object', visibility: 'public',
+      positionMm: { x: 3160, y: 2190 }, sizeMm: { width: 490, depth: 420, height: 600 }, elevationMm: -180, rotationDeg: 0 } as const
+    doc.props = [post]
+    const cancelled = build()
+    expect(cancelled.next().done).toBe(false)
+    cancelBuild(cancelled)
+    doc.props = []
+    expect(sample().samples).toBe(start.samples)
+    doc.props = [post]
+    const entering = compare(start)
+    expect(entering.near.obstacle01).toBeGreaterThan(0)
+    const other = { ...post, id: 'other', positionMm: { x: 3200, y: 2370 } }
+    doc.props.push(other)
+    const overlapped = compare(entering)
+    doc.props.reverse()
+    const reversed = compare(overlapped)
+    doc.props = [other]
+    const interrupted = build()
+    expect(interrupted.next().done).toBe(false)
+    doc.props = [{ ...post, positionMm: { x: 15100, y: 2273 } }]
+    const moved = compare(reversed)
+    expect(finishBuild(interrupted).decorations).toBeUndefined()
+    expect(sample().samples).toBe(moved.samples)
+    doc.props = []
+    expect(compare(moved)).toEqual(start)
   })
 
   it('resamples only the affected pond as a rock moves through water, including its wake range', () => {

@@ -24,6 +24,9 @@ export interface StartupTiming {
   installMs: number
   warmupMs: number
   firstFrameMs: number
+  /** Progressive viewports expose these two boundaries explicitly. */
+  interactiveMs?: number
+  completeMs?: number
 }
 
 interface DrawCount { calls: number; triangles: number }
@@ -32,6 +35,7 @@ export interface RenderEffectMetrics {
   composition?: import('@sceneweave/core').FloorCompositionV2
   passes?: Record<'shadow' | 'reflection' | 'refraction' | 'scene' | 'transparent' | 'composite', DrawCount>
   performance?: { automatic: boolean; level: number; changes: number; p95Ms: number; p99Ms: number
+    frameBudgetMs?: number; sampledFrames?: number; slowFrames?: number
     installations: number; floorActivations: number; viewpointChanges: number; startup?: StartupTiming
     bufferWidth: number; bufferHeight: number; setupMs: number; detailScale: number; medium: boolean; bubbles: number;
     sunShadowReuses: number; sunShadowSize: number; mirrorBytes: number }

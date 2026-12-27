@@ -23,6 +23,7 @@ import {
 import type { BuildingDetailMaterials } from './building-detail-meshes.js'
 import { type PackResolver } from './pack-context.js'
 import { updateSurfaceNormals } from './surface-normals.js'
+import { cloneSurfaceTexture, loadSurfaceTexture } from './surface-image.js'
 import type { ResourceTracker } from './resource-tracker.js'
 import { registerRockPreparation } from './rock-pbr-resources.js'
 import {
@@ -405,6 +406,7 @@ const packTextureRequests = new Map<string, Promise<THREE.Texture | null>>()
 const readyPackTextures = new Map<string, THREE.Texture>()
 
 export function clearPackSurfaceTextureCache(): void {
+  for (const map of readyPackTextures.values()) map.dispose()
   packTextureRequests.clear()
   readyPackTextures.clear()
 }
@@ -415,16 +417,16 @@ function loadPackTextureCached(url: string, colorSpace: THREE.ColorSpace): Promi
   if (!request) {
     request = new Promise<THREE.Texture | null>(resolve => {
       try {
-        new THREE.TextureLoader().load(
+        loadSurfaceTexture(THREE,
           url,
           loaded => {
+            if (packTextureRequests.get(url) !== request) { loaded.dispose(); resolve(null); return }
             loaded.colorSpace = colorSpace
             loaded.wrapS = loaded.wrapT = THREE.RepeatWrapping
             loaded.anisotropy = 4
-            if (packTextureRequests.get(url) === request) readyPackTextures.set(url, loaded)
+            readyPackTextures.set(url, loaded)
             resolve(loaded)
           },
-          undefined,
           () => resolve(null),
         )
       } catch {
@@ -439,12 +441,12 @@ function loadPackTextureCached(url: string, colorSpace: THREE.ColorSpace): Promi
 function clonePackTextureForMaterial(
   base: THREE.Texture, repeat: Tiling, tracker: ResourceTracker,
 ): THREE.Texture {
-  const copy = tracker.trackTexture(base.clone())
+  tracker.trackSharedTexture(base)
+  const copy = tracker.trackTexture(cloneSurfaceTexture(base))
   copy.wrapS = copy.wrapT = THREE.RepeatWrapping
   copy.colorSpace = base.colorSpace
   copy.anisotropy = base.anisotropy
   copy.repeat.set(repeat[0], repeat[1])
-  copy.needsUpdate = true
   return copy
 }
 
@@ -535,7 +537,7 @@ export function resolveSurfaceAssetMaterial(
       normalUrl ? loadPackTextureCached(normalUrl, THREE.NoColorSpace) : Promise.resolve(null),
       roughUrl ? loadPackTextureCached(roughUrl, THREE.NoColorSpace) : Promise.resolve(null),
     ])
-    if (!colorTex || tracker.isDisposed()) return
+    if (!colorTex || tracker.isDisposed() || readyPackTextures.get(colorUrl) !== colorTex) return
     applyEntry(colorTex, normalTex, roughTex, repeat)
   }).catch(() => {
     // Offline or missing pack texture falls back cleanly to procedural material.
@@ -2039,7 +2041,9 @@ function* clipRoofParts(
     remaining -= source.index?.count ?? source.getAttribute('position').count
     part.updateMatrix()
     const transformed = !part.matrix.equals(identity)
-    const world = transformed ? source.clone().applyMatrix4(part.matrix) : source
+    // Keep groups and attributes, but avoid rebuilding procedural primitives
+    // in clone() just to overwrite them with the transformed clipping input.
+    const world = transformed ? new THREE.BufferGeometry().copy(source).applyMatrix4(part.matrix) : source
     const visible = clipRoofGeometryAgainstNeighbours(world, envelope, neighbours)
     if (visible !== world) {
       if (tracker) tracker.disposeGeometry(source)
@@ -2544,6 +2548,9 @@ export function addPrivacyMasks(group: THREE.Group, view: WorldViewV2, tracker: 
       }
     }
     volume.traverse(node => {
+      // In a composed world this mask is attached after the architecture
+      // traversal and follows the active storey. The shared owner releases it.
+      if (node instanceof THREE.Mesh || node instanceof THREE.Line) tracker.trackGeometry(node.geometry)
       node.castShadow = false
       node.receiveShadow = false
     })

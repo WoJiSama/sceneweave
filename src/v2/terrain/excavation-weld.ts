@@ -76,35 +76,18 @@ function edgeKey(u: number, v: number) {
   return hi * (hi + 1) / 2 + Math.min(u, v)
 }
 
-/** Pair by position before splitting coincident vertices for material UVs. */
-export function rockEdgeIndex() {
-  const unmatched = new Map<number, number>()
-  function pair(u: number, v: number, side: number) {
-    // Number the lower triangle of the symmetric edge matrix. Dense
-    // per-tile indices stay small integers, even on a many-storey cliff.
-    const key = edgeKey(u, v)
-    if (!unmatched.delete(key)) unmatched.set(key, side)
-  }
-  function triangle(index: number, a: number, b: number, c: number) {
-    pair(a, b, index * 3)
-    pair(b, c, index * 3 + 1)
-    pair(c, a, index * 3 + 2)
-  }
-  return { unmatched, triangle }
-}
-
 // Chain only the open sides in each bucket. Unlink both sides of a match
 // immediately, so most probes never leave the head of the chain. The last
 // odd occurrence keeps its original side index, even at nonmanifold joins.
-function* pairFacets(facets: readonly GeologyFacetV2[], step: number, collapsed?: Uint8Array) {
-  const id = vertexTable(step, facets.length)
-  const keys = new Float64Array(3 * facets.length)
+function pairedSides(count: number) {
+  const keys = new Float64Array(3 * count)
   let size = 16
   while (size < keys.length / 4) size *= 2
   const head = new Uint32Array(size), next = new Uint32Array(keys.length)
   const mask = size - 1
   function pair(u: number, v: number, code: number) {
-    const key = edgeKey(u, v)
+    // A collapsed UV side from position zero to itself must survive too.
+    const key = edgeKey(u, v) + 1
     const h = bucket(key, mask)
     let prev = 0
     for (let k = head[h]; k; k = next[k - 1]) {
@@ -120,14 +103,47 @@ function* pairFacets(facets: readonly GeologyFacetV2[], step: number, collapsed?
     keys[code] = key
     head[h] = code + 1
   }
+  return { keys, pair }
+}
+
+function openSides(keys: Float64Array) {
+  const unmatched = new Map<number, number>()
+  for (let i = 0; i < keys.length; i++) if (keys[i]) unmatched.set(keys[i] - 1, i)
+  return unmatched
+}
+
+/** Pair by position before splitting coincident vertices for material UVs.
+ * An append-only draw batch has a known upper bound and stable side order. */
+export function rockEdgeIndex(count?: number) {
+  const dense = count === undefined ? undefined : pairedSides(count)
+  const unmatched = new Map<number, number>()
+  const pair = dense?.pair ?? ((u: number, v: number, side: number) => {
+    const key = edgeKey(u, v)
+    if (!unmatched.delete(key)) unmatched.set(key, side)
+  })
+  function triangle(index: number, a: number, b: number, c: number) {
+    pair(a, b, index * 3)
+    pair(b, c, index * 3 + 1)
+    pair(c, a, index * 3 + 2)
+  }
+  return { get unmatched() { return dense ? openSides(dense.keys) : unmatched }, triangle }
+}
+
+function coincident(a: WorldPointMm, b: WorldPointMm) {
+  return a === b || a.x === b.x && a.y === b.y && a.elevationMm === b.elevationMm
+}
+
+function* pairFacets(facets: readonly GeologyFacetV2[], step: number, collapsed?: Uint8Array) {
+  const id = vertexTable(step, facets.length)
+  const { keys, pair } = pairedSides(facets.length)
   let a = 0, b = 0, c = 0
   for (let index = 0; index < facets.length; index++) {
     const facet = facets[index], last = facets[index - 1]
     // Fans share an anchor and one of the previous triangle's endpoints.
     const prevB = b
-    a = last && facet.a === last.a ? a : id(facet.a)
-    b = last && facet.b === last.c ? c : id(facet.b)
-    c = last && facet.c === last.b ? prevB : id(facet.c)
+    a = last && coincident(facet.a, last.a) ? a : id(facet.a)
+    b = last && coincident(facet.b, last.c) ? c : id(facet.b)
+    c = last && coincident(facet.c, last.b) ? prevB : id(facet.c)
     if (a !== b && a !== c && b !== c) {
       pair(a, b, index * 3)
       pair(b, c, index * 3 + 1)
@@ -140,9 +156,7 @@ function* pairFacets(facets: readonly GeologyFacetV2[], step: number, collapsed?
 
 export function* unpairedRockEdges(facets: readonly GeologyFacetV2[], step = tolerance) {
   const { keys, id } = yield* pairFacets(facets, step)
-  const unmatched = new Map<number, number>()
-  for (let i = 0; i < keys.length; i++) if (keys[i] > 0) unmatched.set(keys[i], i)
-  return { unmatched, id }
+  return { unmatched: openSides(keys), id }
 }
 
 // Unmatched vertices lie mostly along narrow seams. Bucket their XY
@@ -277,6 +291,9 @@ export function* stitchFacets(facets: GeologyFacetV2[], count: number, complete 
 
 function completeCircuits(open: Edge[], split: Map<number, WorldPointMm[][]>, id: (p: WorldPointMm) => number,
   facets: GeologyFacetV2[], count: number, complete: boolean) {
+  const tiny = (e: Edge) => Math.abs(e.a.x - e.b.x) + Math.abs(e.a.y - e.b.y) +
+    Math.abs(e.a.elevationMm - e.b.elevationMm) < 1
+  if (!split.size && !open.some(tiny)) return
   const residual = new Map<number, Edge>()
   function add(edge: Edge) {
     if (edge.u === edge.v) return
@@ -296,9 +313,7 @@ function completeCircuits(open: Edge[], split: Map<number, WorldPointMm[][]>, id
     add({ ...edge, a, u })
   }
   const short: Edge[] = []
-  for (const e of residual.values()) {
-    if (Math.abs(e.a.x - e.b.x) + Math.abs(e.a.y - e.b.y) + Math.abs(e.a.elevationMm - e.b.elevationMm) < 1) short.push(e)
-  }
+  for (const e of residual.values()) if (tiny(e)) short.push(e)
   if (!short.length) return
   const onward = new Map<number, Edge | null>()
   for (const edge of residual.values()) onward.set(edge.u, onward.has(edge.u) ? null : edge)

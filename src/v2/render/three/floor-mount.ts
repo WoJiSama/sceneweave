@@ -8,12 +8,15 @@ import { cancelBuild, type BuildSteps } from './build-steps.js'
 import { buildThreeDecalLayer } from './decal-layer.js'
 import type { SurfaceTextureMode } from './engine.js'
 import { collectFloorLights, createProp, type LightSource } from './floor-lights.js'
-import type { LampShadows } from './lamp-shadows.js'
+import { requiresResolvedAlpha } from './indirect-capture.js'
+import { plainLampShader, type LampShadows } from './lamp-shadows.js'
 import { OverviewPropBatches } from './overview-prop-batches.js'
 import { makePackResolver, type PackResolver } from './pack-context.js'
+import { waitingForPackLayers } from './pack-layers.js'
 import type { PropNode3D, ThreeQuality } from './prop-adapter.js'
 import { ResourceTracker } from './resource-tracker.js'
 import { StaticPropBatches } from './static-prop-batches.js'
+import { isInstancedSurfaceDetailMaterial } from './surface-detail.js'
 import { surfaceVisualSteps, type surfaceVisuals } from './surface-visuals.js'
 import { buildTerrainSteps, setFluidShelterSteps, type TerrainMeshCache, type TerrainScene } from './terrain.js'
 import { TreeShadowDepth } from './tree-shadow.js'
@@ -184,6 +187,7 @@ interface FloorBuild {
   query?: SpatialQueryV2
   lampShadows?: LampShadows
   queuePrograms?: (samples: THREE.Group) => void
+  queueRockMaps?: (tracker: ResourceTracker, terrain?: THREE.Group) => void
   modelsPending?: () => boolean
 }
 
@@ -198,6 +202,7 @@ export function* mountFloor(view: WorldViewV2, pack: ThreeThemePack, quality: Th
   let installed = false
   try {
     surfaces = yield* mountSurfaces(view, pack, mode, quality, meshes, args.previous, undefined, packs, args.staticExport, args.sharedMasks)
+    args.queueRockMaps?.(surfaces.tracker, surfaces.terrain.group)
     if (queuePrograms) {
       const { terrain } = surfaces
       lampShadows?.attach(terrain.group)
@@ -309,6 +314,10 @@ export function* mountFloor(view: WorldViewV2, pack: ThreeThemePack, quality: Th
       yield
       yield* batches.prepare()
     }
+    if (interactive && queuePrograms && lampShadows) {
+      // Wall proxies stay hidden until the camera-dependent draw scope.
+      yield* primeFloorPrograms([batches.group, surfaces.architecture.group], queuePrograms)
+    }
     installed = true
     return { group, tracker, view, surfaces, decalLayer, props, trees, treeShadow, batches, overview, resourceScope, replacedProps,
       staticBounds, grassPositions: undefined, propShadowBounds: knowsPropBounds ? propShadowBounds : undefined }
@@ -323,6 +332,38 @@ export function* mountFloor(view: WorldViewV2, pack: ThreeThemePack, quality: Th
       }
       tracker.disposeAll()
     }
+  }
+}
+
+/** Submit a few actual floor variants while the other storeys and the
+ * camera-dependent batches are built. The final pass still checks them all.
+ * Avoid unknown hooks and materials waiting on a viewport-wide texture array. */
+export function* primeFloorPrograms(roots: THREE.Group[], queue: (samples: THREE.Group) => void): BuildSteps<void> {
+  const seen = new Set<THREE.Material>()
+  let samples = new THREE.Group()
+  const stack: THREE.Object3D[] = roots.slice().reverse()
+  for (let count = 0; stack.length && count < 512 && seen.size < 24; count++) {
+    const node = stack.pop()!
+    if (!node.visible) continue
+    if (node.children.length) {
+      for (let i = Math.min(node.children.length, 512) - 1; i >= 0; i--) stack.push(node.children[i])
+      continue
+    }
+    if (!(node instanceof THREE.Mesh) || node instanceof THREE.SkinnedMesh || node instanceof THREE.BatchedMesh) continue
+    const m = node.material
+    if (!(m instanceof THREE.MeshStandardMaterial) || !m.visible || requiresResolvedAlpha(m) || seen.has(m) ||
+      waitingForPackLayers(m) || !plainLampShader(m) && !isInstancedSurfaceDetailMaterial(m)) continue
+    seen.add(m)
+    samples.children.push(node)
+    if (samples.children.length === 4) {
+      queue(samples)
+      samples = new THREE.Group()
+      yield
+    }
+  }
+  if (samples.children.length) {
+    queue(samples)
+    yield
   }
 }
 

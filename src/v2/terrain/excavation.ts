@@ -126,7 +126,8 @@ function heightGrid(view: WorldViewV2, sample: Height) {
     const lower = (p.y - ys[row]) * (xs[col + 1] - xs[col]) >= (p.x - xs[col]) * (ys[row + 1] - ys[row])
     return plane(row * widthN + col, lower, patch)
   }
-  return { xs, ys, step, point, heightAt, plane, level, surfacePlane, surfaceLevel: (p: PointMm) => surfacePlane(p)(p) }
+  return { xs, ys, step, point, heightAt, plane, level, surfacePlane, surfaceLevel: (p: PointMm) => surfacePlane(p)(p),
+    samples: { xs, ys, levels: tops } }
 }
 
 // A long contour chord can cross a channel between its two endpoints.
@@ -314,7 +315,7 @@ export function* prepareHostSteps(view: WorldViewV2, cavities: Cavity[], below: 
 
   // A vertical line crosses the oriented panels in height order. Coplanar
   // neighbours can both own a station edge; emit its transition only once.
-  function column(p: PointMm, stage: 'host' | 'excavated' = 'excavated'): BedSpan[] {
+  function column(p: PointMm, stage: 'host' | 'excavated' = 'excavated', occupancyOnly = false): BedSpan[] {
     if (!overlaps(boundsMm, pointBounds(p))) return []
     const patch = patchAt(p)
     if (patchy && !patch && !relief.panels.length) return []
@@ -336,7 +337,7 @@ export function* prepareHostSteps(view: WorldViewV2, cavities: Cavity[], below: 
       if (inside !== positive) continue
       const { kind, cliffId, entityId } = panel.face
       const get = panel.level!
-      if (entityId === undefined) owner ??= sample.areaAt(p)?.id ?? patch?.areaId
+      if (!occupancyOnly && entityId === undefined) owner ??= sample.areaAt(p)?.id ?? patch?.areaId
       const end: BedPlane = { value: get, face: panel.face, normal: panel.normal, kind, entityId: entityId ?? owner, cliffId }
       if (positive) {
         if (bottom ? bottom.value(p) < get(p) - epsilonMm : !patchy) solids.push({ bottom, top: end })
@@ -345,7 +346,7 @@ export function* prepareHostSteps(view: WorldViewV2, cavities: Cavity[], below: 
     }
     if (!panels.length && (!patchy || patch)) {
       level ??= grid.surfacePlane(p)
-      const entityId = sample.areaAt(p)?.id ?? patch?.areaId
+      const entityId = occupancyOnly ? undefined : sample.areaAt(p)?.id ?? patch?.areaId
       solids.push({ bottom, top: { value: level, kind: 'ground', entityId, normal: incline(p, level, 1) } })
     }
     return !cuts.length || stage === 'host' ? solids : excavate(p, solids)
@@ -388,6 +389,23 @@ export function* prepareHostSteps(view: WorldViewV2, cavities: Cavity[], below: 
     }))
   }
 
+  // Outcrops require bare, continuous terrain. A covering cliff can only
+  // leave a named panel or a cut floor, even when its apron is 'ground'.
+  // At a tunnel keep the whole subtraction, including the rock's underside.
+  function slopeGround(p: PointMm, normal = true) {
+    const b = pointBounds(p)
+    if (!overlaps(boundsMm, b)) return
+    if (relief.panels.length && relief.index.search(pointBounds(p, epsilonMm), panel => panel.covers(p))) return
+    if (patchy || cuts.length && cavityIndex.search(b, cut => cut.ring.contains(p))) {
+      const span = intervals(p).at(-1)
+      if (span?.top === 'ground' && span.topCliffId === undefined) return span
+      return
+    }
+    const plane = grid.surfacePlane(p)
+    return { bottomElevationMm: -Infinity, topElevationMm: plane(p), entityId: sample.areaAt(p)?.id,
+      topNormal: normal ? incline(p, plane, 1) : undefined }
+  }
+
   function surface(p: PointMm): SpatialSurfaceHitV2 | undefined {
     const plane = column(p).at(-1)?.top
     if (!plane) return
@@ -406,6 +424,14 @@ export function* prepareHostSteps(view: WorldViewV2, cavities: Cavity[], below: 
   function intersectsCavity(bounds: BoundsMm) {
     return cavityIndex.search(bounds, () => true)
   }
+  // A cell clear of every edge of one cut and with a corner inside it
+  // is wholly excavated. Even a concave notch or an arch cannot block
+  // a segment strictly between the cut floor and the spring line.
+  function insideCavity(bounds: BoundsMm, low: number, high: number) {
+    return cavityIndex.search(bounds, ({ cavity, ring }) => cavity.bottomElevationMm < low &&
+      cavity.bottomElevationMm + cavity.clearHeightMm > high &&
+      !ring.index.search(bounds, () => true) && ring.contains(bounds))
+  }
   return { floor, boundsMm, low, high, grid, relief, broad, broadIndex, intact, column, excavate, cuts, patches, patchy, sample, shore,
-    intervals, surface, candidates, contact, patchAt, intersectsCavity }
+    intervals, surface, candidates, contact, patchAt, intersectsCavity, insideCavity, slopeGround }
 }

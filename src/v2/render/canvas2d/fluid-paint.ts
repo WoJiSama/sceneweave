@@ -166,15 +166,19 @@ function flowStrokes(profile: FluidProfile, area: TerrainAreaV2) {
   return marks
 }
 
+export type WaterPainter = (ctx: Context, seconds: number, wind: PointMm) => void
+
 /** Moving highlights use the same sampled flow, bank clearance and obstacles as the static ink.
  * Short strokes fade before crossing their local reach, including at reversals and bends. */
-export function waterPainter(view: WorldViewV2, areas: TerrainAreaV2[], visible: BoundsMm, pixel: number, local?: LocalEnvironment) {
+export function* prepareWaterPainter(view: WorldViewV2, areas: TerrainAreaV2[], visible: BoundsMm, pixel: number,
+  local?: LocalEnvironment): Generator<void, WaterPainter | undefined> {
   if (pixel >= 150 || !areas.length) return
   const field = canvasFluidField(view)
   const rain = view.environment.weather === 'rain'
   const groups: { marks: FieldStroke[]; wakes: Wake[]; showers: boolean; color: string; brightness: number }[] = []
   let budget = 1600
   for (const area of areas) {
+    yield
     const profile = field.profile(area)
     if (!profile) continue
     const { ripple, glint, liquid } = profile.settings
