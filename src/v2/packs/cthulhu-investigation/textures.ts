@@ -467,6 +467,27 @@ function coping(tile: Tile, rand: Random, stone: boolean): void {
 const stoneCap = recipe(40351, '#898477', 0.73, 0.031, [1.5, 0.48], (tile, rand) => coping(tile, rand, true))
 const woodCap = recipe(40357, '#674b37', 0.52, 0.022, [1.65, 0.38], (tile, rand) => coping(tile, rand, false))
 
+function cavernBedrock(tile: Tile, rand: Random, base: string, strataColor: string, crackColor: string): void {
+  tile.rect(0, 0, size, size, [base, 126, 240])
+  scatter(tile, rand, [[crackColor, 94, 248, 0.72], [strataColor, 158, 224, 0.58]], 210, 19, 0.62)
+  for (let row = 0; row < 6; row++) {
+    const pts: Point[] = []
+    for (let x = -4; x <= size + 4; x += 6) {
+      const t = (x * Math.PI * 2) / size
+      pts.push([x, 22 + row * 42 + Math.sin(t * 2 + row) * 11 + Math.cos(t * 4 - row) * 5])
+    }
+    tile.line(pts, 4.2, [crackColor, 72, 249, 0.78])
+    tile.line(pts.map(([x, y]) => [x, y - 2.4]), 1.6, [strataColor, 182, 218, 0.65])
+  }
+  scatter(tile, rand, [['#3a4831', 142, 246, 0.48], ['#485539', 152, 242, 0.42]], 130, 8.5, 0.45)
+  speckle(tile, rand, 1800)
+}
+
+const dungeonCap = recipe(40449, '#34373d', 0.92, 0.036, [1.6, 0.6], (tile, rand) =>
+  masonry(tile, rand, 64, 64, '#1b1d21', ['#3b3d42', '#474a50', '#31343a'], 236))
+const cavernCap = recipe(40453, '#3f3832', 0.94, 0.044, [2.2, 1.1], (tile, rand) =>
+  cavernBedrock(tile, rand, '#3f3832', '#524940', '#241f1b'))
+
 const walls: Record<WallStyleKind, { exterior: Recipe; interior: Recipe; cap: Recipe; trimColor: string }> = {
   'tavern-masonry': {
     exterior: recipe(40343, '#777164', 0.78, 0.048, [2.2, 2.7], (tile, rand) =>
@@ -495,6 +516,22 @@ const walls: Record<WallStyleKind, { exterior: Recipe; interior: Recipe; cap: Re
     interior: recipe(40433, '#7a6853', 0.68, 0.034, [2.5, 2.45], (tile, rand) => cladBoards(tile, rand, true)),
     cap: woodCap,
     trimColor: '#62513d',
+  },
+  'dungeon-stone': {
+    exterior: recipe(40441, '#4b4e54', 0.91, 0.056, [2.5, 2.6], (tile, rand) =>
+      masonry(tile, rand, 64, 32, '#1f2125', ['#4b4e54', '#3b3d42', '#52565c', '#42454b'], 226)),
+    interior: recipe(40443, '#3b3d42', 0.92, 0.056, [2.5, 2.6], (tile, rand) =>
+      masonry(tile, rand, 64, 32, '#1b1d21', ['#3b3d42', '#35383e', '#464950', '#3d4047'], 230)),
+    cap: dungeonCap,
+    trimColor: '#363940',
+  },
+  'cavern-rock': {
+    exterior: recipe(40461, '#574e45', 0.94, 0.068, [2.8, 2.6], (tile, rand) =>
+      cavernBedrock(tile, rand, '#574e45', '#6e6257', '#26211d')),
+    interior: recipe(40463, '#47413c', 0.94, 0.068, [2.8, 2.6], (tile, rand) =>
+      cavernBedrock(tile, rand, '#47413c', '#5c5249', '#211d19')),
+    cap: cavernCap,
+    trimColor: '#413a34',
   },
 }
 

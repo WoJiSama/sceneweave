@@ -55,6 +55,81 @@
   border-radius: 8px;
 }
 
+.sw-style-preset-field {
+  display: grid;
+  grid-column: 1 / -1;
+  gap: 7px;
+}
+
+.sw-style-preset-label {
+  font-size: .82rem;
+  font-weight: 600;
+  color: var(--sw-muted);
+}
+
+.sw-style-preset-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.sw-style-preset-card {
+  display: grid;
+  align-content: start;
+  justify-items: start;
+  gap: 5px;
+  padding: 10px 11px;
+  border: 1px solid var(--sw-line);
+  border-radius: 8px;
+  background: var(--sw-surface-subtle, rgba(47, 100, 78, .06));
+  color: var(--sw-text);
+  text-align: left;
+  transition: border-color 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
+}
+
+.sw-style-preset-card:hover:not(:disabled) {
+  border-color: var(--sw-line-strong);
+  background: var(--sw-surface-hover);
+}
+
+.sw-style-preset-card[aria-checked="true"] {
+  border-color: var(--sw-active-line, var(--sw-gold));
+  background: var(--sw-active, var(--sw-gold-soft));
+  color: var(--sw-active-text, var(--sw-text));
+  box-shadow: inset 0 0 0 1px var(--sw-active-line, var(--sw-gold));
+}
+
+.sw-style-preset-swatches {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-bottom: 2px;
+}
+
+.sw-style-preset-swatches i {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 1px solid rgba(0, 0, 0, .2);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .35);
+}
+
+.sw-style-preset-card strong {
+  font-size: .9rem;
+  line-height: 1.25;
+}
+
+.sw-style-preset-card small {
+  color: var(--sw-muted);
+  font-size: .75rem;
+  line-height: 1.45;
+}
+
+.sw-style-preset-card[aria-checked="true"] small {
+  color: inherit;
+  opacity: .86;
+}
+
 .sw-new-map-size {
   grid-column: 1 / -1;
   color: var(--sw-gold);
@@ -236,7 +311,12 @@
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
-  .sw-new-map-form > .sw-field:first-child {
+  .sw-style-preset-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .sw-new-map-form > .sw-field:first-child,
+  .sw-new-map-scene-field {
     grid-column: 1 / -1;
   }
 

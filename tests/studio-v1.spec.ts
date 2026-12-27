@@ -422,6 +422,12 @@ test('draws stairs and a ramp and toggles stacked 3D floors on a single toolbar 
 
   await page.getByRole('button', { name: '新增楼层' }).click()
   await expect(page.getByRole('button', { name: '2F', exact: true })).toHaveAttribute('aria-pressed', 'true')
+  await chooseMapTool(page, '地形')
+  const box = (await canvas.boundingBox())!
+  await page.mouse.move(box.x + 400, box.y + 340)
+  await page.mouse.down()
+  await page.mouse.move(box.x + 720, box.y + 460, { steps: 5 })
+  await page.mouse.up()
   await chooseMapTool(page, '坡道')
   const newRamp = page.getByRole('region', { name: '新建坡道' })
   await newRamp.getByLabel('起点高度 (m)').fill('3')
@@ -618,7 +624,7 @@ test('switches creation themes and 3D quality, and docks the editor drawer on mo
         .getByRole('button', { name: '确认切换', exact: true }).click()
       await expect(theme.locator('option:checked')).toHaveText(label)
     }
-    const themeNames = ['中世纪', '童话', '现代']
+    const themeNames = ['中世纪', '童话']
     await expect.poll(async () => (await theme.locator('option').allTextContents()).sort()).toEqual(themeNames.sort())
     await switchTheme('童话')
     expect(packRequests(), 'Theme packs requested by Home or 2D').toEqual([])
@@ -642,7 +648,7 @@ test('switches creation themes and 3D quality, and docks the editor drawer on mo
     const quality = page.getByRole('group', { name: '3D 画质档位' })
     await quality.getByRole('button', { name: '流畅模式' }).click()
     await expect.poll(async () => (await readMetrics())?.quality, { timeout: threeReadyTimeout }).toBe('balanced')
-    for (const [id, label] of [['modern-urban', '现代'], ['fantasy-medieval', '中世纪']]) {
+    for (const [id, label] of [['fantasy-medieval', '中世纪']]) {
       await switchTheme(label)
       await expect.poll(packRequests).toContain(id)
       await expect(page.locator('.sw-viewport-3d')).toHaveAttribute('data-preparing', 'false', { timeout: threeReadyTimeout })

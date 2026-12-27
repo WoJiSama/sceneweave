@@ -134,7 +134,7 @@ function buildLot(site: ReservedSite, road: PathV2, profile: StreetProfile, opti
     room: {
       floorId: road.floorId, ...(road.layerId !== undefined && { layerId: road.layerId }), visibility: road.visibility,
       name: detail.pick(profile.names), purpose: 'street-building', polygonMm, floorMaterial: profile.floor, wallStyle,
-      wallHeightMm, wallThicknessMm: { 'tavern-masonry': 260, 'plaster-timber': 210, 'timber-cabin': 180, 'ruins-stone': 300 }[wallStyle],
+      wallHeightMm, wallThicknessMm: { 'tavern-masonry': 260, 'plaster-timber': 210, 'timber-cabin': 180, 'ruins-stone': 300, 'dungeon-stone': 320, 'cavern-rock': 380 }[wallStyle],
     },
     roof: {
       style: form === 'flat' || form === 'hip' ? form : 'gable', material: detail.pick(profile.materials),

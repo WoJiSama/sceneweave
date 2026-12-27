@@ -93,7 +93,8 @@ export type ArtStyle2D = 'original' | 'handDrawn' | 'tea' | 'lineArt'
 export type StageMode3D = 'plinth' | 'landscape'
 export type RoofMode = 'exterior' | 'cutaway' | 'floor'
 export type RoofMaterialKind = 'terracotta' | 'slate' | 'wood-shingle' | 'thatch' | 'stone'
-export type WallStyleKind = 'tavern-masonry' | 'timber-cabin' | 'ruins-stone' | 'plaster-timber'
+export type WallStyleKind = 'tavern-masonry' | 'timber-cabin' | 'ruins-stone' | 'plaster-timber' | 'dungeon-stone' | 'cavern-rock'
+export type RoomCarveKind = 'room' | 'dungeon' | 'cavern'
 
 export type MaterialCategory =
   | 'wood-floor'
@@ -351,6 +352,8 @@ export interface FloorV2 {
   implicitWaterLevel?: 'inset' | 'bed'
   nature?: NaturalSurfaceV2
   environmentPaint?: EnvironmentStrokeV2[]
+  /** When enabled, uncarved space outside rooms renders as subterranean rock strata in 2D. */
+  subterraneanBackdrop?: boolean
 }
 
 /** Old flat maps inset water below the floor, while sculpted maps used the bed elevation.
@@ -375,7 +378,7 @@ export type SurfaceAssetRefV2 =
   | { source: 'embedded'; assetId: Id; tileSizeMm?: number }
 
 export const OPENING_STYLE_KINDS = [
-  'single', 'double', 'archway', 'gate', 'iron-bars', 'sliding', 'glass',
+  'single', 'double', 'archway', 'cavern-mouth', 'gate', 'iron-bars', 'sliding', 'glass',
   'mullion', 'arched', 'shuttered', 'barred', 'modern',
 ] as const
 export type OpeningStyleKind = (typeof OPENING_STYLE_KINDS)[number]
@@ -472,6 +475,8 @@ export interface MapLabelV2 {
   landmark?: boolean
   /** Relative to the entity's geometric anchor, in world millimetres. */
   offsetMm?: PointMm
+  /** Follow road/river centerline curve automatically when available (default true). */
+  curveAlongHost?: boolean
 }
 
 export interface StreetAddressV2 {
@@ -494,6 +499,10 @@ export interface RoomV2 extends SpaceMembershipV2 {
   purpose: string
   /** Ordered closed polygon vertices in integer millimetres. */
   polygonMm: PointMm[]
+  /** Optional interior solid rock/pillar cutouts inside the room footprint. */
+  holesMm?: PointMm[][]
+  /** Optional room/dungeon/cavern carving archetype; omitted defaults to `'room'`. */
+  carveKind?: RoomCarveKind
   /** Optional footprint shape descriptor; omitted defaults to `'polygon'`. */
   footprintKind?: 'polygon' | 'circle'
   /** Parametric round-tower metadata when `footprintKind === 'circle'`. */
@@ -554,7 +563,7 @@ export function effectiveOpeningBlocksSight(opening: OpeningV2): boolean {
   if (opening.kind === 'window') {
     return opening.style === 'shuttered' && opening.state === 'closed'
   }
-  if (opening.style === 'archway' || opening.style === 'iron-bars' || opening.style === 'glass') return false
+  if (opening.style === 'archway' || opening.style === 'cavern-mouth' || opening.style === 'iron-bars' || opening.style === 'glass') return false
   return opening.state !== 'open' || opening.locked
 }
 
@@ -562,7 +571,7 @@ export function effectiveOpeningBlocksMovement(opening: OpeningV2): boolean {
   if (opening.blocksMovement !== undefined) return opening.blocksMovement
   if (opening.secret && !opening.revealed) return true
   if (opening.kind === 'window') return true
-  if (opening.style === 'archway') return false
+  if (opening.style === 'archway' || opening.style === 'cavern-mouth') return false
   return opening.state !== 'open' || opening.locked
 }
 
@@ -674,10 +683,14 @@ export interface TerrainAreaV2 extends SpaceMembershipV2 {
   visibility: Visibility
   /** Water appearance and editable flow geometry. The physical bed remains elevationMm. */
   fluid?: FluidSettingsV2
+  /** Derive road crossings on this water when the map has no explicit relation settings. */
+  autoCrossings?: boolean
   autoWaterMerge?: boolean
   bakedWaterGroup?: Id
   /** Explicit contact material when this is a ground surface. */
   fluidContact?: FluidContactBankV2
+  /** Direction of agricultural rows, in degrees along the field's principal axis. */
+  furrowAngleDeg?: number
 }
 
 export interface PathV2 extends SpaceMembershipV2 {
@@ -887,10 +900,24 @@ export const PUBLIC_BACKDROP_CATEGORIES: readonly PropCategory[] = Object.freeze
   'pine-tree', 'broadleaf-tree', 'willow-tree', 'dead-tree', 'shrub', 'fern', 'grass-tuft', 'flower-patch', 'fallen-log',
 ] as const)
 
+/** These non-vegetation symbols are public scenery only in their generated form.
+ * Never grant the same exemption to ordinary furniture or custom art. */
+export const DISTRICT_SCENERY_NAMES = Object.freeze({
+  boulder: '岩石', 'hay-bale': '干草垛', 'grain-sack': '粮袋', handcart: '手推车', 'wooden-fence': '木栅栏',
+} as const)
+
+function isGeneratedDistrictScenery(prop: PropV2) {
+  return prop.nameOrigin === 'generated' && prop.layer === 'object' && prop.modelSeed !== undefined
+    && Object.hasOwn(DISTRICT_SCENERY_NAMES, prop.category)
+    && prop.name === DISTRICT_SCENERY_NAMES[prop.category as keyof typeof DISTRICT_SCENERY_NAMES]
+    && prop.packAssetId === undefined && prop.fluidContact === undefined && prop.volumeKind === undefined
+    && prop.mountSource === undefined && prop.pinnedMount === undefined && prop.pinnedGrowth === undefined
+}
+
 /** Space ownership is checked against the complete document during validation. */
 export function isTrustedPublicBackdropProp(prop: PropV2): boolean {
   return prop.publicBackdrop === true && prop.visibility === 'public' && prop.isDecoration === true
-    && PUBLIC_BACKDROP_CATEGORIES.includes(prop.category)
+    && (PUBLIC_BACKDROP_CATEGORIES.includes(prop.category) || isGeneratedDistrictScenery(prop))
     && (prop.nameOrigin === undefined || prop.nameOrigin === 'catalog' || prop.nameOrigin === 'generated')
     && prop.roomId === undefined && prop.token === undefined && prop.extras === undefined
     && prop.modelAssetId === undefined && prop.textureAssetId === undefined && prop.sideTextureAssetId === undefined
@@ -934,6 +961,9 @@ export interface PrivacyMaskV2 extends SpaceMembershipV2 {
   preservePublicRooms: boolean
 }
 
+export type NotePinTone = 'crimson' | 'amber' | 'cobalt' | 'emerald' | 'slate'
+export type MapLetteringStyle = 'region' | 'river' | 'road' | 'landmark' | 'banner'
+
 export interface NoteV2 extends SpaceMembershipV2 {
   id: Id
   floorId: Id
@@ -943,6 +973,47 @@ export interface NoteV2 extends SpaceMembershipV2 {
   text: string
   kind: 'note' | 'clue' | 'label'
   visibility: Visibility
+  /** Optional numbered encounter pin badge (1..99), rendered as a brass/wax-seal medallion. */
+  pinNumber?: number
+  /** Visual color accent for numbered encounter pins. */
+  pinTone?: NotePinTone
+  /** Optional curved polyline path (world mm) for freehand river/road/region cartographic lettering. */
+  curvePointsMm?: PointMm[]
+  /** Typography hierarchy for cartographic map lettering. */
+  labelStyle?: MapLetteringStyle
+  /** Relative typography scale multiplier (0.5..3, default 1). */
+  fontScale?: number
+}
+
+export type DecalKind =
+  | 'bloodstain'
+  | 'scorch'
+  | 'floor-crack'
+  | 'arcane-circle'
+  | 'woven-rug'
+  | 'footprints'
+  | 'wagon-ruts'
+  | 'rubble'
+  | 'oil-puddle'
+  | 'chalk-sigil'
+
+export interface DecalV2 extends SpaceMembershipV2 {
+  id: Id
+  floorId: Id
+  layerId?: Id
+  kind: DecalKind
+  positionMm: PointMm
+  widthMm: number
+  depthMm: number
+  rotationDeg: number
+  /** Visual opacity in [0.15, 1]. */
+  opacity: number
+  /** Optional CSS hex tint override (e.g. `#8b1e24`). */
+  tint?: string
+  /** Deterministic procedural variation seed. */
+  seed: number
+  visibility: Visibility
+  label?: string
 }
 
 export interface EmbeddedAssetV2 {
@@ -1026,7 +1097,9 @@ export interface DistrictV2 {
   areaId: Id
   floorId: Id
   anchorMm: PointMm
-  kind: 'meadow' | 'forest' | 'village'
+  kind: 'meadow' | 'forest' | 'village' | 'water' | 'farmland' | 'plateau'
+  waterForm?: 'auto' | 'river' | 'lake'
+  plateauHeightMm?: number
   seed: number
   density: number
   roadId?: Id
@@ -1047,7 +1120,7 @@ export interface DistrictMemberV2 {
   /** Foreign slots stay in their original namespace after a preserve transfer. */
   originKey?: string
   slot: string
-  kind: 'prop' | 'room' | 'yard'
+  kind: 'prop' | 'room' | 'yard' | 'terrain' | 'escarpment' | 'path'
   /** Missing for a deliberately cleared slot. An automatic retreat leaves no binding. */
   entityId?: Id
   /** Do not allocate the retired object's ID to a different lot when reopening a smaller map. */
@@ -1084,6 +1157,7 @@ export interface WorldDocumentV2 {
   lights: LightV2[]
   privacyMasks: PrivacyMaskV2[]
   notes: NoteV2[]
+  decals?: DecalV2[]
   assets: Record<Id, EmbeddedAssetV2>
   /** Per-plugin JSON payloads, keyed by a safe extension ID. */
   extensions?: Record<string, unknown>
@@ -1129,6 +1203,7 @@ export interface WorldViewV2 {
   spatialReferences?: { floorId: Id; polygonMm: PointMm[] }[]
   spills?: readonly DerivedSpillV2[]
   notes: NoteV2[]
+  decals?: DecalV2[]
   assets: Record<Id, EmbeddedAssetV2>
   /** Player views contain only projections explicitly published by registered filters. */
   extensions?: Record<string, unknown>

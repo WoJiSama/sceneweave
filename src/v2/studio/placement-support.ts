@@ -1,5 +1,6 @@
+import { filterSceneForAudience } from '@sceneweave/core'
 import type { AudienceSceneV2, Id, LightV2, PointMm, PropV2, WorldDocumentV2, WorldViewV2 } from '@sceneweave/core'
-import { bindGeologyToView, createPlacementSupport, geologyForView, NO_SUPPORT_PLANE, type SupportEntity } from '@sceneweave/terrain'
+import { bindGeologyToView, createPlacementSupport, evaluateEntitySupport, geologyForView, NO_SUPPORT_PLANE, type SupportEntity } from '@sceneweave/terrain'
 import type { EditorDraft2D, HitResult2D } from '@sceneweave/render-canvas2d'
 import type { projectWorkspace } from './spatial-scene.js'
 
@@ -23,14 +24,42 @@ export function placementChecks(doc: WorldDocumentV2, view: WorldViewV2, scene?:
   if (view.audience !== 'gm') return
   const support = createPlacementSupport(doc, scene)
   const { floor } = view
+  const autoExpands = floor.terrainDomain !== 'patches' && floor.terrainDomain !== 'none'
+  function sourceForPoints(points: readonly PointMm[]) {
+    if (!autoExpands || !points.length) return
+    const { x, y, width, height } = floor.boundsMm
+    let minX = x, minY = y, maxX = x + width, maxY = y + height
+    for (const p of points) {
+      if (p.x < minX) minX = p.x
+      if (p.y < minY) minY = p.y
+      if (p.x > maxX) maxX = p.x
+      if (p.y > maxY) maxY = p.y
+    }
+    if (minX === x && minY === y && maxX === x + width && maxY === y + height) return
+    const boundsMm = {
+      x: Math.floor(minX), y: Math.floor(minY),
+      width: Math.ceil(maxX) - Math.floor(minX), height: Math.ceil(maxY) - Math.floor(minY),
+    }
+    return filterSceneForAudience({
+      ...doc,
+      floors: doc.floors.map(candidate => candidate.id === floor.id ? { ...candidate, boundsMm } : candidate),
+    }, 'gm')
+  }
   const point = (item: PropV2 | LightV2, pickedGround = false) =>
     item.airborne || support.canPlace(item, pickedGround) ? undefined : NO_SUPPORT_PLANE
   function structure(item: SupportEntity) {
-    return support.supports(item) ? undefined :
+    const expanded = 'polygonMm' in item ? sourceForPoints(item.polygonMm) : undefined
+    return (expanded ? evaluateEntitySupport(expanded, item).supported : support.supports(item)) ? undefined :
       'centerlineMm' in item && item.kind === 'bridge' ? '桥梁两端都需要有效的支撑平面。' : '此处无支撑平面，请移至地面或楼板。'
   }
   function placement(draft: EditorDraft2D, elevationMm: number, spaceId: Id | undefined, airborne: boolean) {
     const base = { id: '', floorId: floor.id, elevationMm, spaceId, visibility: 'public' as const }
+    if (!('tool' in draft)) {
+      if (draft.kind === 'room-carve' && draft.operation === 'add') {
+        return structure({ ...base, polygonMm: draft.polygonMm, name: '', purpose: '', floorMaterial: 'wood-floor' })
+      }
+      return
+    }
     switch (draft.tool) {
       case 'prop':
       case 'light': {

@@ -1,4 +1,4 @@
-import { CREATION_THEME_LABELS, type CreationThemeId } from './pack-registry.js'
+import { STUDIO_PACK_LABELS } from './pack-registry.js'
 
 export const showcaseGroups = ['精选', '经典', '主题对照', '街区建筑', '地形水域'] as const
 export type ShowcaseGroup = typeof showcaseGroups[number]
@@ -15,9 +15,9 @@ export const showcases = [
   { key: 'riverside-inn', group: '街区建筑', title: '河畔旅店', thumb: 'riverside-inn.webp', tags: ['跟画成品', '参考底图', '室内陈设'] },
   { key: 'amber-street', group: '街区建筑', title: '琥珀街', thumb: 'amber-street.webp', tags: ['30 米样板', '临街商铺', '摊位'] },
   { key: 'amber-town', group: '街区建筑', title: '琥珀镇', thumb: 'amber-town.webp', tags: ['300 米长街', '40 间房', '441 件摆件'] },
-  { key: 'riverside-medieval', group: '主题对照', title: `河湾街 · ${CREATION_THEME_LABELS['fantasy-medieval']}`, thumb: 'riverside-medieval.webp', tags: ['石巷', '木梁店铺', '余烬酒馆'] },
-  { key: 'riverside-fairytale', group: '主题对照', title: `河湾街 · ${CREATION_THEME_LABELS['fairytale-riverside']}`, thumb: 'riverside-fairytale.webp', tags: ['蓝顶石塔', '彩树', '松果面包房'] },
-  { key: 'riverside-modern', group: '主题对照', title: `河湾街 · ${CREATION_THEME_LABELS['modern-urban']}`, thumb: 'riverside-modern.webp', tags: ['滨水街区', '红湾桥', '转角书店'] },
+  { key: 'riverside-medieval', group: '主题对照', title: `河湾街 · ${STUDIO_PACK_LABELS['fantasy-medieval']}`, thumb: 'riverside-medieval.webp', tags: ['石巷', '木梁店铺', '余烬酒馆'] },
+  { key: 'riverside-fairytale', group: '主题对照', title: `河湾街 · ${STUDIO_PACK_LABELS['fairytale-riverside']}`, thumb: 'riverside-fairytale.webp', tags: ['蓝顶石塔', '彩树', '松果面包房'] },
+  { key: 'riverside-modern', group: '主题对照', title: `河湾街 · ${STUDIO_PACK_LABELS['modern-urban']}`, thumb: 'riverside-modern.webp', tags: ['滨水街区', '红湾桥', '转角书店'] },
   // Old bookmarks still open this scene without advertising it as a new-map template.
   { key: 'cyberpunk-hub', group: null, title: '冷媒转运枢纽', thumb: 'cyberpunk.webp', tags: ['赛博朋克', '冷却液渠', '雨夜霓虹'] },
   { key: 'pine-crossing', group: '地形水域', title: '松崖渡口', thumb: 'pine-crossing.webp', tags: ['林间营火', '峡谷', '木桥'] },
@@ -40,7 +40,7 @@ export const showcaseCover = {
   view: { file: 'sky-island-view.webp', alt: '从镜湖望向飞瀑与云上的蓝顶城堡' },
 }
 
-export const riversideShowcaseThemes: Partial<Record<StarterShowcaseKey, CreationThemeId>> = {
+export const riversideShowcaseThemes: Partial<Record<StarterShowcaseKey, keyof typeof STUDIO_PACK_LABELS>> = {
   'riverside-medieval': 'fantasy-medieval',
   'riverside-fairytale': 'fairytale-riverside',
   'riverside-modern': 'modern-urban',

@@ -20,6 +20,8 @@ const WALL_STYLE_LABELS: Readonly<Record<WallStyleKind, string>> = {
   'timber-cabin': '木屋原木',
   'ruins-stone': '遗迹石墙',
   'plaster-timber': '灰泥木架',
+  'dungeon-stone': '地城深石',
+  'cavern-rock': '天然岩壁',
 }
 
 function resolveSurfaceSelectionId(

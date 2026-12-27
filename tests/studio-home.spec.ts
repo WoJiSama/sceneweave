@@ -62,6 +62,7 @@ test('keeps Maps home, Token home and blank maps within their on-demand loading 
       // Report every budget result and continue checking the loading transitions even when a budget fails the test.
       expect.soft(bytes, 'Initial JS and CSS gzip bytes').toBeLessThan(115 * 1024)
       expect.soft(bytes - 110_867, 'Gzip growth from the previous home page').toBeLessThan(819)
+      expect.soft(bytes, 'Initial JS and CSS vs. the M1 production bundle').toBeLessThanOrEqual(102_234)
       expect.soft(await totalResponseBytes(responsesMatching(mapThumbnails)), 'Map showcase WebP bytes').toBeLessThan(180_000)
     }
     expect(requests.filter(path => tokenThumbnails.test(path) || homeDeferred.some(pattern => pattern.test(path))),

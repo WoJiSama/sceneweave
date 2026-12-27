@@ -79,6 +79,7 @@ async function expectInsertLayout(page: Page, maxHeight: number) {
 async function launchInsert(page: Page) {
   const tools = page.getByRole('navigation', { name: '绘图工具' })
   await button(tools, '分区填充').click()
+  if (!(await operation(page, 'insert').isVisible())) await button(context(page), '取消').click()
   await operation(page, 'insert').click()
   await expect(stage(page)).toHaveAttribute('data-district-mode', 'insert')
 }
@@ -95,7 +96,6 @@ test('活分区切分、合并、划转与局部填充画笔保留世界历史',
   await button(setup, '创建地图').click()
   await button(page, '适应画布').click()
   await button(page.getByRole('navigation', { name: '绘图工具' }), '分区填充').click()
-  await button(context(page), '画分区').click()
   await button(context(page), '森林').click()
   await stroke(page, [[12, 9], [36, 27]], 48, 36)
   const planted = await currentWorld(page)

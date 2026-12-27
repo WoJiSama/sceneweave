@@ -21,8 +21,26 @@ export {
 } from './validate.js'
 export { freezeSnapshot, sameJsonValue } from './safe-json.js'
 export * from './audience.js'
+export { boundsOfPointsMm } from './assembly-geometry.js'
+export { onRingBoundary } from './spatial/privacy.js'
 export * from './map-labels.js'
+export * from './story-decals.js'
 export * from './commands.js'
+export { planDuplicateRoom, resolveDuplicateRoomOffsetMm, type DuplicateRoomOptions } from './room-copy.js'
+export {
+  carveRoomSpace,
+  defaultCarveDefaults,
+  pointInRoomFootprintMm,
+  type CarveDefaults,
+  type RoomCarveInput,
+  type RoomCarveResult,
+} from './room-carve.js'
+export {
+  sampleLinearStrokeFrames,
+  type LinearStrokeFrame,
+  type LinearStrokeFrameOptions,
+} from './linear-prop-stroke.js'
+export { applyReorderEntityZ, type ZOrderDirection, type ZOrderTarget } from './reorder.js'
 export * from './building-transforms.js'
 export * from './building-layout.js'
 export * from './district.js'
@@ -41,7 +59,7 @@ export * from './underlay-calibration.js'
 export { getMapTokenAssetIds, getTokenFootprintMm, usesAuthoredTokenTransform } from './map-token.js'
 export * from './topology.js'
 export {
-  constrainAnglePointMm, generateScatterPointsMm, isSimplePolygonMm, MAX_BRUSH_STROKE_POINTS, MAX_BRUSH_WIDTH_MM,
+  cleanPointsMm, constrainAnglePointMm, generateScatterPointsMm, isSimplePolygonMm, MAX_BRUSH_STROKE_POINTS, MAX_BRUSH_WIDTH_MM,
   MIN_BRUSH_WIDTH_MM, polygonAreaMm2, polylineLengthMm,
   simplifyAndSmoothPolygonMm, simplifyAndSmoothPolylineMm, simplifyPolylineMm, smoothPolygonChaikinMm, smoothPolylineChaikinMm,
   strokeFluidFootprintMm, strokeFootprintMm, type FluidStrokeFootprintMm, type ScatterPlacementMm, type StrokeFootprintMm,
@@ -55,6 +73,7 @@ export * from './pack-assets.js'
 export * from './pack-labels.js'
 export { prepareVertexDeformation } from './vertex-template.js'
 export * from './theme-plan-appearance.js'
+export * from './cartography-style.js'
 export * from './registry.js'
 export * from './extensions.js'
 export * from './starter-scenes.js'

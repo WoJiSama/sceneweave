@@ -41,6 +41,13 @@ const facadeStyles: Record<WallStyleKind, FacadeStyle3D> = {
     corner: { kind: 'quoins', color: '#858172', widthMm: 280, reliefMm: 57 },
     baseWeathering: { stainColor: '#686459', mossColor: '#676c49', patchesPerMeter: 0.6 },
   },
+  'dungeon-stone': {
+    corner: { kind: 'quoins', color: '#474a50', widthMm: 270, reliefMm: 48 },
+    baseWeathering: { stainColor: '#2d3036', mossColor: '#43523b', patchesPerMeter: 0.72 },
+  },
+  'cavern-rock': {
+    baseWeathering: { stainColor: '#36302b', mossColor: '#465239', patchesPerMeter: 0.68 },
+  },
 }
 
 export function createFantasyMedievalPack(): ThemePack3D<typeof Three, Three.Object3D, Three.Texture> {

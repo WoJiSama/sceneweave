@@ -290,6 +290,7 @@ function createAudienceProjection(source: WorldDocumentV2, audience: Audience, o
         walls: floors.flatMap(view => view.walls), terrainAreas: floors.flatMap(view => view.terrainAreas),
         paths: floors.flatMap(view => view.paths), props: floors.flatMap(view => view.props),
         lights: floors.flatMap(view => view.lights), notes: floors.flatMap(view => view.notes),
+        decals: floors.flatMap(view => view.decals ?? []),
         privacyMasks: [], assets: Object.fromEntries(floors.flatMap(view => Object.entries(view.assets))),
       } satisfies WorldDocumentV2))
     }
@@ -411,7 +412,7 @@ function projectFloor(
     if ((item.secret && !item.revealed) || (wall.roomIds.length && wall.roomIds.every(id => privateRoomIds.has(id)))
       || privatePoint(wall.floorId, position, wall.elevationMm + item.sillMm)) privateOpeningIds.add(item.id)
   }
-  type Occupant = WorldDocumentV2['props' | 'lights' | 'notes'][number] & { roomId?: Id; elevationMm?: number }
+  type Occupant = (WorldDocumentV2['props' | 'lights' | 'notes'][number] | NonNullable<WorldDocumentV2['decals']>[number]) & { roomId?: Id; elevationMm?: number }
   const visibleOccupant = (entity: Occupant, trustedBackdrop = false) =>
     visibleOnFloor(entity) && (!player || ((entity.roomId === undefined || !privateRoomIds.has(entity.roomId))
       && (trustedBackdrop || !inHiddenRoom(entity.positionMm))))
@@ -559,6 +560,7 @@ function projectFloor(
   }
   const lights = doc.lights.filter(light => exposed(light))
   const notes = doc.notes.filter(note => exposed(note))
+  const decals = (doc.decals ?? []).filter(decal => exposed(decal))
   // Preserve the frozen GM array for the editor's spatial index when every
   // prop belongs to this floor and none require a projected shape.
   const props = !player && Object.isFrozen(doc.props) && doc.props.every(prop => onFloor(prop) && !prop.pinnedGrowth)
@@ -595,7 +597,7 @@ function projectFloor(
     for (const cliff of doc.escarpments ?? []) if (onFloor(cliff)) yield* cliff.guideMm
     for (const path of paths) yield* path.centerlineMm
     for (const mask of privacyMasks) yield* mask.outerMm
-    for (const entity of [...props, ...lights, ...notes]) yield entity.positionMm
+    for (const entity of [...props, ...lights, ...notes, ...decals]) yield entity.positionMm
   }
   const boundsMm = floor.boundsMm.width > 0 && floor.boundsMm.height > 0
     ? visibleFloor.boundsMm
@@ -642,6 +644,7 @@ function projectFloor(
     lights: audienceEntities(lights),
     privacyMasks,
     notes: audienceEntities(notes),
+    ...(decals.length ? { decals: audienceEntities(decals) } : {}),
     assets: doc.assets,
   }
 

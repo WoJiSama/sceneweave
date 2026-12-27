@@ -26,7 +26,11 @@ async function movement(page: Page, player = false) {
     const zoom = Math.min((c.clientWidth - 56) / 44, (c.clientHeight - 56) / 34) * c.width / c.clientWidth
     const ctx = c.getContext('2d')!
     const read = () => ctx.getImageData(0, 0, c.width, c.height).data
+    // Trigger any one-time GPU->CPU readback migration before capturing the baseline frame.
+    ctx.getImageData(0, 0, 1, 1)
+    for (let i = 0; i < 60 && c.hasAttribute('data-refining'); i++) await new Promise(requestAnimationFrame)
     for (let i = 0; i < 5; i++) await new Promise(requestAnimationFrame)
+    for (let i = 0; i < 60 && c.hasAttribute('data-refining'); i++) await new Promise(requestAnimationFrame)
     const before = read()
     await new Promise(resolve => setTimeout(resolve, 480))
     const after = read()
@@ -119,7 +123,7 @@ test('tree crowns alone respond to sway, pause, bypass and undo while tokens and
   await page.getByRole('complementary', { name: '视口控制' }).getByRole('button', { name: '2D 环境动态', exact: true }).click()
   await button(page, '撤销').click()
   await expect(sway).toHaveValue('0')
-  expect(await movement(page)).toEqual(still)
+  await expect.poll(() => movement(page)).toEqual(still)
   await button(page, '重做').click()
   await page.getByRole('switch', { name: '风场调整' }).click()
   expect(await movement(page)).toEqual(still)
@@ -152,8 +156,10 @@ test('a shelter stroke stops a single tree on both canvases, including undo, red
   const movementBoth = () => page.evaluate(async () => {
     const source = [document.querySelector<HTMLCanvasElement>('canvas[aria-label$="战术地图"]')!,
       document.querySelector<HTMLCanvasElement>('.sw-three-host canvas')!]
-    const ctx = document.createElement('canvas').getContext('2d', { willReadFrequently: true })!
-    const sample = () => source.map(el => {
+    const contexts = source.map(() => document.createElement('canvas').getContext('2d', { willReadFrequently: true })!)
+    const sample = () => source.map((el, i) => {
+      const ctx = contexts[i]
+      ctx.clearRect(0, 0, 300, 150)
       ctx.drawImage(el, 0, 0, 300, 150)
       return ctx.getImageData(0, 0, 300, 150).data
     })

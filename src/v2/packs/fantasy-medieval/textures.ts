@@ -493,6 +493,58 @@ const cryptAshlar: StoneStyle = {
   colors: ['#97968a', '#8f8c80', '#7b7a74', '#a3a191', '#a59a85', '#928773'],
   mortar: '#47443e', rows: 5, columns: 4, moss: 0.55, chiseled: true,
 }
+const dungeonAshlar: StoneStyle = {
+  colors: ['#4b4e54', '#3b3d42', '#52565c', '#42454b', '#4d504f', '#36383e'],
+  mortar: '#1f2125', rows: 5, columns: 4, moss: 0.64, chiseled: true,
+}
+
+function cavernRockWall(channels: Channels, rand: Random, colors: [string, string, string], dampMoss = true): void {
+  mottle(channels, rand, colors, 54, 240)
+  // Irregular horizontal bedrock strata bands.
+  for (let band = 0; band < 7; band++) {
+    const baseY = (band + 0.5) * (TILE / 7) + (rand() - 0.5) * 14
+    const phase = rand() * TAU
+    const amp = 4 + rand() * 8
+    const pts: XY[] = Array.from({ length: 17 }, (_, i): XY => {
+      const t = i / 16
+      return [t * TILE, baseY + Math.sin(t * TAU * 2 + phase) * amp + Math.cos(t * TAU * 3 - phase) * (amp * 0.45)]
+    })
+    for (const shift of [-TILE, 0, TILE]) {
+      const shifted = pts.map(([u, v]): XY => [u, v + shift])
+      line(channels, shifted, ['#26221e', 74, 248], 1.6 + rand() * 2.2, 0.58)
+      line(channels, shifted.map(([u, v]): XY => [u, v - 1.8]), [shade(colors[2], 14), 196, 224], 1.1, 0.42)
+    }
+  }
+  // Fractured angular rock faces and cross fissures.
+  for (let i = 0; i < 42; i++) {
+    const x = rand() * TILE, y = rand() * TILE
+    const length = 14 + rand() ** 1.4 * 62
+    const heading = (i % 3 === 0 ? -1.1 : i % 3 === 1 ? 0.25 : 0.92) + (rand() - 0.5) * 0.5
+    const dx = Math.cos(heading), dy = Math.sin(heading)
+    const count = 3 + Math.floor(length / 12)
+    const path = Array.from({ length: count + 1 }, (_, k): XY => {
+      const s = length * (k / count - 0.5)
+      const jitter = (rand() - 0.5) * 8
+      return [dx * s + dy * jitter, dy * s - dx * jitter]
+    })
+    tileMark(x, y, length * 0.6 + 6, (u, v) => {
+      const fracture = path.map(([px, py]): XY => [u + px, v + py])
+      line(channels, fracture, ['#231f1b', 62, 249], 1.2 + rand() * 1.6, 0.62)
+      line(channels, fracture.map(([px, py]): XY => [px + dy * 1.3, py - dx * 1.3]), [shade(colors[2], 18), 204, 220], 0.9, 0.46)
+    })
+  }
+  // Damp subterranean moss weathering near the wall base.
+  if (dampMoss) {
+    for (let i = 0; i < 95; i++) {
+      const mx = rand() * TILE
+      const my = TILE - rand() ** 1.8 * 66
+      const r = 1.6 + rand() * 4.2
+      tileX(mx - r, mx + r, ox => {
+        dot(channels, mx + ox, my, r, r * 0.62, [i % 2 ? '#3b4a33' : '#4a5738', 152, 246], 0.36 + rand() * 0.24, rand() * TAU)
+      })
+    }
+  }
+}
 
 function framedPlaster(channels: Channels, rand: Random, style: 'tavern' | 'interior' | 'tudor' | 'tudor-interior'): void {
   const masonry = style === 'tavern' || style === 'interior'
@@ -608,6 +660,20 @@ const wallStyles: Record<WallStyleKind, WallSpec> = {
     cap: timberCap,
     trimColor: '#46301f',
   },
+  'dungeon-stone': {
+    exterior: { ...spec('#4b4e54', [2.6, 2.5], 0.029, (ctx, rand) => stones(ctx, rand, dungeonAshlar)), roughness: 0.91 },
+    interior: { ...spec('#3b3d42', [2.6, 2.5], 0.029, (ctx, rand) => stones(ctx, rand, { ...dungeonAshlar, moss: 0.58 })), roughness: 0.92 },
+    cap: { ...spec('#33363b', [1.85, 0.85], 0.022, (ctx, rand) => stones(ctx, rand, {
+      colors: ['#3f4248', '#33363b', '#494c52', '#383a40'], mortar: '#1b1d21', rows: 2, columns: 3, chiseled: true, moss: 0.48,
+    })), roughness: 0.92 },
+    trimColor: '#363940',
+  },
+  'cavern-rock': {
+    exterior: { ...spec('#574e45', [2.9, 2.6], 0.038, (ctx, rand) => cavernRockWall(ctx, rand, ['#3a342f', '#4e463e', '#63594f'], true)), roughness: 0.94 },
+    interior: { ...spec('#47413c', [2.9, 2.6], 0.038, (ctx, rand) => cavernRockWall(ctx, rand, ['#2e2925', '#423c37', '#554d45'], true)), roughness: 0.94 },
+    cap: { ...spec('#3d3732', [2.4, 1.4], 0.034, (ctx, rand) => cavernRockWall(ctx, rand, ['#2b2622', '#3c3631', '#4b443d'], false)), roughness: 0.94 },
+    trimColor: '#413a34',
+  },
 }
 
 function canvasChannel(): Canvas | null {
@@ -641,6 +707,8 @@ const QUATERNIUS_WALL: Record<WallStyleKind, QuaterniusSurfaceKey> = {
   'tavern-masonry': 'brick',
   'ruins-stone': 'uneven-stone',
   'timber-cabin': 'wood-dark',
+  'dungeon-stone': 'uneven-stone',
+  'cavern-rock': 'uneven-stone',
 }
 
 export function createFantasyTextures(quaternius?: QuaterniusSurfaceStore) {
@@ -689,7 +757,7 @@ export function createFantasyTextures(quaternius?: QuaterniusSurfaceStore) {
     },
     getWallMaterials: (three: typeof Three, style: WallStyleKind) => {
       const wall = wallStyles[style]
-      if (quaternius?.isActive()) {
+      if (quaternius?.isActive() && style !== 'dungeon-stone' && style !== 'cavern-rock') {
         const key = QUATERNIUS_WALL[style]
         return {
           exterior: quaternius.get(three, key, { color: '#f5efe6' }),

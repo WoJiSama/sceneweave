@@ -25,6 +25,13 @@ const facadeStyles: Record<WallStyleKind, FacadeStyle3D> = {
     corner: { kind: 'post', color: '#5d5148', widthMm: 171, reliefMm: 33 },
     baseWeathering: { stainColor: '#605951', mossColor: '#686858', patchesPerMeter: 0.29 },
   },
+  'dungeon-stone': {
+    corner: { kind: 'quoins', color: '#474a50', widthMm: 265, reliefMm: 46 },
+    baseWeathering: { stainColor: '#2d3036', mossColor: '#43523b', patchesPerMeter: 0.68 },
+  },
+  'cavern-rock': {
+    baseWeathering: { stainColor: '#36302b', mossColor: '#465239', patchesPerMeter: 0.66 },
+  },
 }
 
 export function createModernUrbanPack(): ThemePack3D<typeof THREE, THREE.Object3D, THREE.Texture> {

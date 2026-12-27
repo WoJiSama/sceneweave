@@ -172,7 +172,7 @@ test('copies the preview PNG bytes and saves the decorated map as PNG or WebP', 
   await dialog.getByLabel('比例尺').check()
   await dialog.getByLabel('指北针').check()
   await dialog.getByRole('combobox', { name: '标注', exact: true }).selectOption('full')
-  await dialog.getByLabel('图例').check()
+  await dialog.getByLabel('图例', { exact: true }).check()
 
   await page.evaluate(() => {
     Object.defineProperty(navigator.clipboard, 'write', { configurable: true, value: async ([item]: ClipboardItem[]) => {
@@ -255,7 +255,7 @@ test('lists only visible destinations inside a crop and fits a whole street dire
       fillText.call(this, text, x, y, maxWidth)
     }
   })
-  await dialog.getByLabel('图例').check()
+  await dialog.getByLabel('图例', { exact: true }).check()
   await expect(dialog.getByRole('link', { name: '保存 PNG' })).toBeEnabled()
   const labels = await page.evaluate(() => Reflect.get(window, 'exportLegendLabels') as string[])
   expect(labels).toEqual(['图例', '余烬酒馆 · 河湾街-13'])

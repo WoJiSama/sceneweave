@@ -152,6 +152,8 @@ export function applySetWorldRelations(
     if (value === undefined && key !== 'enabled') delete merged[key]
     else if (value !== undefined) merged[key] = value
   }
+  if (patch.enabled === false && merged.spatialVersion) merged.districtCrossings = false
+  if (patch.enabled === true) delete merged.districtCrossings
   return { ...doc, relations: merged as unknown as WorldRelationsConfigV2 }
 }
 

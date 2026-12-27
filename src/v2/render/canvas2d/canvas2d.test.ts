@@ -4,8 +4,8 @@ import { createBlankWorld, createNaturalSurface, filterSceneForAudience, filterW
 import type { OpeningV2, PathV2, PointMm, PropV2, TerrainHeightfieldV2, WallV2, WorldDocumentV2 } from '@sceneweave/core'
 import { applyTerrainBrush, createEmptyHeightfield, encodeHeightfieldRle, localEnvironment, sampleHeightfieldMm } from '@sceneweave/terrain'
 import {
-  computePinchViewport, computeSelectionHandles2D, createTextureCache2D, getPlayerEntrances2D, hitTestHandle2D, extractContourSegmentsMm, findClosestWallSnap, hitTestRectWorldView2D, hitTestWorldView2D, renderWorldView2D,
-  renderWorldView2DToCanvas, SceneweaveCanvas2DEditor, screenToWorldMm, snapPointMm, worldMmToScreen,
+  computePinchViewport, computeSelectionHandles2D, createTextureCache2D, getPlayerEntrances2D, hitTestHandle2D, hitTestStackWorldView2D, extractContourSegmentsMm, findClosestWallSnap, hitTestRectWorldView2D, hitTestWorldView2D, renderWorldView2D,
+  renderWorldView2DToCanvas, samplePropLineStamps2D, SceneweaveCanvas2DEditor, screenToWorldMm, snapPointMm, worldMmToScreen,
 } from './index.js'
 import type { Canvas2DEditorOptions, CanvasOverlayDrawContextV2, Editor2DCallbacks, TerrainSculptConfig, TextureCache2D, Tool2D, Viewport2D } from './index.js'
 import { pointBounds, spatialQuery } from './spatial-index2d.js'
@@ -1026,7 +1026,7 @@ function testEditor(options: Canvas2DEditorOptions, devicePixelRatio?: number, s
   const rect = { left: 32, top: 48, ...size }
   const capture = new Set<number>()
   const canvas = Object.assign(new EventTarget(), {
-    width: rect.width, height: rect.height, style: { touchAction: '', width: '', height: '' }, ownerDocument,
+    width: rect.width, height: rect.height, style: { touchAction: '', cursor: '', width: '', height: '' }, ownerDocument,
     getContext: () => ctx, getBoundingClientRect: () => rect,
     focus: vi.fn(() => { ownerDocument.activeElement = canvas }), hasAttribute: () => true,
     setPointerCapture: (id: number) => capture.add(id), releasePointerCapture: (id: number) => capture.delete(id),
@@ -1096,44 +1096,48 @@ describe('Canvas2D elevation slices', () => {
 
   function canvasDocument() {
     const sheets: ReturnType<typeof recordingContext>[] = []
+    const canvases: { width: number; height: number }[] = []
     function createElement() {
       const records = recordingContext()
       sheets.push(records)
       const { ctx } = records
       const canvas = { ownerDocument, width: 800, height: 600, getContext: () => ctx }
+      canvases.push(canvas)
       return Object.assign(ctx, { canvas, drawImage: vi.fn(), resetTransform: () => ctx.setTransform(1, 0, 0, 1, 0, 0),
-        createPattern: vi.fn(() => ({ setTransform: vi.fn() })), createImageData: (w: number, h: number) =>
+        createPattern: vi.fn((_source?: unknown) => ({ setTransform: vi.fn() })), createImageData: (w: number, h: number) =>
           ({ data: new Uint8ClampedArray(w * h * 4) }), putImageData: vi.fn() })
     }
     const ownerDocument = { createElement: () => createElement().canvas }
-    return { main: createElement(), sheets }
+    const layerSheets = () => sheets.filter((_, i) => canvases[i].width === frame.widthPx && canvases[i].height === frame.heightPx)
+    return { main: createElement(), sheets, layerSheets }
   }
 
   it('keeps the patchy foreground open and reuses a depth-faded lower bitmap after an active-layer edit', () => {
     const doc = addSky(selectionWorld())
-    const { main, sheets } = canvasDocument()
+    const { main, sheets, layerSheets } = canvasDocument()
     const slice = sliceFor(doc, skyId, 'auto')
     const view = slice.layers.find(layer => layer.floorId === skyId)!.view
     const motion = new EnvironmentMotion2D({ performance: { now: () => 10 }, document: { hidden: false } } as unknown as Window)
     const options = { planSlice: slice, showGrid: false, surfaceTheme: 'dark' as const }
     renderWorldView2D(main, view, frame, options, undefined, motion, true)
-    expect(sheets).toHaveLength(2)
+    expect(layerSheets()).toHaveLength(2)
+    const lower = layerSheets()[1]
     expect(sheets[0].fills.some(fill => fill.color === '#4a4d40')).toBe(false)
-    expect(sheets[1].fills.some(fill => fill.color === '#4a4d40')).toBe(true)
-    expect(sheets[1].fills.some(fill => fill.composite === 'source-atop' && fill.color === '#95aebc')).toBe(true)
-    const count = sheets[1].fills.length
+    expect(lower.fills.some(fill => fill.color === '#4a4d40')).toBe(true)
+    expect(lower.fills.some(fill => fill.composite === 'source-atop' && fill.color === '#95aebc')).toBe(true)
+    const count = lower.fills.length
     renderWorldView2D(main, { ...view, notes: [] }, frame, options, undefined, motion, true)
-    expect(sheets).toHaveLength(2)
-    expect(sheets[1].fills).toHaveLength(count)
+    expect(layerSheets()).toHaveLength(2)
+    expect(lower.fills).toHaveLength(count)
     const isolated = sliceFor(doc, skyId, 'auto', 'none')
     renderWorldView2D(main, view, frame, { ...options, planSlice: isolated }, undefined, motion, true)
-    expect(sheets[1].fills).toHaveLength(count)
+    expect(lower.fills).toHaveLength(count)
     expect(sheets[0].fills.some(fill => fill.color === '#4a4d40')).toBe(false)
   })
 
   it.each(['vector', 'transparent-overlay'] as const)('uses true footprints for the same restrained outline in %s mode', backdropMode => {
     const doc = addSky(selectionWorld())
-    const { main, sheets } = canvasDocument()
+    const { main, sheets, layerSheets } = canvasDocument()
     const slice = sliceFor(doc, floorId, 12000, 'depth-fade', 'outline')
     const view = slice.layers[0].view
     renderWorldView2D(main, view, frame, { backdropMode, planSlice: slice, showGrid: false, surfaceTheme: 'light' })
@@ -1141,7 +1145,7 @@ describe('Canvas2D elevation slices', () => {
     expect(sheets[0].strokes).toEqual(expect.arrayContaining([expect.objectContaining({
       color: 'rgba(39, 62, 80, .92)', path: expect.arrayContaining([[-500, -500], [2400, 2600]]),
     })]))
-    expect(sheets[1].fills).toContainEqual(expect.objectContaining({ composite: 'destination-in', color: 'rgba(0, 0, 0, .145)' }))
+    expect(layerSheets()[1].fills).toContainEqual(expect.objectContaining({ composite: 'destination-in', color: 'rgba(0, 0, 0, .145)' }))
     expect(hitTestWorldView2D(view, { x: 1000, y: 1000 }, 0, slice)).toEqual(table)
   })
 
@@ -1167,7 +1171,9 @@ describe('Canvas2D elevation slices', () => {
       const { main, sheets } = canvasDocument()
       const slice = sliceFor(doc, floorId, height)
       renderWorldView2D(main, slice.layers[0].view, frame, { planSlice: slice, showGrid: false })
-      return { ocean: sheets[0].fills.some(fill => fill.color === '#11aabb'), clouds: main.createPattern.mock.calls.length }
+      const clouds = main.createPattern.mock.calls.filter(([tile]) =>
+        (tile as { getContext: () => { putImageData: ReturnType<typeof vi.fn> } }).getContext().putImageData.mock.calls.length > 0).length
+      return { ocean: sheets[0].fills.some(fill => fill.color === '#11aabb'), clouds }
     }
     expect(sea(2999)).toEqual({ ocean: false, clouds: 0 })
     expect(sea(6000)).toEqual({ ocean: true, clouds: 0 })
@@ -2372,7 +2378,7 @@ describe('Canvas2D selection gestures', () => {
     const event = send('contextmenu', worldMm)
     expect(event.defaultPrevented).toBe(true)
     expect(onContextMenu).toHaveBeenCalledWith({ clientX: event.clientX, clientY: event.clientY,
-      worldMm, hit: { kind: 'privacyMask', id: 'mask:0' } })
+      worldMm, hit: { kind: 'privacyMask', id: 'mask:0' }, hits: [{ kind: 'privacyMask', id: 'mask:0' }] })
     editor.dispose()
     expect(send('contextmenu', worldMm).defaultPrevented).toBe(false)
     expect(onContextMenu).toHaveBeenCalledTimes(1)
@@ -3405,7 +3411,7 @@ describe('Canvas2D floor expansion', () => {
   ])('matches the committed room when a hidden layer wall at $wallX mm shifts the boundary', ({ wallX, drawnX, width, label }) => {
     let store: WorldStore
     const onCreate: Editor2DCallbacks['onCreate'] = draft => {
-      if (draft.tool === 'room') expect(store.addRoom({ floorId, polygonMm: draft.polygonMm })).not.toBeNull()
+      if ('tool' in draft && draft.tool === 'room') expect(store.addRoom({ floorId, polygonMm: draft.polygonMm })).not.toBeNull()
     }
     const { editor, doc, labels, send } = testEditor({ onCreate, autoExpandBounds: true })
     doc.layers = [{ id: 'hidden', name: 'Hidden layer', visible: false, locked: false, order: 0 }]
@@ -4118,5 +4124,278 @@ describe('patches floor relief clipping, raster surfaceTheme, and airborne badge
     expect(desktopPx * 14 / 1000).toBeCloseTo(11, 1)
     expect(mobilePx * 3.2 / 1000).toBeLessThan(7)
     expect(mobilePx * 3.2 / 1000).toBeGreaterThanOrEqual(5.5)
+  })
+})
+
+describe('Canvas2D hit-stack, Alt+Click overlap cycling, and eyedropper', () => {
+  it('orders hitTestStackWorldView2D top-to-bottom matching hitTestWorldView2D[0] across all entity kinds', () => {
+    const doc = world()
+    const pt = { x: 4000, y: 900 }
+    doc.props.push(
+      prop('top-prop', pt, { layer: 'canopy', elevationMm: 100 }),
+      prop('mid-prop', pt, { layer: 'object', elevationMm: 0 }),
+    )
+    doc.notes = [{ id: 'note-1', floorId, positionMm: pt, kind: 'note', visibility: 'public', text: 'N' }]
+    doc.lights = [{ id: 'light-1', floorId, positionMm: pt, elevationMm: 0, color: '#fff', radiusMm: 2000, intensity: 1, visibility: 'public' }]
+    doc.paths = [{
+      id: 'stairs-1', floorId, kind: 'stairs', material: 'stone-floor',
+      centerlineMm: [{ x: 3500, y: 900 }, { x: 4500, y: 900 }], widthMm: 1000, elevationMm: 0, visibility: 'public',
+    }]
+    doc.terrainAreas = [
+      { id: 'water-1', floorId, kind: 'water', material: 'water-stream', polygonMm: rectangle(3000, 0, 5000, 2000), elevationMm: -200, priority: 1, visibility: 'public' },
+      { id: 'ground-1', floorId, kind: 'ground', material: 'ground-grass', polygonMm: rectangle(0, 0, 6000, 4000), elevationMm: 0, priority: 0, visibility: 'public' },
+    ]
+    doc.privacyMasks = [{ id: 'gm-mask', floorId, polygonMm: rectangle(3000, 0, 5000, 2000), preservePublicRooms: false }]
+
+    const gm = filterWorldForAudience(doc, 'gm')
+    const stack = hitTestStackWorldView2D(gm, pt, 0)
+    expect(stack[0]).toEqual(hitTestWorldView2D(gm, pt, 0))
+    expect(stack).toEqual([
+      { kind: 'opening', id: 'door', wallId: 'partition' },
+      { kind: 'prop', id: 'top-prop' },
+      { kind: 'prop', id: 'mid-prop' },
+      { kind: 'note', id: 'note-1' },
+      { kind: 'light', id: 'light-1' },
+      { kind: 'wall', id: 'partition' },
+      { kind: 'path', id: 'stairs-1' },
+      { kind: 'terrainArea', id: 'water-1' },
+      { kind: 'terrainArea', id: 'ground-1' },
+      { kind: 'privacyMask', id: 'gm-mask:0' },
+    ])
+
+    // Empty spot returns [] matching null from hitTestWorldView2D
+    expect(hitTestStackWorldView2D(gm, { x: -5000, y: -5000 }, 0)).toEqual([])
+    expect(hitTestWorldView2D(gm, { x: -5000, y: -5000 }, 0)).toBeNull()
+
+    // Player privacy mask blocks entities underneath
+    const player = filterWorldForAudience(doc, 'player')
+    expect(hitTestStackWorldView2D(player, pt, 0)).toEqual([hitTestWorldView2D(player, pt, 0)])
+    expect(hitTestStackWorldView2D(player, pt, 0)).toEqual([{ kind: 'privacyMask', id: 'mask:0' }])
+  })
+
+  it('cycles overlapping hits on Alt+LeftClick without starting a drag and includes hits in contextmenu', () => {
+    const onOverlapCycle = vi.fn()
+    const onBatchMove = vi.fn()
+    const onContextMenu = vi.fn()
+    const { editor, doc, send, tap } = testEditor({ onOverlapCycle, onBatchMove, onContextMenu })
+    const pt = { x: 1000, y: 1000 }
+    doc.props.push(prop('lower-table', pt, { layer: 'ground', elevationMm: 0 }))
+    editor.setView(filterWorldForAudience(doc, 'gm'))
+
+    const expected = hitTestStackWorldView2D(filterWorldForAudience(doc, 'gm'), pt, Math.min(420, 6500 / editor.getViewport().zoomPxPerM))
+    expect(expected.length).toBeGreaterThanOrEqual(2)
+
+    tap(pt, false, true)
+    expect(onOverlapCycle).toHaveBeenLastCalledWith({ hit: expected[0], index: 0, total: expected.length })
+
+    tap(pt, false, true)
+    expect(onOverlapCycle).toHaveBeenLastCalledWith({ hit: expected[1], index: 1, total: expected.length })
+    expect(onBatchMove).not.toHaveBeenCalled()
+
+    send('contextmenu', pt)
+    expect(onContextMenu).toHaveBeenCalledWith(expect.objectContaining({
+      hit: expected[0],
+      hits: expected,
+    }))
+    editor.dispose()
+  })
+
+  it('tracks last pointer world coordinate and handles eyedropper hover, pick, right-click and Escape cleanly', () => {
+    const onEyedropperHover = vi.fn()
+    const onEyedropperPick = vi.fn()
+    const onSelect = vi.fn()
+    const onContextMenu = vi.fn()
+    const { editor, canvas, doc, send, key } = testEditor(
+      { onEyedropperHover, onEyedropperPick, onSelect, onContextMenu },
+      1,
+    )
+    const pt = doc.props[0].positionMm
+
+    expect(editor.getLastPointerWorldMm()).toBeNull()
+    send('pointermove', pt)
+    expect(editor.getLastPointerWorldMm()).toEqual(pt)
+
+    editor.setEyedropperActive(true)
+    expect(canvas.style.cursor).toBe('crosshair')
+
+    send('pointermove', pt)
+    expect(onEyedropperHover).toHaveBeenLastCalledWith(expect.objectContaining({ worldMm: pt, hit: { kind: 'prop', id: 'table' } }))
+
+    send('pointerdown', pt)
+    expect(onEyedropperPick).toHaveBeenCalledWith({ worldMm: pt, hit: { kind: 'prop', id: 'table' } })
+    expect(onSelect).not.toHaveBeenCalled()
+
+    canvas.dispatchEvent(new Event('pointerleave'))
+    expect(onEyedropperHover).toHaveBeenLastCalledWith(null)
+
+    // Right click cancels eyedropper without opening context menu
+    send('contextmenu', pt)
+    expect(onContextMenu).not.toHaveBeenCalled()
+    expect(canvas.style.cursor).toBe('')
+
+    // Escape cancels eyedropper cleanly
+    editor.setEyedropperActive(true)
+    expect(canvas.style.cursor).toBe('crosshair')
+    key('Escape')
+    expect(canvas.style.cursor).toBe('')
+    editor.dispose()
+  })
+
+  it('stores and applies setOnionSkin to rendering and restores cursor on dispose', () => {
+    const { editor, canvas, doc, strokes } = testEditor({}, 1)
+    const refView = filterWorldForAudience(doc, 'gm')
+    editor.setOnionSkin({ view: refView, label: 'B1', direction: 'below' })
+    expect(strokes.some(s => s.color === 'rgba(42, 118, 134, 0.34)')).toBe(true)
+
+    editor.setEyedropperActive(true)
+    expect(canvas.style.cursor).toBe('crosshair')
+    editor.dispose()
+    expect(canvas.style.cursor).toBe('')
+  })
+})
+
+describe('Canvas2D M3-B cavern holes, carve brush, and prop-line interactions', () => {
+  it('excludes room.holesMm pillar cutouts from room floor hit testing', () => {
+    const doc = world()
+    doc.rooms = [{
+      id: 'cavern-1',
+      floorId,
+      name: 'Cavern',
+      purpose: 'cavern',
+      carveKind: 'cavern',
+      polygonMm: rectangle(0, 0, 6000, 6000),
+      holesMm: [rectangle(2000, 2000, 4000, 4000)],
+      elevationMm: 0,
+      floorMaterial: 'dirt-floor',
+      visibility: 'public',
+    }]
+    doc.walls = []
+    doc.props = []
+    const view = filterWorldForAudience(doc, 'gm')
+
+    expect(hitTestWorldView2D(view, { x: 1000, y: 1000 }, 0)).toEqual({ kind: 'room', id: 'cavern-1' })
+    expect(hitTestWorldView2D(view, { x: 3000, y: 3000 }, 0)).toBeNull()
+    expect(hitTestStackWorldView2D(view, { x: 1000, y: 1000 }, 0)).toEqual([{ kind: 'room', id: 'cavern-1' }])
+    expect(hitTestStackWorldView2D(view, { x: 3000, y: 3000 }, 0)).toEqual([])
+  })
+
+  it('samples evenly spaced tangent-aligned ghost stamps along a prop-line polyline', () => {
+    const stamp = {
+      category: 'wooden-fence' as const,
+      sizeMm: { width: 800, depth: 180, height: 1000 },
+      positionMm: { x: 0, y: 0 },
+      rotationDeg: 0,
+    }
+    const stamps = samplePropLineStamps2D(
+      [{ x: 0, y: 0 }, { x: 2000, y: 0 }, { x: 2000, y: 2000 }],
+      { spacingMm: 1000, stamp },
+    )
+    expect(stamps.length).toBeGreaterThanOrEqual(4)
+    expect(stamps[0].positionMm).toEqual({ x: 0, y: 0 })
+    expect(stamps[0].rotationDeg).toBeCloseTo(0)
+    const vertical = stamps.find(s => s.positionMm.y > 500)
+    expect(vertical?.rotationDeg).toBeCloseTo(90)
+  })
+
+  it('emits room-carve drafts for brush, Alt-erase flip, rect erase, polygon add, and preserves plain room', () => {
+    const onCreate = vi.fn()
+    const { editor, send, key } = testEditor({ onCreate }, 1)
+
+    // 1. Plain room (no roomCarve) keeps backward-compatible { tool: 'room', polygonMm }
+    editor.setTool('room', { shapeMode: 'rect', snapMm: 0 })
+    send('pointerdown', { x: 100, y: 4500 })
+    send('pointermove', { x: 1600, y: 5500 })
+    send('pointerup', { x: 1600, y: 5500 })
+    expect(onCreate).toHaveBeenLastCalledWith(expect.objectContaining({ tool: 'room', polygonMm: expect.any(Array) }))
+
+    // 2. Room carve brush add
+    editor.setTool('room', {
+      shapeMode: 'brush',
+      roomCarve: { carveKind: 'cavern', operation: 'add', brushWidthMm: 1200 },
+    })
+    send('pointerdown', { x: 1000, y: 1000 })
+    send('pointermove', { x: 2400, y: 1000 })
+    send('pointerup', { x: 2400, y: 1000 })
+    expect(onCreate).toHaveBeenLastCalledWith({
+      kind: 'room-carve',
+      operation: 'add',
+      mode: 'brush',
+      polygonMm: expect.any(Array),
+    })
+
+    // 3. Holding Alt during brush drag temporarily flips add -> erase
+    send('pointerdown', { x: 1000, y: 1500 })
+    key('Alt')
+    send('pointermove', { x: 2200, y: 1500 }, false, 1, true)
+    send('pointerup', { x: 2200, y: 1500 }, false, 1, true)
+    expect(onCreate).toHaveBeenLastCalledWith({
+      kind: 'room-carve',
+      operation: 'erase',
+      mode: 'brush',
+      polygonMm: expect.any(Array),
+    })
+
+    // 4. Rect erase mode
+    editor.setTool('room', {
+      shapeMode: 'rect',
+      snapMm: 0,
+      roomCarve: { carveKind: 'dungeon', operation: 'erase', brushWidthMm: 1200 },
+    })
+    send('pointerdown', { x: 500, y: 500 })
+    send('pointermove', { x: 1500, y: 1500 })
+    send('pointerup', { x: 1500, y: 1500 })
+    expect(onCreate).toHaveBeenLastCalledWith({
+      kind: 'room-carve',
+      operation: 'erase',
+      mode: 'rect',
+      polygonMm: expect.any(Array),
+    })
+
+    // 5. Polygon explicit merge add mode
+    editor.setTool('room', {
+      shapeMode: 'polygon',
+      snapMm: 0,
+      roomCarve: { carveKind: 'cavern', operation: 'add', brushWidthMm: 1200, mergeExplicit: true },
+    })
+    for (const pt of [{ x: 0, y: 0 }, { x: 1800, y: 0 }, { x: 1800, y: 1400 }]) {
+      send('pointerdown', pt)
+      send('pointerup', pt)
+      send('click', pt)
+    }
+    expect(editor.finishDraft()).toBe(true)
+    expect(onCreate).toHaveBeenLastCalledWith({
+      kind: 'room-carve',
+      operation: 'add',
+      mode: 'polygon',
+      polygonMm: [{ x: 0, y: 0 }, { x: 1800, y: 0 }, { x: 1800, y: 1400 }],
+    })
+    editor.dispose()
+  })
+
+  it('emits prop-line drafts when dragging with the prop-line tool', () => {
+    const onCreate = vi.fn()
+    const { editor, send } = testEditor({ onCreate })
+    editor.setTool('prop-line', {
+      propLine: {
+        spacingMm: 800,
+        stamp: {
+          category: 'wooden-fence',
+          sizeMm: { width: 700, depth: 160, height: 1000 },
+          positionMm: { x: 0, y: 0 },
+          rotationDeg: 0,
+        },
+      },
+    })
+    send('pointerdown', { x: 500, y: 500 })
+    send('pointermove', { x: 1800, y: 500 })
+    send('pointermove', { x: 2600, y: 1200 })
+    send('pointerup', { x: 2600, y: 1200 })
+    expect(onCreate).toHaveBeenLastCalledWith({
+      kind: 'prop-line',
+      pointsMm: expect.arrayContaining([expect.objectContaining({ x: expect.any(Number), y: expect.any(Number) })]),
+    })
+    const last = onCreate.mock.calls.at(-1)?.[0]
+    expect(last.pointsMm.length).toBeGreaterThanOrEqual(2)
+    editor.dispose()
   })
 })

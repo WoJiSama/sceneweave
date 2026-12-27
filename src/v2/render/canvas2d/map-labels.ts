@@ -1,8 +1,46 @@
-import { collectMapLabels, type BoundsMm, type MapLabelEntry, type MapLabelMode, type WorldViewV2 } from '@sceneweave/core'
+import {
+  collectMapLabels,
+  resolveCartographyStyleId,
+  type BoundsMm,
+  type CartographyStyleId,
+  type MapLabelEntry,
+  type MapLabelMode,
+  type WorldViewV2,
+} from '@sceneweave/core'
+import { drawCurvedMapText2D } from './curved-lettering.js'
 
 interface Rect { x: number; y: number; w: number; h: number }
 const priority = (label: MapLabelEntry) => label.landmark ? 4 : label.kind === 'path' ? 3 : label.name ? 2 : 1
 const intersects = (a: Rect, b: Rect) => Math.abs(a.x - b.x) * 2 < a.w + b.w + 6 && Math.abs(a.y - b.y) * 2 < a.h + b.h + 5
+
+function pillPalette(
+  styleId: CartographyStyleId,
+  kind: MapLabelEntry['kind'],
+  paper: boolean,
+): { ink: string; background: string; edge: string } {
+  if (styleId === 'line-art') {
+    return paper
+      ? { ink: '#22201d', background: '#ffffff', edge: '#46423c' }
+      : { ink: '#ffffff', background: '#262421', edge: '#1e1c1a' }
+  }
+  if (styleId === 'cartoon-storybook') {
+    if (paper) return { ink: '#352534', background: '#fff6de', edge: '#7a5262' }
+    if (kind === 'terrain') return { ink: '#fffaf0', background: '#2d708a', edge: '#f5dc9f' }
+    if (kind === 'room') return { ink: '#fffaf0', background: '#8a3a48', edge: '#fde3aa' }
+    return { ink: '#fffaf0', background: '#285c56', edge: '#f7e0a6' }
+  }
+  if (styleId === 'pen-parchment') {
+    if (paper) return { ink: '#2f2317', background: '#f5ead0', edge: '#6d4e31' }
+    if (kind === 'terrain') return { ink: '#fcf5e3', background: '#2c5b68', edge: '#e8d09f' }
+    if (kind === 'room') return { ink: '#fcf5e3', background: '#683622', edge: '#edd4a2' }
+    return { ink: '#fcf5e3', background: '#26433e', edge: '#e8cfa0' }
+  }
+  // medieval-illustrated
+  if (paper) return { ink: '#302517', background: '#f9efd4', edge: '#765032' }
+  if (kind === 'terrain') return { ink: '#fffae9', background: '#22596c', edge: '#ffe5af' }
+  if (kind === 'room') return { ink: '#fffae9', background: '#74341e', edge: '#ffe5af' }
+  return { ink: '#fffae9', background: '#193e3c', edge: '#ffe5af' }
+}
 
 /** Work in screen pixels inside the existing board clip. The map is already audience-filtered. */
 export function drawMapLabels(ctx: CanvasRenderingContext2D, view: WorldViewV2, bounds: BoundsMm, pixel: number,
@@ -10,6 +48,7 @@ export function drawMapLabels(ctx: CanvasRenderingContext2D, view: WorldViewV2, 
   if (mode === 'none') return
   const labels = collectMapLabels(view, bounds)
   if (!labels.length) return
+  const styleId = resolveCartographyStyleId(view.packId, view.environment.artStyle2D)
   const unit = pixel * scale
   const placed: Rect[] = []
   const visibleStreets = new Set<string>()
@@ -19,15 +58,42 @@ export function drawMapLabels(ctx: CanvasRenderingContext2D, view: WorldViewV2, 
       w: Math.max(14, prop.sizeMm.width * (prop.scale ?? 1) / unit), h: Math.max(14, prop.sizeMm.depth * (prop.scale ?? 1) / unit) })
   }
   for (const note of view.notes) placed.push({ x: note.positionMm.x / unit, y: note.positionMm.y / unit, w: 58, h: 22 })
+
+  const sorted = [...labels].sort((a, b) => priority(b) - priority(a))
+  const remaining: MapLabelEntry[] = []
+
+  // First pass: render named roads and rivers as smooth curved cartographic lettering in world-mm space.
+  for (const label of sorted) {
+    if (label.name && label.curveMm && label.curveMm.length >= 2) {
+      const ok = drawCurvedMapText2D(ctx, label.name, label.curveMm, {
+        styleId,
+        labelStyle: label.isWater ? 'river' : 'road',
+        isWater: label.isWater,
+        pixel: unit,
+      })
+      if (ok) {
+        visibleStreets.add(label.id)
+        const approxW = Math.min(200, Math.max(36, Array.from(label.name).length * 11))
+        placed.push({ x: label.positionMm.x / unit, y: label.positionMm.y / unit, w: approxW, h: 18 })
+        continue
+      }
+    }
+    remaining.push(label)
+  }
+
+  if (!remaining.length) return
+
   ctx.save()
   ctx.scale(unit, unit)
   ctx.textAlign = 'center'
   ctx.textBaseline = 'middle'
-  const font = (size: number) => { ctx.font = '600 ' + size + 'px system-ui, "Microsoft YaHei", sans-serif' }
+  const font = (size: number) => {
+    ctx.font = '600 ' + size + 'px ' + (styleId === 'line-art' ? 'system-ui, "Microsoft YaHei", sans-serif' : 'Georgia, "Songti SC", "Microsoft YaHei", serif')
+  }
   const fits = (rect: Rect) => (rect.x - rect.w / 2) * unit >= bounds.x && (rect.y - rect.h / 2) * unit >= bounds.y
     && (rect.x + rect.w / 2) * unit <= bounds.x + bounds.width && (rect.y + rect.h / 2) * unit <= bounds.y + bounds.height
     && !placed.some(box => intersects(rect, box))
-  for (const label of labels.sort((a, b) => priority(b) - priority(a))) {
+  for (const label of remaining) {
     const room = label.kind === 'room'
     const span = label.spanMm / unit
     if (room && !full && !label.landmark && span < (label.name ? 19 : 31)) continue
@@ -63,9 +129,7 @@ export function drawMapLabels(ctx: CanvasRenderingContext2D, view: WorldViewV2, 
       placed.push(box)
       const { x, y } = box
       const paper = addressOnly || (room && !label.landmark)
-      const ink = paper ? '#302517' : '#fffae9'
-      const background = paper ? '#fff4d9' : label.kind === 'terrain' ? '#22596c' : room ? '#74341e' : '#193e3c'
-      const edge = paper ? '#765032' : '#ffe5af'
+      const { ink, background, edge } = pillPalette(styleId, label.kind, paper)
       ctx.beginPath()
       ctx.roundRect(x - w / 2, y - h / 2, w, h, room ? (chip ? 7 : 4) : 12)
       ctx.fillStyle = background

@@ -52,7 +52,7 @@ describe('pack-asset-metadata base dictionaries', () => {
   it('defines all built-in procedural door and window presets with Chinese metadata and dimensions', () => {
     const doorIds = BUILTIN_OPENING_PRESETS.filter(p => p.kind === 'door').map(p => p.id)
     const windowIds = BUILTIN_OPENING_PRESETS.filter(p => p.kind === 'window').map(p => p.id)
-    expect(doorIds).toEqual(['single', 'double', 'archway', 'gate', 'iron-bars', 'sliding', 'glass'])
+    expect(doorIds).toEqual(['single', 'double', 'archway', 'cavern-mouth', 'gate', 'iron-bars', 'sliding', 'glass'])
     expect(windowIds).toEqual(['mullion', 'arched', 'shuttered', 'barred', 'modern'])
 
     for (const preset of BUILTIN_OPENING_PRESETS) {

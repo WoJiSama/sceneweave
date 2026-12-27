@@ -81,6 +81,14 @@ export function inferNewMembers(before: WorldDocumentV2, doc: WorldDocumentV2, s
     const island = islandOwner(doc, item.floorId, points, closed, publicOnly)
     return island ? { ...item, spaceId: island.id } : item
   }
+  // Public district surfaces and their roads must not be captured by a private cave.
+  const managed = new Set<Id>()
+  for (const d of doc.districts ?? []) {
+    managed.add(d.areaId)
+    for (const m of d.members) {
+      if (!m.pinned && (m.kind === 'terrain' || m.kind === 'path') && m.entityId) managed.add(m.entityId)
+    }
+  }
   function additions<T extends Site>(old: T[], items: T[], create: (item: T) => T) {
     if (old === items || !items.length) return items
     const known = new Set(old.map(item => item.id))
@@ -92,10 +100,11 @@ export function inferNewMembers(before: WorldDocumentV2, doc: WorldDocumentV2, s
     lights: additions(before.lights, doc.lights, light => assign(light, [light.positionMm], false)),
     notes: additions(before.notes, doc.notes, note => assign(note, [note.positionMm], false)),
     privacyMasks: additions(before.privacyMasks, doc.privacyMasks, mask => assign(mask, mask.polygonMm, true)),
-    paths: additions(before.paths, doc.paths, path => assign(path, path.centerlineMm, false)),
+    paths: additions(before.paths, doc.paths, path => assign(path, path.centerlineMm, false,
+      path.visibility === 'public' && managed.has(path.id))),
     // A new district patch can itself host surface scenery. Keep that ownership path public too.
     terrainAreas: additions(before.terrainAreas, doc.terrainAreas, area => assign(area, area.polygonMm, true,
-      area.visibility === 'public' && doc.districts?.some(d => d.areaId === area.id))),
+      area.visibility === 'public' && managed.has(area.id))),
     walls: additions(before.walls, doc.walls, wall => wall.roomIds.length ? wall : assign(wall, [wall.startMm, wall.endMm], false)),
   }
 }

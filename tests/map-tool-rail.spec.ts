@@ -155,7 +155,7 @@ test('swaps conflicting keys, rotates in reverse, and downloads full backups onl
   const dialog = page.getByRole('dialog', { name: '快捷键与操作指南' })
   const forward = dialog.getByLabel('前进', { exact: true })
   const rotate = dialog.getByLabel('旋转', { exact: true })
-  await expect(dialog.getByRole('combobox')).toHaveCount(10)
+  await expect(dialog.getByRole('combobox')).toHaveCount(12)
   await forward.selectOption('r')
   await expect(rotate).toHaveValue('w')
   await expect(dialog.getByRole('status')).toContainText('已交换')

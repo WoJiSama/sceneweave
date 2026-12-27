@@ -40,12 +40,17 @@ const id = z.string().min(1)
 const mm = z.number().int()
 const pointMm = z.object({ x: mm, y: mm })
 const signText = z.string().trim().min(1).max(48).regex(/^[^\r\n\t]+$/u)
-const mapLabel = z.strictObject({ name: signText, landmark: z.boolean().optional(), offsetMm: pointMm.optional() }).optional()
+const mapLabel = z.strictObject({
+  name: signText,
+  landmark: z.boolean().optional(),
+  offsetMm: pointMm.optional(),
+  curveAlongHost: z.boolean().optional(),
+}).optional()
 const streetAddress = z.strictObject({ streetId: id, number: signText.max(12) }).optional()
 const ringMm = z.array(pointMm).min(3)
 const visibility = z.enum(['public', 'gm'])
 const extras = z.record(z.string(), z.json()).optional()
-const wallStyle = z.enum(['tavern-masonry', 'timber-cabin', 'ruins-stone', 'plaster-timber'])
+const wallStyle = z.enum(['tavern-masonry', 'timber-cabin', 'ruins-stone', 'plaster-timber', 'dungeon-stone', 'cavern-rock'])
 const material = z.enum([
   'wood-floor', 'stone-floor', 'basalt-floor', 'dirt-floor', 'ground-grass', 'ground-moss',
   'ground-loam', 'ground-gravel', 'ground-rock', 'water-stream', 'path-gravel', 'path-cobble', 'bridge-timber',
@@ -198,6 +203,7 @@ const floorSchema = z.object({
   floatingShell: floatingShellSchema.optional(),
   implicitWaterLevel: z.enum(['inset', 'bed']).optional(),
   nature: naturalSurfaceSchema.optional(), environmentPaint: environmentPaintSchema.optional(),
+  subterraneanBackdrop: z.boolean().optional(),
 })
 
 export const packIdSchema = z.string().regex(packIdPattern)
@@ -343,6 +349,7 @@ export const roomFusionModeSchema = z.enum(['open-merge', 'party-door', 'exterio
 export const worldRelationsConfigSchema = z.strictObject({
   enabled: z.boolean(),
   spatialVersion: z.union([z.literal(1), z.literal(2)]).optional(),
+  districtCrossings: z.literal(false).optional(),
   autoBridge: z.boolean().optional(),
   autoArchway: z.boolean().optional(),
   autoRoadDoor: z.boolean().optional(),
@@ -399,6 +406,8 @@ const pinnedRelationKeysSchema = z.array(z.string().min(1).max(160)).max(128)
 const roomSchema = z.object({
   mapLabel, address: streetAddress,
   ...layerable, packId: id.optional(), buildingId: id.optional(), name: z.string(), purpose: z.string(), polygonMm: ringMm,
+  holesMm: z.array(ringMm).max(32).optional(),
+  carveKind: z.enum(['room', 'dungeon', 'cavern']).optional(),
   footprintKind: z.enum(['polygon', 'circle']).optional(),
   tower: roundTowerSpecSchema.optional(),
   storeySection: storeySectionSchema.optional(),
@@ -519,13 +528,16 @@ const terrainSchema = z.object({
   ...layerable, packId: id.optional(), kind: z.enum(['ground', 'water']), polygonMm: ringMm, elevationMm: mm,
   priority: mm, material, textureAssetId: id.optional(), surfaceAssetRef: surfaceAssetRefSchema.nullish(),
   visibility, fluid: fluidSettingsSchema.optional(), fluidContact: fluidContactBank.optional(),
+  furrowAngleDeg: z.number().finite().optional(), autoCrossings: z.boolean().optional(),
   autoWaterMerge: z.boolean().optional(),
   bakedWaterGroup: id.optional(),
 }).superRefine((area, ctx) => {
   if (area.kind === 'ground') {
+    if (area.autoCrossings !== undefined) ctx.addIssue({ code: 'custom', path: ['autoCrossings'], message: 'Crossings require water' })
     if (area.fluid) ctx.addIssue({ code: 'custom', path: ['fluid'], message: 'Fluid settings require a liquid area' })
     return
   }
+  if (area.furrowAngleDeg !== undefined) ctx.addIssue({ code: 'custom', path: ['furrowAngleDeg'], message: 'Furrows require a ground area' })
   if (area.groundSupport) ctx.addIssue({ code: 'custom', path: ['groundSupport'], message: '水面不能独立生成岩底' })
   if (area.fluidContact) ctx.addIssue({ code: 'custom', path: ['fluidContact'], message: 'Contact material requires a solid surface' })
   if (area.polygonMm.length > MAX_FLUID_POLYGON_POINTS || !isSimpleRingMm(cleanPointsMm(area.polygonMm, true), 1)) {
@@ -611,9 +623,33 @@ const maskSchema = z.object({
   bottomElevationMm: spatialElevation.optional(), topElevationMm: spatialElevation.optional(),
 }).refine(mask => mask.bottomElevationMm === undefined ? mask.topElevationMm === undefined
   : mask.topElevationMm !== undefined && mask.topElevationMm > mask.bottomElevationMm, '遮罩需同时设置底部和顶部，顶部必须高于底部')
+const notePinToneSchema = z.enum(['crimson', 'amber', 'cobalt', 'emerald', 'slate'])
+const mapLetteringStyleSchema = z.enum(['region', 'river', 'road', 'landmark', 'banner'])
+const decalKindSchema = z.enum([
+  'bloodstain', 'scorch', 'floor-crack', 'arcane-circle', 'woven-rug',
+  'footprints', 'wagon-ruts', 'rubble', 'oil-puddle', 'chalk-sigil',
+])
 const noteSchema = z.object({
   ...layerable, positionMm: pointMm, title: z.string().optional(), text: z.string(),
   kind: z.enum(['note', 'clue', 'label']), visibility,
+  pinNumber: mm.min(1).max(99).optional(),
+  pinTone: notePinToneSchema.optional(),
+  curvePointsMm: z.array(pointMm).min(2).max(64).optional(),
+  labelStyle: mapLetteringStyleSchema.optional(),
+  fontScale: z.number().finite().min(0.5).max(3).optional(),
+})
+const decalSchema = z.object({
+  ...layerable,
+  kind: decalKindSchema,
+  positionMm: pointMm,
+  widthMm: mm.min(200).max(20_000),
+  depthMm: mm.min(200).max(20_000),
+  rotationDeg: z.number().finite(),
+  opacity: z.number().finite().min(0.15).max(1),
+  tint: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional(),
+  seed: mm,
+  visibility,
+  label: z.string().max(80).optional(),
 })
 const assetSchema = z.object({
   id, mimeType: z.enum(['image/png', 'image/jpeg', 'image/webp', 'model/gltf-binary']),
@@ -654,11 +690,12 @@ const districtSchema = z.strictObject({
     z.strictObject({ kind: z.literal('outline'), polygonMm: ringMm.max(2048).refine(p => isSimpleRingMm(p, 0)),
       visibility: visibility.optional(), layerId: id.optional(), elevationMm: mm.optional(), spaceId: id.optional() }),
   ]).optional(),
-  areaId: id, floorId: id, anchorMm: pointMm, kind: z.enum(['meadow', 'forest', 'village']),
+  areaId: id, floorId: id, anchorMm: pointMm, kind: z.enum(['meadow', 'forest', 'village', 'water', 'farmland', 'plateau']),
+  waterForm: z.enum(['auto', 'river', 'lake']).optional(), plateauHeightMm: mm.min(600).max(12000).optional(),
   seed: mm, density: mm.min(0).max(100), roadId: id.optional(), roadAnchorMm: pointMm.optional(), side: z.enum(['left', 'right', 'both']),
   pattern: streetPatternSchema.optional(), generationPacks: districtGenerationPacksSchema.optional(),
   members: z.array(z.strictObject({
-    kind: z.enum(['prop', 'room', 'yard']), slot: z.string().min(1).max(160), entityId: id.optional(),
+    kind: z.enum(['prop', 'room', 'yard', 'terrain', 'escarpment', 'path']), slot: z.string().min(1).max(160), entityId: id.optional(),
     clearedId: id.optional(), pinned: z.boolean().optional(), clearedAnchorMm: pointMm.optional(),
     seamHeld: z.boolean().optional(), seamEdgeMm: z.tuple([pointMm, pointMm]).optional(), originKey: id.optional(),
   })).max(50_000),
@@ -677,7 +714,9 @@ const worldFields = z.object({
   environment: environmentSchema, floors: z.array(floorSchema).min(1), buildings: z.array(buildingSchema),
   rooms: z.array(roomSchema), walls: z.array(wallSchema), terrainAreas: z.array(terrainSchema),
   paths: z.array(pathSchema), props: z.array(propSchema), lights: z.array(lightSchema),
-  privacyMasks: z.array(maskSchema), notes: z.array(noteSchema), assets: z.record(id, assetSchema), extras,
+  privacyMasks: z.array(maskSchema), notes: z.array(noteSchema),
+  decals: z.array(decalSchema).max(4096).optional(),
+  assets: z.record(id, assetSchema), extras,
   extensions: z.record(z.string(), z.unknown()).optional(),
 })
 
@@ -741,6 +780,8 @@ function checkWorldRelations(doc: WorldDocumentV2, ctx: z.RefinementCtx) {
     const roads = new Map(doc.paths.filter(a => a.kind === 'road').map(a => [a.id, a]))
     const rooms = new Map(doc.rooms.map(r => [r.id, r]))
     const props = new Map(doc.props.filter(p => !p.token).map(p => [p.id, p]))
+    const memberEntities = { prop: props, room: rooms, yard: grounds, path: new Map(doc.paths.map(p => [p.id, p])),
+      terrain: new Map(doc.terrainAreas.map(a => [a.id, a])), escarpment: new Map(doc.escarpments?.map(c => [c.id, c])) }
     const owners = new Set<string>(), assigned = new Set<string>()
     const groundIds = new Set(doc.districts.map(d => d.areaId))
     const districtIds = new Set<string>()
@@ -754,6 +795,8 @@ function checkWorldRelations(doc: WorldDocumentV2, ctx: z.RefinementCtx) {
       if (owners.has(district.areaId) || districtIds.has(district.id ?? district.areaId) ||
         (district.id !== undefined && district.id !== district.areaId && groundIds.has(district.id)) ||
         (district.forestRole && district.kind !== 'forest') ||
+        (district.waterForm !== undefined && district.kind !== 'water') ||
+        (district.plateauHeightMm !== undefined && district.kind !== 'plateau') ||
         (!outline && !area) || (area && area.floorId !== district.floorId) ||
         (domain?.kind === 'ground' && domain.areaId !== district.areaId) ||
         (outline && domain.layerId && !doc.layers?.some(l => l.id === domain.layerId)) ||
@@ -773,25 +816,28 @@ function checkWorldRelations(doc: WorldDocumentV2, ctx: z.RefinementCtx) {
         const prop = entityId ? props.get(entityId) : undefined
         const sampleSlot = /^street:([a-zA-Z0-9_-]{1,64}):(house|yard|prop|lamp):(0|[1-9]\d{0,2}):(0|-?[1-9]\d{0,14})$/.exec(slot)
         const sample = district.pattern
-        const validSlot = sampleSlot ? (pinned || !entityId || (sample && sample.id === sampleSlot[1] &&
+        const ecologySlot = /^eco:(water|farmland|plateau|village):[a-z0-9-]+:\d+$/.test(slot)
+        const validSlot = ecologySlot ? ['prop', 'terrain', 'escarpment', 'path'].includes(kind) : sampleSlot ? (pinned || !entityId || (sample && sample.id === sampleSlot[1] &&
           (sampleSlot[2] === 'lamp' ? sampleSlot[3] === '0' && sample.lampSpacingMm > 0 && prop?.volumeKind === 'lamp'
             : sampleSlot[2] === 'prop' ? Number(sampleSlot[3]) < sample.scenery.length && !prop?.roomId
             : Number(sampleSlot[3]) < sample.houses.length))) &&
           (kind === 'room' ? sampleSlot[2] === 'house' : kind === 'yard' ? sampleSlot[2] === 'yard' :
-            sampleSlot[2] === 'prop' || sampleSlot[2] === 'lamp')
-          : kind === 'yard' ? false : kind === 'room' ? /^home:(left|right):-?\d+$/.test(slot)
-          : slot.startsWith('manual:') ? pinned && entityId && slot === 'manual:' + entityId
-          : /^(tree|plant):-?\d+:-?\d+$/.test(slot)
+            kind === 'prop' && (sampleSlot[2] === 'prop' || sampleSlot[2] === 'lamp'))
+          : kind === 'room' ? /^home:(left|right):-?\d+$/.test(slot)
+          : kind === 'prop' && (slot.startsWith('manual:') ? pinned && entityId && slot === 'manual:' + entityId
+            : /^(tree|plant):-?\d+:-?\d+$/.test(slot))
         const unedited = !pinned && entityId && !sampleSlot
-        if (!validSlot || (pinned && !entityId) || (entityId && clearedId) || slots.has(key) ||
+        const autoRoad = /^eco:village:road:\d+$/.test(slot)
+        if (!validSlot || (autoRoad && (kind !== 'path' || (unedited && memberEntities.path.get(entityId)?.kind !== 'road'))) ||
+          (pinned && !entityId) || (entityId && clearedId) || slots.has(key) ||
           (clearedAnchorMm && entityId) || (!!seamHeld !== !!seamEdgeMm) ||
-          (seamHeld && (!entityId || pinned || kind !== 'prop' || !/^(tree|plant):/.test(slot) ||
+          (seamHeld && (!entityId || pinned || kind !== 'prop' || (!ecologySlot && !/^(tree|plant):/.test(slot)) ||
             (seamEdgeMm![0].x === seamEdgeMm![1].x && seamEdgeMm![0].y === seamEdgeMm![1].y))) ||
           (unedited && kind === 'room' && rooms.get(entityId)?.purpose !== 'district-exterior') ||
-          (unedited && kind === 'prop' && (!prop || prop.roomId ||
-            (!prop.publicBackdrop && !['pine-tree', 'broadleaf-tree', 'fern', 'grass-tuft', 'flower-patch'].includes(prop.category)))) ||
+          (unedited && kind === 'prop' && (!prop || prop.roomId || (ecologySlot && slot.split(':')[2] !== prop.category) ||
+            (!ecologySlot && !prop.publicBackdrop && !['pine-tree', 'broadleaf-tree', 'fern', 'grass-tuft', 'flower-patch'].includes(prop.category)))) ||
           (entityId && (assigned.has(entityId) || groundIds.has(entityId) ||
-          (kind === 'prop' ? props : kind === 'yard' ? grounds : rooms).get(entityId)?.floorId !== district.floorId))) {
+          memberEntities[kind].get(entityId)?.floorId !== district.floorId))) {
           ctx.addIssue({ code: 'custom', path: ['districts', i, 'members'], message: 'Invalid district member' })
           break
         }
@@ -930,7 +976,7 @@ export function parseSafeJsonText(text: string): unknown {
 
 const openingTerrain = { floors: true, terrainAreas: true, escarpments: true } as const
 const openingStructures = { buildings: true, rooms: true, walls: true } as const
-const openingContents = { paths: true, props: true, notes: true, lights: true } as const
+const openingContents = { paths: true, props: true, notes: true, decals: true, lights: true } as const
 const openingSchemas = {
   terrain: worldFields.pick(openingTerrain),
   structures: worldFields.pick(openingStructures),

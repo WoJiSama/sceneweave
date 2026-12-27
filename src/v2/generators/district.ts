@@ -5,6 +5,7 @@ import {
   type BoundsMm, type DistrictEdit, type DistrictMemberV2, type DistrictV2, type Id, type PathV2, type PointMm,
   type PropV2, type TerrainAreaV2, type WorldDocumentV2,
 } from '@sceneweave/core'
+import { growEcologicalDistrict, isEcologicalDistrict } from './district-ecology.js'
 import { collectFillBlockers, FillClearance, propFootprint } from './prop-fill-clearance.js'
 import { createSeededRng } from './rng.js'
 import { roadPointAt, stableHash, roundPoint } from './street-layout.js'
@@ -440,6 +441,13 @@ function plan(
   if (!Number.isSafeInteger(edit.seed) || !Number.isInteger(edit.density) || edit.density < 0 || edit.density > 100) {
     throw new Error('请检查种子和密度。')
   }
+  if (edit.waterForm !== undefined && !['auto', 'river', 'lake'].includes(edit.waterForm)) {
+    throw new Error('请选择自动、河流或湖泊。')
+  }
+  if (edit.plateauHeightMm !== undefined && (!Number.isInteger(edit.plateauHeightMm)
+    || edit.plateauHeightMm < 600 || edit.plateauHeightMm > 12000)) {
+    throw new Error('高台高度必须是 600 到 12000 毫米之间的整数。')
+  }
   const fits = boundary(area.polygonMm)
   const bounds = districtBounds(area.polygonMm)
   const allocate = createWorldIdAllocator(before, reserved)
@@ -453,12 +461,17 @@ function plan(
     domain: outline ? { ...outline, polygonMm: area.polygonMm } : { kind: 'ground', areaId: area.id },
     floorId, areaId: area.id, anchorMm: prior?.anchorMm ?? { x: bounds.x, y: bounds.y },
     seed: edit.seed, density: edit.density, kind: edit.kind, side: edit.side, members: [],
+    ...(edit.kind === 'water' && { waterForm: edit.waterForm ?? prior?.waterForm ?? 'auto' }),
+    ...(edit.kind === 'plateau' && { plateauHeightMm: edit.plateauHeightMm ?? prior?.plateauHeightMm ?? 2200 }),
     ...(prior?.generationPacks ? { generationPacks: prior.generationPacks } : {}),
   }
   const buildingsPackId = resolveDistrictGenerationPack(district, 'buildings', doc.packId)
   const propsPackId = resolveDistrictGenerationPack(district, 'props', doc.packId)
   const surfacesPackId = resolveDistrictGenerationPack(district, 'surfaces', doc.packId)
   if (edit.regrow && prior) {
+    if (isEcologicalDistrict(prior.kind)) {
+      return { doc: before, stats: { mode: 'full' as const, evaluatedCells: 0, totalCells: 0, reusedProps: 0 } }
+    }
     const repair = { ...prior, members: prior.members.slice() }
     const solid = prior.kind === 'forest' && districtForestRole(prior, new Map(before.props.map(p => [p.id, p]))) === 'solid'
     const growth = growPlants(before, repair, area, bounds, fits, new Map(), allocate,
@@ -473,7 +486,8 @@ function plan(
       district.pattern = pattern
       doc = { ...doc, assets }
     }
-    const path = before.paths.find(p => p.id === edit.roadId)
+    const roadId = edit.roadId ?? (prior?.kind === 'village' ? prior.roadId : undefined)
+    const path = before.paths.find(p => p.id === roadId)
     if (edit.roadId && (!path || path.kind !== 'road' || path.floorId !== floorId || isLayerLocked(doc, path.layerId)
       || (area.visibility === 'public' && path.visibility === 'gm'))) throw new Error('请选择同层可用的道路。')
     road = path ? edit.extendRoad ? extendStreet(path, districtBounds(source.polygonMm), bounds, area, streetSource(doc, area)) : path
@@ -482,11 +496,17 @@ function plan(
       road.widthMm = district.pattern.roadWidthMm
       road.material = district.pattern.roadMaterial
     }
+    if (!path) {
+      const used = new Set(prior?.members.map(m => m.slot))
+      let index = 0
+      while (used.has('eco:village:road:' + index)) index++
+      district.members.push({ kind: 'path', slot: 'eco:village:road:' + index, entityId: road.id })
+    }
     district.roadId = road.id
     district.roadAnchorMm = prior?.roadId === road.id ? prior.roadAnchorMm ?? road.centerlineMm[0] : road.centerlineMm[0]
     if (district.pattern && path && edit.sourceStreet?.roadId === path.id) {
       district.roadAnchorMm = edit.sourceStreet.anchorMm
-      district.members = adoptStreet(doc, district, district.pattern, edit.sourceStreet)
+      district.members.push(...adoptStreet(doc, district, district.pattern, edit.sourceStreet))
     }
     doc = { ...doc, paths: path ? doc.paths.with(doc.paths.indexOf(path), road) : [...doc.paths, road] }
   }
@@ -502,6 +522,7 @@ function plan(
   const solid = district.forestRole === 'solid'
   const rooms = new Map(doc.rooms.map(r => [r.id, r]))
   const previous = new Map<string, PropV2>()
+  const previousEco = new Map<string, DistrictMemberV2>()
   const detached = new Set<string>()
   const retained: DistrictMemberV2[] = [...district.members]
   const adopted = new Set(retained.map(m => m.entityId))
@@ -525,20 +546,42 @@ function plan(
       retained.push(id && linkedRooms.has(id) ? pinMember(member) : member)
       continue
     }
-    if (member.kind === 'prop') {
+    if (member.kind === 'terrain' || member.kind === 'escarpment' || member.kind === 'path') {
+      const entity = member.kind === 'terrain' ? doc.terrainAreas.find(a => a.id === id)
+        : member.kind === 'escarpment' ? doc.escarpments?.find(a => a.id === id) : doc.paths.find(a => a.id === id)
+      if (!entity) continue
+      if (id === road?.id) {
+        retained.push(member)
+        continue
+      }
+      const shared = before.districts?.some(d => d !== prior && (d.roadId === id || d.areaId === id || d.members.some(m => m.entityId === id)))
+        || before.paths.some(p => p.pinnedSource?.id === id)
+        || (member.kind === 'path' && ('mapLabel' in entity && entity.mapLabel || 'pinnedRelationKeys' in entity && entity.pinnedRelationKeys?.length))
+        || (member.kind === 'terrain' && 'bakedWaterGroup' in entity && entity.bakedWaterGroup)
+      if (shared || isLayerLocked(doc, entity.layerId)) retained.push(pinMember(member))
+      else {
+        if (prior?.kind === district.kind) previousEco.set(member.slot, member)
+        if (member.kind === 'terrain') doc = { ...doc, terrainAreas: doc.terrainAreas.filter(a => a.id !== id) }
+        else if (member.kind === 'escarpment') doc = { ...doc, escarpments: doc.escarpments?.filter(a => a.id !== id) }
+        else doc = { ...doc, paths: doc.paths.filter(a => a.id !== id) }
+      }
+    } else if (member.kind === 'prop') {
       const prop = props.get(id)
       if (prop && member.seamEdgeMm && seamBlockers && seamIntact(doc, area, member.seamEdgeMm) &&
         !seamBlockers.blocks(propShape(prop), CLEARANCE_MM)) {
         retained.push(member)
       } else if (prop && !isLayerLocked(doc, prop.layerId)) {
-        if (!member.originKey) previous.set(member.slot, prop)
+        if (!member.originKey) {
+          previous.set(member.slot, prop)
+          if (prior?.kind === district.kind && member.slot.startsWith('eco:')) previousEco.set(member.slot, member)
+        }
         detached.add(id)
       } else retained.push(member)
     } else {
       const room = rooms.get(id)
       if (!room) continue
       const keep = room.purpose !== 'district-exterior' || isLayerLocked(doc, room.layerId)
-        || doc.walls.some(w => w.roomIds.includes(id) && w.roomIds.length > 1)
+        || doc.walls.some(w => w.roomIds.includes(id) && (w.roomIds.length > 1 || isLayerLocked(doc, w.layerId)))
         || [...doc.props, ...doc.lights].some(o => o.roomId === id || (o.floorId === floorId && pointInPolygonMm(o.positionMm, room.polygonMm)))
       if (keep) retained.push({ ...member, pinned: true })
       else if (!district.pattern && road && prior?.roadId === road.id && prior.seed === edit.seed && sameFront(member.slot)
@@ -559,7 +602,10 @@ function plan(
       : growStreet(street, district, road, area, fits, occupied, buildingsPackId)
     doc = checkPublicStreet(doc, street, planned, road, district)
   }
-  const plants = growPlants(doc, district, area, bounds, fits, previous, allocate, propsPackId, solid, prior, reserved, forceFull)
+  const plants = isEcologicalDistrict(district.kind)
+    ? { doc: growEcologicalDistrict(doc, district, area, bounds, fits, allocate, previousEco, propsPackId, surfacesPackId),
+      stats: { mode: 'full' as const, evaluatedCells: 0, totalCells: 0, reusedProps: 0 } }
+    : growPlants(doc, district, area, bounds, fits, previous, allocate, propsPackId, solid, prior, reserved, forceFull)
   doc = plants.doc
   // Keep the draw order of pre-existing props, including hand-placed additions and edited trees.
   const priorOrder = new Map(before.props.map((p, i) => [p.id, i]))

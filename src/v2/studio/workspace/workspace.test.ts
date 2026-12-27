@@ -35,7 +35,7 @@ describe('workspace registry', () => {
       P: 'road', G: 'terrain', T: 'terrain-sculpt', O: 'prop', B: 'prop-scatter',
       V: 'select', L: 'light', M: 'mask', N: 'note',
     })
-    expect(new Set(WORKSPACE_RAIL_TOOLS.map(item => item.tool)).size).toBe(17)
+    expect(new Set(WORKSPACE_RAIL_TOOLS.map(item => item.tool)).size).toBe(19)
     expect(categoryOfTool('nature-brush')).toBe('terrain')
     expect(categoryOfTool('terrain-sculpt')).toBe('terrain')
     expect(categoryOfTool('stairs')).toBe('inside')
@@ -43,6 +43,8 @@ describe('workspace registry', () => {
     expect(categoryOfTool('bridge')).toBe('paths')
     expect(categoryOfTool('road')).toBe('paths')
     expect(categoryOfTool('prop-scatter')).toBe('items')
+    expect(categoryOfTool('prop-line')).toBe('items')
+    expect(categoryOfTool('decal')).toBe('items')
     expect(categoryOfTool('note')).toBe('gm')
   })
 
@@ -202,7 +204,7 @@ describe('DistrictInlineBar', () => {
   it('defaults a new forest to scenery and scopes street options to housing', () => {
     const forest = render(draw)
     expect(forest).toMatch(/草地.*森林.*住宅区.*aria-pressed="true">背景景观.*实体阻挡/)
-    expect(forest).toMatch(/植被密度.*种子.*重抽种子.*矩形.*多边形.*手绘.*确认.*取消/)
+    expect(forest).toMatch(/植被密度.*重抽种子.*矩形.*多边形.*手绘.*更多.*种子.*确认.*取消/)
     expect(forest).not.toMatch(/自动铺街|解除自动填充/)
     expect(render({ ...draw, value: { ...draw.value, forestRole: 'solid' } })).toContain('aria-pressed="true">实体阻挡')
     const village = render({ ...draw, value: { ...draw.value, kind: 'village' }, roads: [{ id: 'r', name: '河街' }] })
@@ -210,10 +212,21 @@ describe('DistrictInlineBar', () => {
     expect(village).not.toContain('背景景观')
   })
 
+  it('offers six peer ecologies and shows the resolved automatic water form', () => {
+    const water = { ...draw, value: { ...draw.value, kind: 'water' } } as const
+    const river = render({ ...water, resolvedWaterForm: 'river' })
+    expect(river).toMatch(/草地.*森林.*住宅区.*河流或水域.*农田.*悬崖高台/)
+    expect(river).toMatch(/自动.*河流.*湖泊.*地势判定：顺坡成河/)
+    expect(render({ ...water, resolvedWaterForm: 'lake' })).toContain('地势判定：平地成湖')
+    expect(render({ ...water, value: { ...water.value, waterForm: 'lake' } })).not.toContain('地势判定')
+    const plateau = render({ ...draw, value: { ...draw.value, kind: 'plateau', plateauHeightMm: 3600 } })
+    expect(plateau).toMatch(/高台高度（毫米）.*min="600".*max="12000".*value="3600"/)
+  })
+
   it('keeps rule detachment and street patterns separate from drawing an outline', () => {
     const html = render({ mode: 'edit', value: draw.value, onReroll: noop, onChange: noop,
       onDetach: noop, onMakePattern: noop, onSwitchPattern: noop })
-    expect(html).toMatch(/植被密度.*种子.*解除自动填充（保留实体）.*制作街道样板.*切换街道样板/)
+    expect(html).toMatch(/植被密度.*重抽种子.*解除自动填充（保留实体）.*更多.*种子.*制作街道样板.*切换街道样板/)
     expect(html).not.toMatch(/背景景观|绘制形状|取消|确认|暂停/)
   })
 })

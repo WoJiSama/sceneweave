@@ -13,6 +13,9 @@ export type { LightInspectorProps, LightToolPreset, LightToolPresetsProps } from
 export { NoteInspector } from './NoteInspector.js'
 export type { NoteInspectorProps } from './NoteInspector.js'
 
+export { DecalInspector } from './DecalInspector.js'
+export type { DecalInspectorProps } from './DecalInspector.js'
+
 export { WallInspector } from './WallInspector.js'
 export type { WallInspectorProps } from './WallInspector.js'
 

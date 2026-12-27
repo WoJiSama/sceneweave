@@ -1,5 +1,5 @@
 import {
-  bridgeRailIds, buildCirclePolygonMm, clampOpeningOnWall, constrainAnglePointMm, createUnmaskedAreaTest, diagnoseRoomBoundaryFailureMm, escarpmentTrace, expandedBoundsMm, generateScatterPointsMm, getTacticalGrid,
+  bridgeRailIds, buildCirclePolygonMm, cartographyHash, clampOpeningOnWall, constrainAnglePointMm, createUnmaskedAreaTest, diagnoseRoomBoundaryFailureMm, escarpmentTrace, expandedBoundsMm, generateScatterPointsMm, getTacticalGrid,
   MAX_ROUND_TOWER_RADIUS_MM, MIN_ROUND_TOWER_RADIUS_MM,
   getTokenFootprintMm, isFluidGuideInsideMm, isLayerLocked, MAX_BRUSH_STROKE_POINTS, MAX_FLUID_BANK_OVERRIDES, MAX_NATURAL_STROKE_POINTS,
   isSimplePolygonMm, measurePathDeckMm, pointInPolygonMm, polygonAreaMm2, polylineLengthMm, propJointSpanMm, propRotationAxes,
@@ -7,19 +7,20 @@ import {
   strokeFluidFootprintMm, strokeFootprintMm, transformFluidSettingsMm, WALL_SNAP_MM,
 } from '@sceneweave/core'
 import type {
-  AudienceSceneV2, BatchEntityRef, BoundsMm, EnvironmentStrokeV2, FluidSettingsV2, Id, LightV2, NaturalSurfaceStrokeV2, NoteV2, PathV2, PointMm, PrivacyMaskV2, PropV2, ScatterPlacementMm, StrokeFootprintMm,
+  AudienceSceneV2, BatchEntityRef, BoundsMm, DecalKind, DecalV2, EnvironmentStrokeV2, FluidSettingsV2, Id, LightV2, MapLetteringStyle, NaturalSurfaceStrokeV2, NotePinTone, NoteV2, PathV2, PointMm, PrivacyMaskV2, PropV2, RoomCarveKind, ScatterPlacementMm, StrokeFootprintMm,
   ResolvedMaskPolygonV2, ResolvedPlanViewSlice, ResolvedPropV2, TacticalGridV2, TerrainAreaV2, TerrainHeightfieldV2, TerrainLandformStampV2, Visuals3D, WallV2, WorldViewV2,
 } from '@sceneweave/core'
 import { beginTerrainStroke, inspectTerrain, isPlanPointOccluded, planUpperFootprints,
   type TerrainAnalysis, type TerrainSculptConfig, type TerrainStroke, type TerrainStrokePreview } from '@sceneweave/terrain'
 import {
   type CameraRaster2D, computeSelectionHandles2D, createTextureCache2D, drawCameraMotion2D, hitTestHandle2D, maskedForPlayer, pointInPrivacyMask2D,
-  propLayerOrder2D, queryLights, queryNotes, queryPaths, queryProps, queryRooms, queryTerrain, queryWalls,
-  drawOpeningPlan, renderWorldPositionPreview2D, renderWorldView2D, visibleLayerView2D,
+  propLayerOrder2D, queryDecals, queryLights, queryNotes, queryPaths, queryProps, queryRooms, queryTerrain, queryWalls,
+  drawOpeningPlan, prepareEditorStage, renderWorldPositionPreview2D, renderWorldView2D, visibleLayerView2D,
 } from './renderer2d.js'
-import type { CanvasOverlayDrawerV2, PreviewOverlay2D, Render2DOptions, SelectionHandle2D, SurfaceTheme2D, Viewport2D } from './renderer2d.js'
+import type { CanvasOverlayDrawerV2, PreviewOverlay2D, PropAppearance2D, Render2DOptions, SelectionHandle2D, SurfaceTheme2D, Viewport2D } from './renderer2d.js'
 import { distance, integerPoint, projectToSegment, propSnap2D, samePoint, snapPointMm, snapToBoardMm, snapToleranceMm, structureSnap2D } from './snap2d.js'
 import type { PropSnap2D, SnapGuide2D, SnapMode2D, StructureSnap2D } from './snap2d.js'
+import type { OnionSkinConfig2D } from './onion-skin2d.js'
 import { pointBounds } from './spatial-index2d.js'
 import { previewBuildingPlan2D } from './building-appearance.js'
 import { advanceFluidCanvasGesture, beginFluidCanvasGesture, drawFluidEditorOverlay2D, drawFluidStrokeGuide2D, fluidCanvasDraft,
@@ -30,12 +31,13 @@ import { canvasFluidField } from './fluid-paint.js'
 import { EnvironmentMotion2D, type PlanLayerCache2D } from './environment-motion.js'
 import { clipOutsidePlanFootprints, matchingPlanSlice2D } from './plan-slice-paint.js'
 import { blocksPlanArea, blocksPlanLine, blocksPlanPoint, planOcclusionMasks } from './plan-slice-input.js'
+import { InkSweep2D, snapshot2D } from './stage-motion.js'
 
 export { snapPointMm, snapToBoardMm } from './snap2d.js'
 export type { SnapMode2D } from './snap2d.js'
 
 export type EditorTool2D = 'select' | 'room' | 'wall' | 'door' | 'window' | 'terrain' | 'water' | PathV2['kind'] | 'prop' | 'light' | 'mask' | 'note'
-export type Tool2D = EditorTool2D | 'terrain-sculpt' | 'prop-scatter' | 'nature-brush'
+export type Tool2D = EditorTool2D | 'terrain-sculpt' | 'prop-scatter' | 'prop-line' | 'nature-brush' | 'decal'
 export type DrawShapeMode = 'rect' | 'polygon' | 'freehand' | 'brush' | 'circle'
 export type WallDrawMode = 'single' | 'chain'
 export type SnapStepMm = number
@@ -52,7 +54,7 @@ export interface PropScatterConfig2D {
 }
 
 export type HitResult2D = BatchEntityRef | { kind: 'opening'; id: Id; wallId: Id } | {
-  kind: 'wall' | 'path' | 'room' | 'terrainArea' | 'privacyMask'
+  kind: 'wall' | 'path' | 'room' | 'terrainArea' | 'privacyMask' | 'decal'
   id: Id
 }
 
@@ -124,6 +126,34 @@ function propContains(prop: ResolvedPropV2, point: PointMm, tolerance: number, g
   return x <= width / 2 + tolerance && y <= depth / 2 + tolerance
 }
 
+function decalContains(decal: DecalV2, point: PointMm, tolerance: number): boolean {
+  const { cos, sin } = propRotationAxes(decal.rotationDeg)
+  const dx = point.x - decal.positionMm.x
+  const dy = point.y - decal.positionMm.y
+  const x = Math.abs(dx * cos + dy * sin)
+  const y = Math.abs(dy * cos - dx * sin)
+  return x <= decal.widthMm / 2 + tolerance && y <= decal.depthMm / 2 + tolerance
+}
+
+function noteContains(note: NoteV2, point: PointMm, tolerance: number): boolean {
+  if (distance(point, note.positionMm) <= tolerance + 105) return true
+  const curve = note.curvePointsMm
+  if (!curve || curve.length < 2) return false
+  const hitRadius = tolerance + Math.max(180, 160 * (note.fontScale ?? 1))
+  for (let i = 1; i < curve.length; i++) {
+    const a = curve[i - 1]
+    const b = curve[i]
+    const projection = projectToSegment(point, a, b)
+    if (distance(point, projection?.point ?? a) <= hitRadius) return true
+  }
+  return false
+}
+
+function isDecalVisibleToView(view: WorldViewV2, decal: DecalV2): boolean {
+  if (view.audience === 'player' && decal.visibility === 'gm') return false
+  return !maskedForPlayer(view, decal.positionMm)
+}
+
 function pathContains(path: PathV2, point: PointMm, tolerance: number): boolean {
   if (path.kind === 'stairs' || path.kind === 'ramp') {
     const deck = measurePathDeckMm(path)
@@ -146,6 +176,144 @@ function pathContains(path: PathV2, point: PointMm, tolerance: number): boolean 
 }
 
 const pathLayer: Record<PathV2['kind'], number> = { road: 0, bridge: 1, stairs: 2, ramp: 2 }
+
+function sameHit(a: HitResult2D, b: HitResult2D): boolean {
+  if (a.kind !== b.kind || a.id !== b.id) return false
+  if (a.kind === 'opening' && b.kind === 'opening') return a.wallId === b.wallId
+  return true
+}
+
+function pointInRoom2D(ptMm: PointMm, room: WorldViewV2['rooms'][number]): boolean {
+  if (!pointInPolygonMm(ptMm, room.polygonMm)) return false
+  if (room.holesMm?.length) {
+    for (const hole of room.holesMm) {
+      if (hole.length >= 3 && pointInPolygonMm(ptMm, hole)) return false
+    }
+  }
+  return true
+}
+
+function hitKey(hit: HitResult2D): string {
+  return hit.kind === 'opening' ? `${hit.kind}:${hit.wallId}:${hit.id}` : `${hit.kind}:${hit.id}`
+}
+
+/**
+ * Returns every hit at `ptMm` ordered top-to-bottom:
+ * openings -> props -> notes -> lights -> walls -> decals -> paths -> rooms -> water -> ground terrain -> privacyMasks.
+ * Deduplicated by `(kind, id, wallId)`. Its `[0]` element matches `hitTestWorldView2D`.
+ */
+export function hitTestStackWorldView2D(source: WorldViewV2, ptMm: PointMm, toleranceMm = 120, planSlice?: ResolvedPlanViewSlice): HitResult2D[] {
+  if (blocksPlanPoint(matchingPlanSlice2D(source, planSlice), ptMm)) return []
+  const view = visibleLayerView2D(source)
+  const tolerance = Number.isFinite(toleranceMm) ? Math.max(0, toleranceMm) : 120
+  const bounds = pointBounds(ptMm)
+  const matchingMasks = view.privacyMasks.filter(candidate => pointInPrivacyMask2D(candidate, ptMm))
+  if (matchingMasks.length && view.audience === 'player') {
+    return [{ kind: 'privacyMask', id: matchingMasks.at(-1)!.id }]
+  }
+  const hidden = (point: PointMm) => maskedForPlayer(view, point)
+
+  const openingHits: { hit: HitResult2D; score: number; order: number }[] = []
+  const wallHits: { hit: HitResult2D; score: number; order: number }[] = []
+  let wallOrder = 0
+  let openingOrder = 0
+  for (const wall of queryWalls(view.walls, bounds, tolerance * Math.SQRT2)) {
+    const order = wallOrder++
+    const projection = projectToSegment(ptMm, wall.startMm, wall.endMm)
+    if (!projection || Math.abs(projection.across) > wall.thicknessMm / 2 + tolerance) continue
+    for (const opening of wall.openings) {
+      const oOrder = openingOrder++
+      const fromCenter = Math.abs(projection.along - opening.centerOffsetMm)
+      if (fromCenter > opening.widthMm / 2 + tolerance) continue
+      const score = Math.hypot(projection.across, Math.max(0, fromCenter - opening.widthMm / 2))
+      openingHits.push({ hit: { kind: 'opening', id: opening.id, wallId: wall.id }, score, order: oOrder })
+    }
+    if (projection.along >= -tolerance && projection.along <= projection.length + tolerance) {
+      wallHits.push({ hit: { kind: 'wall', id: wall.id }, score: distance(ptMm, projection.point), order })
+    }
+  }
+  openingHits.sort((a, b) => a.score - b.score || a.order - b.order)
+  wallHits.sort((a, b) => a.score - b.score || a.order - b.order)
+
+  const propHits: { prop: PropV2; order: number }[] = []
+  const grid = getTacticalGrid(view)
+  let propOrder = 0
+  for (const prop of queryProps(view.props, bounds, tolerance * Math.SQRT2, grid.sizeMm)) {
+    const order = propOrder++
+    if (!propContains(prop, ptMm, tolerance, grid) || hidden(prop.positionMm)) continue
+    propHits.push({ prop, order })
+  }
+  propHits.sort((a, b) =>
+    propLayerOrder2D[b.prop.layer] - propLayerOrder2D[a.prop.layer]
+    || b.prop.elevationMm - a.prop.elevationMm
+    || b.order - a.order)
+
+  const noteHits = queryNotes(view.notes, bounds, tolerance + 300)
+    .filter(note => noteContains(note, ptMm, tolerance) && !hidden(note.positionMm))
+    .reverse()
+  const lightHits = queryLights(view.lights, bounds, tolerance + 100)
+    .filter(light => distance(ptMm, light.positionMm) <= tolerance + 100 && !hidden(light.positionMm))
+    .reverse()
+  const decalHits = view.decals?.length
+    ? queryDecals(view.decals, bounds, tolerance)
+      .filter(decal => isDecalVisibleToView(view, decal) && decalContains(decal, ptMm, tolerance))
+      .reverse()
+    : []
+
+  const pathHits: { path: PathV2; order: number }[] = []
+  let pathOrder = 0
+  for (const path of queryPaths(view.paths, bounds, tolerance)) {
+    const order = pathOrder++
+    if (pathContains(path, ptMm, tolerance)) pathHits.push({ path, order })
+  }
+  pathHits.sort((a, b) =>
+    pathLayer[b.path.kind] - pathLayer[a.path.kind]
+    || b.path.elevationMm - a.path.elevationMm
+    || b.order - a.order)
+
+  const roomHits: { room: WorldViewV2['rooms'][number]; order: number }[] = []
+  let roomOrder = 0
+  for (const candidate of queryRooms(view.rooms, bounds)) {
+    const order = roomOrder++
+    if (pointInRoom2D(ptMm, candidate)) roomHits.push({ room: candidate, order })
+  }
+  roomHits.sort((a, b) => b.room.elevationMm - a.room.elevationMm || b.order - a.order)
+
+  const terrainHits = queryTerrain(view.terrainAreas, bounds).filter(candidate => pointInPolygonMm(ptMm, candidate.polygonMm))
+  const waterMatches = new Set(terrainHits.filter(area => area.kind === 'water'))
+  const orderedWater = waterMatches.size
+    ? canvasFluidField(view).areas.filter(area => waterMatches.has(area))
+    : []
+  const groundHits: { area: TerrainAreaV2; order: number }[] = []
+  let terrainOrder = 0
+  for (const candidate of terrainHits) {
+    const order = terrainOrder++
+    if (candidate.kind === 'ground') groundHits.push({ area: candidate, order })
+  }
+  groundHits.sort((a, b) => b.area.priority - a.area.priority || b.order - a.order)
+
+  const result: HitResult2D[] = []
+  const seen = new Set<string>()
+  const push = (hit: HitResult2D) => {
+    const key = hitKey(hit)
+    if (seen.has(key)) return
+    seen.add(key)
+    result.push(hit)
+  }
+
+  for (const entry of openingHits) push(entry.hit)
+  for (const entry of propHits) push({ kind: 'prop', id: entry.prop.id })
+  for (const note of noteHits) push({ kind: 'note', id: note.id })
+  for (const light of lightHits) push({ kind: 'light', id: light.id })
+  for (const entry of wallHits) push(entry.hit)
+  for (const decal of decalHits) push({ kind: 'decal', id: decal.id })
+  for (const entry of pathHits) push({ kind: 'path', id: entry.path.id })
+  for (const entry of roomHits) push({ kind: 'room', id: entry.room.id })
+  for (const water of orderedWater) push({ kind: 'terrainArea', id: water.id })
+  for (const entry of groundHits) push({ kind: 'terrainArea', id: entry.area.id })
+  for (let i = matchingMasks.length - 1; i >= 0; i--) push({ kind: 'privacyMask', id: matchingMasks[i].id })
+  return result
+}
 
 export function hitTestWorldView2D(source: WorldViewV2, ptMm: PointMm, toleranceMm = 120, planSlice?: ResolvedPlanViewSlice): HitResult2D | null {
   if (blocksPlanPoint(matchingPlanSlice2D(source, planSlice), ptMm)) return null
@@ -190,13 +358,18 @@ export function hitTestWorldView2D(source: WorldViewV2, ptMm: PointMm, tolerance
       || (prop.layer === topProp.layer && prop.elevationMm >= topProp.elevationMm)) topProp = prop
   }
   if (topProp) return { kind: 'prop', id: topProp.id }
-  const note = queryNotes(view.notes, bounds, tolerance + 105)
-    .findLast(note => distance(ptMm, note.positionMm) <= tolerance + 105 && !hidden(note.positionMm))
+  const note = queryNotes(view.notes, bounds, tolerance + 300)
+    .findLast(note => noteContains(note, ptMm, tolerance) && !hidden(note.positionMm))
   if (note) return { kind: 'note', id: note.id }
   const light = queryLights(view.lights, bounds, tolerance + 100)
     .findLast(light => distance(ptMm, light.positionMm) <= tolerance + 100 && !hidden(light.positionMm))
   if (light) return { kind: 'light', id: light.id }
   if (wallHit) return wallHit
+  if (view.decals?.length) {
+    const decal = queryDecals(view.decals, bounds, tolerance)
+      .findLast(candidate => isDecalVisibleToView(view, candidate) && decalContains(candidate, ptMm, tolerance))
+    if (decal) return { kind: 'decal', id: decal.id }
+  }
 
   let topPath: PathV2 | undefined
   for (const path of queryPaths(view.paths, bounds, tolerance)) {
@@ -205,7 +378,7 @@ export function hitTestWorldView2D(source: WorldViewV2, ptMm: PointMm, tolerance
   }
   if (topPath) return { kind: 'path', id: topPath.id }
   const room = queryRooms(view.rooms, bounds).reduce<WorldViewV2['rooms'][number] | undefined>((top, candidate) =>
-    (!top || candidate.elevationMm >= top.elevationMm) && pointInPolygonMm(ptMm, candidate.polygonMm) ? candidate : top, undefined)
+    (!top || candidate.elevationMm >= top.elevationMm) && pointInRoom2D(ptMm, candidate) ? candidate : top, undefined)
   if (room) return { kind: 'room', id: room.id }
   const terrainHits = queryTerrain(view.terrainAreas, bounds).filter(candidate => pointInPolygonMm(ptMm, candidate.polygonMm))
   const waterHits = terrainHits.filter(area => area.kind === 'water')
@@ -310,6 +483,11 @@ export function hitTestRectWorldView2D(source: WorldViewV2, rectMm: BoundsMm, sl
       if (contains(entity.positionMm) && !hidden(entity.positionMm)) hits.push({ kind, id: entity.id })
     }
   }
+  if (view.decals?.length) {
+    for (const decal of queryDecals(view.decals, box)) {
+      if (contains(decal.positionMm) && isDecalVisibleToView(view, decal)) hits.push({ kind: 'decal', id: decal.id })
+    }
+  }
   return hits
 }
 
@@ -346,12 +524,72 @@ export function findClosestWallSnap(source: WorldViewV2, ptMm: PointMm, maxDistM
 
 export type PropStamp2D = Pick<PropV2, 'category' | 'sizeMm'> & Partial<Omit<PropV2, 'id' | 'floorId' | 'positionMm' | 'category' | 'sizeMm'>>
 
+export interface RoomCarveConfig2D {
+  carveKind: RoomCarveKind
+  operation: 'add' | 'erase'
+  brushWidthMm: number
+  mergeExplicit?: boolean
+}
+
+export interface PropLineConfig2D {
+  spacingMm: number
+  stamp: PropAppearance2D
+  jitterMm?: number
+  angleJitterDeg?: number
+  seed?: number
+}
+
+/** Sample evenly spaced, tangent-aligned prop ghost stamps along a polyline. */
+export function samplePropLineStamps2D(pointsMm: readonly PointMm[], config: PropLineConfig2D): PropAppearance2D[] {
+  if (pointsMm.length < 2) return []
+  const spacing = Math.max(50, Number.isFinite(config.spacingMm) ? config.spacingMm : 1000)
+  const jitter = Math.max(0, config.jitterMm ?? 0)
+  const angleJitter = Math.max(0, config.angleJitterDeg ?? 0)
+  const seed = config.seed ?? 1
+  const out: PropAppearance2D[] = []
+  let carry = 0
+  let stampIndex = 0
+  for (let i = 1; i < pointsMm.length; i++) {
+    const a = pointsMm[i - 1]
+    const b = pointsMm[i]
+    const dx = b.x - a.x
+    const dy = b.y - a.y
+    const segLen = Math.hypot(dx, dy)
+    if (segLen < 1) continue
+    const tx = dx / segLen
+    const ty = dy / segLen
+    const nx = -ty
+    const ny = tx
+    const baseDeg = Math.atan2(ty, tx) * 180 / Math.PI
+    let s = carry
+    while (s <= segLen) {
+      const h1 = cartographyHash(`prop-line:${seed}:${stampIndex}:1`) / 4294967296 - 0.5
+      const h2 = cartographyHash(`prop-line:${seed}:${stampIndex}:2`) / 4294967296 - 0.5
+      const h3 = cartographyHash(`prop-line:${seed}:${stampIndex}:3`) / 4294967296 - 0.5
+      const px = a.x + tx * s + (jitter > 0 ? nx * h1 * 2 * jitter + tx * h2 * jitter : 0)
+      const py = a.y + ty * s + (jitter > 0 ? ny * h1 * 2 * jitter + ty * h2 * jitter : 0)
+      const rot = baseDeg + (angleJitter > 0 ? h3 * 2 * angleJitter : 0)
+      out.push({
+        ...config.stamp,
+        positionMm: integerPoint({ x: px, y: py }),
+        rotationDeg: ((rot % 360) + 360) % 360,
+      })
+      stampIndex++
+      s += spacing
+    }
+    carry = s - segLen
+  }
+  return out
+}
+
 export interface EditorToolConfig2D {
   shapeMode?: DrawShapeMode
   brushWidthMm?: number
   riverStroke?: boolean
   wallMode?: WallDrawMode
   scatter?: PropScatterConfig2D
+  roomCarve?: RoomCarveConfig2D
+  propLine?: PropLineConfig2D
   snapMode?: SnapMode2D
   /** Editing step in millimetres. Zero disables rounding to the editing grid. */
   snapMm?: SnapStepMm
@@ -370,6 +608,8 @@ export interface EditorToolConfig2D {
   lightRadiusMm?: number
   naturalBrush?: NaturalBrushConfig2D
   environmentBrush?: Omit<EnvironmentStrokeV2, 'pointsMm'>
+  decalStamp?: { kind: DecalKind; widthMm: number; depthMm: number; rotationDeg: number; opacity: number; tint?: string; seed: number }
+  noteConfig?: { mode: 'pin' | 'curved-label' | 'note'; pinNumber?: number; pinTone?: NotePinTone; labelStyle?: MapLetteringStyle; labelText?: string; fontScale?: number }
 }
 
 export type NaturalBrushConfig2D<Stroke extends NaturalSurfaceStrokeV2 = NaturalSurfaceStrokeV2> =
@@ -379,6 +619,8 @@ export type { TerrainSculptConfig }
 
 export type EditorDraft2D =
   | { tool: 'room' | 'terrain' | 'water' | 'mask'; polygonMm: PointMm[]; riverStroke?: { centerlineMm: PointMm[]; widthMm: number }; tower?: { centerMm: PointMm; radiusMm: number } }
+  | { kind: 'room-carve'; operation: 'add' | 'erase'; polygonMm: PointMm[]; mode: 'brush' | 'rect' | 'polygon' }
+  | { kind: 'prop-line'; pointsMm: PointMm[] }
   | { tool: 'wall'; startMm: PointMm; endMm: PointMm; thicknessMm: number }
   | { tool: 'door' | 'window'; wallId: Id; centerOffsetMm: number; widthMm: number }
   | { tool: 'road' | 'bridge'; centerlineMm: PointMm[]; widthMm: number }
@@ -386,6 +628,8 @@ export type EditorDraft2D =
   | ({ tool: 'prop'; positionMm: PointMm; rotationDeg: number } & PropStamp2D)
   | { tool: 'light'; positionMm: PointMm; radiusMm: number }
   | { tool: 'note'; positionMm: PointMm }
+  | { tool: 'decal'; positionMm: PointMm }
+  | { tool: 'note-curve'; positionMm: PointMm; curvePointsMm: PointMm[] }
 
 export interface PointDraftState2D {
   pointCount: number
@@ -433,11 +677,16 @@ export interface Editor2DCallbacks {
   onSelectEscarpment?(id: Id): void
   onSelectionChange?(items: HitResult2D[]): void
   onBatchMove?(items: HitResult2D[], deltaMm: PointMm): void
-  onContextMenu?(info: { clientX: number; clientY: number; worldMm: PointMm; hit: HitResult2D | null }): void
+  onContextMenu?(info: { clientX: number; clientY: number; worldMm: PointMm; hit: HitResult2D | null; hits: HitResult2D[] }): void
+  onOverlapCycle?(info: { hit: HitResult2D; index: number; total: number }): void
+  onEyedropperHover?(info: { worldMm: PointMm; clientX: number; clientY: number; hit: HitResult2D | null } | null): void
+  onEyedropperPick?(info: { worldMm: PointMm; hit: HitResult2D | null }): void
+  onEyedropperCancel?(): void
   onCreate?(draft: EditorDraft2D): void
   onCheckPlacement?(draft: EditorDraft2D): string | undefined
   onCheckMove?(items: readonly HitResult2D[], deltaMm: PointMm): string | undefined
   onMoveProp?(id: Id, newPosMm: PointMm): void
+  onMoveDecals?: (ids: Id[], deltaMm: PointMm) => void
   onAddPropSightline?(propId: Id, segmentLocalMm: [PointMm, PointMm]): void
   onCommitHeightfield?: (heightfield: TerrainHeightfieldV2, landform?: TerrainLandformStampV2) => void
   onTerrainPreview?: (preview?: TerrainStrokePreview) => void
@@ -497,13 +746,16 @@ type Gesture =
   | { kind: 'pan'; pointerId: number; startPx: ScreenPoint; centerMm: PointMm; moved?: boolean; click?: HitResult2D[]; place?: boolean; context?: boolean; lockedWarning?: boolean }
   | { kind: 'district'; pointerId: number; pointMm: PointMm }
   | { kind: 'draw'; pointerId: number; startPx: ScreenPoint; startMm: PointMm; straightPath: boolean }
+  | { kind: 'noteCurve'; pointerId: number; startPx: ScreenPoint; points: PointMm[] }
   | { kind: 'sightline'; pointerId: number; startMm: PointMm; propId: Id; transform: PropPlanTransform }
   | { kind: 'marquee'; pointerId: number; startPx: ScreenPoint; startMm: PointMm; hit: HitResult2D | null; additive: boolean; bounds?: BoundsMm }
   | { kind: 'move'; pointerId: number; startPx: ScreenPoint; startMm: PointMm; anchorMm: PointMm; deltaMm: PointMm;
-      items: BatchEntityRef[]; origins: Map<Id, PointMm>; clickSelection?: HitResult2D[]; anchorId: Id; moved: boolean; guide?: SnapGuide2D }
+      items: MovableHit[]; origins: Map<Id, PointMm>; clickSelection?: HitResult2D[]; anchorId: Id; moved: boolean; guide?: SnapGuide2D }
 
-function isMovable(hit: HitResult2D | null): hit is BatchEntityRef {
-  return hit?.kind === 'prop' || hit?.kind === 'light' || hit?.kind === 'note'
+type MovableHit = BatchEntityRef | { kind: 'decal'; id: Id }
+
+function isMovable(hit: HitResult2D | null): hit is MovableHit {
+  return hit?.kind === 'prop' || hit?.kind === 'light' || hit?.kind === 'note' || hit?.kind === 'decal'
 }
 
 function supportsPlanGroup(hit: HitResult2D) {
@@ -524,13 +776,15 @@ function uniqueHits(items: readonly HitResult2D[]): HitResult2D[] {
 
 function indexMovables(view: WorldViewV2) {
   type Movable = { positionMm: PointMm; locked: boolean } & (
-    { kind: 'prop'; entity: PropV2 } | { kind: 'light'; entity: LightV2 } | { kind: 'note'; entity: NoteV2 }
+    { kind: 'prop'; entity: PropV2 } | { kind: 'light'; entity: LightV2 } | { kind: 'note'; entity: NoteV2 } | { kind: 'decal'; entity: DecalV2 }
   )
   const index = new Map<Id, Movable>()
-  for (const [kind, entities] of [['prop', view.props], ['light', view.lights], ['note', view.notes]] as const) {
+  for (const [kind, entities] of [['prop', view.props], ['light', view.lights], ['note', view.notes], ['decal', view.decals ?? []]] as const) {
     for (const entity of entities) {
       const { id, positionMm, layerId } = entity
-      if (!maskedForPlayer(view, positionMm)) index.set(id, { kind, positionMm, locked: isLayerLocked(view, layerId), entity } as Movable)
+      if (kind === 'decal' && !isDecalVisibleToView(view, entity as DecalV2)) continue
+      if (kind !== 'decal' && maskedForPlayer(view, positionMm)) continue
+      index.set(id, { kind, positionMm, locked: isLayerLocked(view, layerId), entity } as Movable)
     }
   }
   return index
@@ -593,16 +847,22 @@ function rectangle(a: PointMm, b: PointMm): PointMm[] {
   return [{ x, y }, { x: right, y }, { x: right, y: bottom }, { x, y: bottom }]
 }
 
-function fitOpening(wall: WallV2, snap: WallSnap2D, width: number): WallSnap2D | null {
+function fitOpening(wall: WallV2, snap: WallSnap2D, width: number): (WallSnap2D & { widthMm: number }) | null {
   const length = distance(wall.startMm, wall.endMm)
-  const half = width / 2
-  if (width > length) return null
+  // Natural cavern walls are composed of shorter organic rock facets: adapt wider presets cleanly down to the facet span.
+  const maxOrganicFit = wall.style === 'cavern-rock' ? Math.floor(length - 2 * OPENING_MARGIN_MM) : 0
+  const targetWidth = wall.style === 'cavern-rock' && width > maxOrganicFit && maxOrganicFit >= 500
+    ? maxOrganicFit
+    : width
+  const half = targetWidth / 2
+  if (targetWidth > length) return null
   const offset = Math.max(half, Math.min(length - half, snap.centerOffsetMm))
-  if (wall.openings.some(opening => Math.abs(opening.centerOffsetMm - offset) < (opening.widthMm + width) / 2)) return null
-  const fit = clampOpeningOnWall(wall, offset, width)
-  if (!fit || fit.widthMm !== width) return null
+  if (wall.openings.some(opening => Math.abs(opening.centerOffsetMm - offset) < (opening.widthMm + targetWidth) / 2)) return null
+  const fit = clampOpeningOnWall(wall, offset, targetWidth)
+  if (!fit || fit.widthMm !== targetWidth) return null
   return {
     ...snap,
+    widthMm: fit.widthMm,
     centerOffsetMm: fit.centerOffsetMm,
     pointMm: integerPoint({ x: wall.startMm.x + Math.cos(snap.angleRad) * fit.centerOffsetMm,
       y: wall.startMm.y + Math.sin(snap.angleRad) * fit.centerOffsetMm }),
@@ -759,6 +1019,8 @@ export class SceneweaveCanvas2DEditor {
   private readonly motion?: EnvironmentMotion2D
   private placementMotion?: (now: number) => EnvironmentMotion2D['placement']
   private cameraRaster?: CameraRaster2D
+  private stagePaint?: ReturnType<typeof prepareEditorStage>
+  private sweep?: InkSweep2D
   private readonly observer: ResizeObserver | undefined
   private planStart?: number
   private opening?: Generator<void, HTMLCanvasElement>
@@ -776,14 +1038,19 @@ export class SceneweaveCanvas2DEditor {
   private readonly textures = createTextureCache2D(this.assetReady)
   private readonly controller = new AbortController()
   private readonly originalTouchAction: string
+  private readonly originalCursor: string
   private readonly originalWidth: string
   private readonly originalHeight: string
   private readonly addedTabIndex: boolean
+  private managedCursor?: string
   private managedWidth?: string
   private managedHeight?: string
   private pendingBitmap?: { width: number; height: number }
   private view?: WorldViewV2
   private planSlice?: ResolvedPlanViewSlice
+  private onionSkin: OnionSkinConfig2D | null = null
+  private eyedropperActive = false
+  private lastPointerWorldMm: PointMm | null = null
   private districtEdit?: DistrictEditOverlay
   private movables: ReturnType<typeof movableLookup> = new Map()
   private viewport: Viewport2D = { centerMm: { x: 0, y: 0 }, zoomPxPerM: defaultPanZoom, widthPx: 1, heightPx: 1 }
@@ -843,8 +1110,10 @@ export class SceneweaveCanvas2DEditor {
     }
     const { surfaceTheme, ...renderOptions } = callbacks.renderOptions ?? {}
     this.options = renderOptions
+    this.onionSkin = renderOptions.onionSkin ?? null
     this.surfaceTheme = callbacks.surfaceTheme ?? surfaceTheme ?? 'dark'
     this.originalTouchAction = canvas.style.touchAction
+    this.originalCursor = canvas.style.cursor ?? ''
     this.originalWidth = canvas.style.width
     this.originalHeight = canvas.style.height
     this.addedTabIndex = !canvas.hasAttribute('tabindex')
@@ -894,6 +1163,12 @@ export class SceneweaveCanvas2DEditor {
       this.canvas.removeAttribute('data-first-plan-ms')
       this.canvas.removeAttribute('data-complete-plan-ms')
       this.canvas.toggleAttribute('data-refining', true)
+    }
+    if (scopeChanged || view.audience !== 'gm' || view.environment.artStyle2D === 'lineArt') this.finishTransition()
+    else if (this.view && this.view.environment.artStyle2D !== 'lineArt' && this.canAnimate()
+      && (this.view.packId !== view.packId || this.view.environment.artStyle2D !== view.environment.artStyle2D)) {
+      this.finishTransition()
+      this.sweep = new InkSweep2D(snapshot2D(this.canvas))
     }
     // A remounted editor can inherit a GM bitmap. Clear it before yielding
     // any part of the first player drawing to the browser.
@@ -965,7 +1240,11 @@ export class SceneweaveCanvas2DEditor {
     const defaultShape = isPathTool(tool) ? 'polygon' : 'rect'
     const drawingModeChanged = tool === 'wall' ? (this.toolConfig.wallMode ?? 'single') !== (toolConfig.wallMode ?? 'single')
       : (isRectTool(tool) || isPathTool(tool)) && (this.toolConfig.shapeMode ?? defaultShape) !== (toolConfig.shapeMode ?? defaultShape)
-    if (tool !== this.tool || drawingModeChanged || !!toolConfig.riverStroke !== !!this.toolConfig.riverStroke
+    const carveChanged = tool === 'room' && (
+      this.toolConfig.roomCarve?.operation !== toolConfig.roomCarve?.operation
+      || this.toolConfig.roomCarve?.carveKind !== toolConfig.roomCarve?.carveKind
+    )
+    if (tool !== this.tool || drawingModeChanged || carveChanged || !!toolConfig.riverStroke !== !!this.toolConfig.riverStroke
       || (this.gesture?.kind === 'nature' && (toolConfig.naturalBrush !== this.toolConfig.naturalBrush || toolConfig.environmentBrush !== this.toolConfig.environmentBrush))) this.cancelDraft()
     if (tool !== this.tool) {
       this.sightlineEditPropId = null
@@ -1082,6 +1361,7 @@ export class SceneweaveCanvas2DEditor {
 
   setOptions({ surfaceTheme, ...opts }: Render2DOptions): void {
     if (surfaceTheme !== undefined) this.surfaceTheme = surfaceTheme
+    if ('onionSkin' in opts) this.onionSkin = opts.onionSkin ?? null
     if (opts.selectedId !== undefined && opts.selectedId !== this.options.selectedId
       && opts.selectedItem === undefined && opts.selectedItems === undefined) {
       this.options = { ...this.options, selectedItem: undefined, selectedItems: undefined }
@@ -1098,6 +1378,30 @@ export class SceneweaveCanvas2DEditor {
     this.invalidate()
   }
 
+  setOnionSkin(config: OnionSkinConfig2D | null): void {
+    if (this.disposed) return
+    this.onionSkin = config
+    this.invalidate()
+  }
+
+  getLastPointerWorldMm(): PointMm | null {
+    return this.lastPointerWorldMm ? { ...this.lastPointerWorldMm } : null
+  }
+
+  setEyedropperActive(active: boolean): void {
+    if (this.disposed || this.eyedropperActive === active) return
+    this.eyedropperActive = active
+    if (active) {
+      this.canvas.style.cursor = this.managedCursor = 'crosshair'
+    } else {
+      if (this.canvas.style.cursor === this.managedCursor) this.canvas.style.cursor = this.originalCursor
+      this.managedCursor = undefined
+      this.callbacks.onEyedropperHover?.(null)
+    }
+    this.refreshHover()
+    this.invalidate()
+  }
+
   private guides?: CanvasOverlayDrawerV2
 
   setEditorGuides(guides?: CanvasOverlayDrawerV2): void {
@@ -1109,8 +1413,28 @@ export class SceneweaveCanvas2DEditor {
     if (!this.disposed) this.setOptions({ overlayDrawers: [...drawers] })
   }
 
+  private canAnimate() {
+    return this.motion?.enabled && !this.options.tacticalContrast && this.options.backdropMode !== 'transparent-overlay'
+      && !this.host?.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+  }
+
+  private finishTransition() {
+    this.stagePaint = undefined
+    this.placementMotion = undefined
+    this.sweep = undefined
+    if (this.motion) this.motion.placement = undefined
+  }
+
+  private interruptTransition() {
+    if (!this.placementMotion && !this.sweep) return
+    this.finishTransition()
+    this.invalidate()
+  }
+
   setPlacementMotion(sample?: (now: number) => EnvironmentMotion2D['placement']): void {
     if (!this.motion || this.disposed || this.placementMotion === sample) return
+    this.stagePaint = undefined
+    if (sample) this.sweep = undefined
     this.placementMotion = sample
     this.invalidate()
   }
@@ -1118,6 +1442,7 @@ export class SceneweaveCanvas2DEditor {
   setEnvironmentPlayback(enabled: boolean, waterPaused = false, clock?: EnvironmentMotion2D['clock']): void {
     if (!this.motion || this.disposed) return
     if (this.motion.enabled === enabled && this.motion.waterPaused === waterPaused && this.motion.clock === clock) return
+    if (!enabled) this.finishTransition()
     this.motion.enabled = enabled
     this.motion.waterPaused = waterPaused
     this.motion.clock = clock
@@ -1166,6 +1491,7 @@ export class SceneweaveCanvas2DEditor {
 
   centerOn(pointMm: PointMm): void {
     if (![pointMm.x, pointMm.y].every(Number.isFinite)) return
+    this.interruptTransition()
     this.fitOnResize = false
     this.viewport = { ...this.viewport, centerMm: integerPoint(pointMm) }
     this.refreshHover()
@@ -1182,6 +1508,7 @@ export class SceneweaveCanvas2DEditor {
 
   panByPixels(x: number, y: number): void {
     if (this.disposed || !this.view || this.gesture || this.pinch) return
+    this.interruptTransition()
     const { centerMm, zoomPxPerM } = this.viewport
     this.fitOnResize = false
     this.viewport.centerMm = { x: centerMm.x + x * 1000 / zoomPxPerM, y: centerMm.y + y * 1000 / zoomPxPerM }
@@ -1191,6 +1518,7 @@ export class SceneweaveCanvas2DEditor {
 
   fitToView(): void {
     if (!this.view) return
+    this.interruptTransition()
     const { x, y, width, height } = this.view.boundsMm
     this.viewport = {
       ...this.viewport,
@@ -1203,12 +1531,14 @@ export class SceneweaveCanvas2DEditor {
   }
 
   zoomBy(factor: number): void {
+    this.interruptTransition()
     this.applyZoom(factor, { x: this.viewport.widthPx / 2, y: this.viewport.heightPx / 2 })
   }
 
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
+    this.finishTransition()
     this.cancelOpening()
     this.cameraRaster = undefined
     if (this.motion) {
@@ -1227,6 +1557,7 @@ export class SceneweaveCanvas2DEditor {
     this.cancelDraft()
     this.clearTouches()
     if (this.canvas.style.touchAction === 'none') this.canvas.style.touchAction = this.originalTouchAction
+    if (this.managedCursor && this.canvas.style.cursor === this.managedCursor) this.canvas.style.cursor = this.originalCursor
     if (this.managedWidth && this.canvas.style.width === this.managedWidth) this.canvas.style.width = this.originalWidth
     if (this.managedHeight && this.canvas.style.height === this.managedHeight) this.canvas.style.height = this.originalHeight
     if (this.addedTabIndex && this.canvas.tabIndex === 0) this.canvas.removeAttribute('tabindex')
@@ -1246,6 +1577,7 @@ export class SceneweaveCanvas2DEditor {
     // The initial ResizeObserver notification often repeats the synchronous
     // measurement. Avoid fitting and painting a large plan twice in a row.
     if (!resetBitmap && width === this.viewport.widthPx && height === this.viewport.heightPx) return
+    this.finishTransition()
     this.viewport = { ...this.viewport, widthPx: width, heightPx: height }
     // Hit tests need the new viewport now. Keep the previous pixels until
     // the scheduled repaint so opening a panel can finish in this frame.
@@ -1378,8 +1710,21 @@ export class SceneweaveCanvas2DEditor {
       if (!this.motion.enabled || !editing || gesture || this.pinch || this.wheelEnd !== undefined) {
         this.placementMotion = undefined
       }
+      if (view.audience !== 'gm' || gesture || this.pinch || this.wheelEnd !== undefined
+        || view.environment.artStyle2D === 'lineArt' || !this.canAnimate()) this.finishTransition()
+      if (this.sweep?.started) {
+        if (this.sweep.draw(this.ctx, view, this.host!.performance.now())) return this.requestRender()
+        this.sweep = undefined
+      }
       this.motion.placement = this.placementMotion?.(this.host!.performance.now())
-      if (!this.motion.placement) this.placementMotion = undefined
+      if (!this.motion.placement) {
+        this.placementMotion = undefined
+        this.stagePaint = undefined
+      }
+      if (this.stagePaint) {
+        this.stagePaint(this.ctx)
+        return this.requestRender()
+      }
       this.motion.coarseGround = !!this.pinch || this.wheelEnd !== undefined ||
         (gesture?.kind === 'geometry' && !!gesture.change && gesture.selection.kind === 'path')
       this.motion.shelterOverlay = this.toolConfig.environmentBrush?.channel === 'shelter'
@@ -1404,6 +1749,7 @@ export class SceneweaveCanvas2DEditor {
       ...this.options,
       planSlice: this.planSlice,
       surfaceTheme: this.surfaceTheme,
+      onionSkin: this.onionSkin,
       overlayDrawers,
       traceOverlay: this.traceOverlay,
       terrainAnalysis: sculpting ? this.terrainAnalysis : this.options.terrainAnalysis,
@@ -1423,6 +1769,12 @@ export class SceneweaveCanvas2DEditor {
       return this.paintOpening(drawOpeningPlan(this.ctx, view, this.viewport, options, this.textures, this.motion))
     }
     this.ctx.setTransform(this.canvas.width / this.viewport.widthPx, 0, 0, this.canvas.height / this.viewport.heightPx, 0, 0)
+    if (this.motion?.placement?.stage) {
+      this.stagePaint = prepareEditorStage(this.canvas, view, this.viewport, options, this.textures, this.motion.placement.stage)
+      this.motion.placement.stage.ready?.(this.host!.performance.now())
+      this.stagePaint(this.ctx)
+      return this.requestRender()
+    }
     if (navigating && this.motion && !options.previewOverlay && !options.overlayDrawers?.length && options.backdropMode !== 'transparent-overlay' && !options.transparentBackground
       && !this.fluidEditor && (view.props.length >= 256 || view.walls.length >= 128 || view.floor.nature)
       && (view.audience === 'gm' || !view.privacyMasks.length)) {
@@ -1431,17 +1783,19 @@ export class SceneweaveCanvas2DEditor {
       const props = new Map<PropV2, PropV2>()
       const lights = new Map<LightV2, LightV2>()
       const notes = new Map<NoteV2, NoteV2>()
+      const decals = new Map<DecalV2, DecalV2>()
       for (const [id, origin] of gesture.origins) {
         const original = this.movables.get(id)
         if (!original) continue
         const positionMm = translated(origin, gesture.deltaMm)
         if (original.kind === 'prop') props.set(original.entity, { ...original.entity, positionMm })
         else if (original.kind === 'light') lights.set(original.entity, { ...original.entity, positionMm })
-        else notes.set(original.entity, { ...original.entity, positionMm })
+        else if (original.kind === 'note') notes.set(original.entity, { ...original.entity, positionMm })
+        else decals.set(original.entity, { ...original.entity, positionMm })
       }
-      renderWorldPositionPreview2D(this.ctx, view, this.viewport, options, this.textures, { props, lights, notes }, this.motion)
+      renderWorldPositionPreview2D(this.ctx, view, this.viewport, options, this.textures, { props, lights, notes, decals }, this.motion)
     } else renderWorldView2D(this.ctx, view, this.viewport, options, this.textures, this.motion,
-      !!gesture || !!terrainDraft || !!this.pinch || this.wheelEnd !== undefined || !!this.motion?.placement)
+      !!gesture || !!terrainDraft || !!this.pinch || this.wheelEnd !== undefined || !!this.motion?.placement || !!this.sweep)
     const fluid = editing && !districtEdit ? this.fluidArea(view) : undefined
     const river = gesture?.kind === 'stroke' && gesture.brush?.river ? this.brushResult(gesture, gesture.brush).centerlineMm : undefined
     if (editing && !this.pinch && (fluid || river)) {
@@ -1467,6 +1821,10 @@ export class SceneweaveCanvas2DEditor {
         if (river) drawFluidStrokeGuide2D(this.ctx, this.viewport, river)
       } finally { this.ctx.restore() }
     }
+    if (this.sweep) {
+      if (this.sweep.draw(this.ctx, view, this.host!.performance.now())) return this.requestRender()
+      this.sweep = undefined
+    }
     if (this.motion?.placement) this.requestRender()
     else this.motion?.finish(this.ctx)
     this.publishPlan()
@@ -1484,12 +1842,18 @@ export class SceneweaveCanvas2DEditor {
       Math.min(420, 6500 / this.viewport.zoomPxPerM), this.planSlice) : null
   }
 
+  private pickStack(point: ScreenPoint): HitResult2D[] {
+    return this.view ? hitTestStackWorldView2D(this.view, screenToWorldMm(point, this.viewport),
+      Math.min(420, 6500 / this.viewport.zoomPxPerM), this.planSlice) : []
+  }
+
   private refreshHover(): void {
     this.hoveredId = !this.districtEdit && this.tool === 'select' && !this.fluidEditor?.mode && this.sightlineEditPropId === null && !this.gesture && this.cursor
       ? this.pick(this.cursor)?.id ?? null : null
   }
 
   private applyZoom(factor: number, anchor: ScreenPoint): void {
+    this.interruptTransition()
     if (!Number.isFinite(factor) || factor <= 0) return
     const zoomPxPerM = Math.max(this.minimumZoom, Math.min(MAX_ZOOM, this.viewport.zoomPxPerM * factor))
     if (zoomPxPerM === this.viewport.zoomPxPerM) return
@@ -1538,7 +1902,8 @@ export class SceneweaveCanvas2DEditor {
         const endpoints = this.toolConfig.snapToEndpoints ?? (!legacyFreeStep || config.structure.kind === 'wall')
         if (endpoints || this.snapToEdges) {
           const direction = angleAnchor ? { from: angleAnchor, toward: anglePoint } : undefined
-          const target = structureSnap2D(view, raw, gridPoint, config.structure, tolerance, endpoints, this.snapToEdges, direction)
+          const refSkin = this.onionSkin && (view.audience === 'gm' || this.onionSkin.view.audience === 'player') ? this.onionSkin : null
+          const target = structureSnap2D(view, raw, gridPoint, config.structure, tolerance, endpoints, this.snapToEdges, direction, refSkin)
           if (target) return { ...target, fromMm: raw }
         }
       }
@@ -1582,7 +1947,7 @@ export class SceneweaveCanvas2DEditor {
   }
 
   private diagnoseAreaFailure(tool: RectTool, points: readonly PointMm[], roomId?: Id): string {
-    if (tool === 'room') {
+    if (tool === 'room' && !this.usesExplicitRoomCarve) {
       const diagnosis = diagnoseRoomBoundaryFailureMm(points, this.floorWalls, {
         editingRoomId: roomId,
         minAreaMm2: MIN_POLYGON_AREA_MM2,
@@ -1633,6 +1998,7 @@ export class SceneweaveCanvas2DEditor {
       case 'prop':
       case 'light':
       case 'note':
+      case 'decal':
         return !!this.movables.get(hit.id)?.locked
       case 'wall': {
         const wall = view.walls.find(item => item.id === hit.id)
@@ -1691,7 +2057,32 @@ export class SceneweaveCanvas2DEditor {
     if (this.tool === 'prop-scatter') this.refreshScatter(g)
   }
 
+  private get isRoomCarveBrush(): boolean {
+    if (this.tool !== 'room') return false
+    const shape = this.toolConfig.shapeMode
+    if (shape === 'brush') return true
+    if (this.toolConfig.roomCarve?.operation === 'erase' && shape !== 'rect' && shape !== 'polygon' && shape !== 'freehand' && shape !== 'circle') {
+      return true
+    }
+    return false
+  }
+
+  private get usesExplicitRoomCarve(): boolean {
+    const carve = this.toolConfig.roomCarve
+    if (!carve || this.tool !== 'room') return false
+    return carve.operation === 'erase' || !!carve.mergeExplicit || carve.carveKind !== 'room'
+  }
+
+  private roomCarveOperation(mode: 'brush' | 'rect' | 'polygon'): 'add' | 'erase' {
+    const base = this.toolConfig.roomCarve?.operation ?? 'add'
+    if (mode === 'brush' && this.alt) return 'erase'
+    return base
+  }
+
   private get brushWidthMm(): number {
+    if (this.tool === 'room' && this.toolConfig.roomCarve?.brushWidthMm !== undefined) {
+      return Math.max(250, Math.min(6000, positiveMm(this.toolConfig.roomCarve.brushWidthMm, 1500)))
+    }
     return Math.max(250, Math.min(6000, positiveMm(this.toolConfig.brushWidthMm, 1500)))
   }
 
@@ -1707,6 +2098,22 @@ export class SceneweaveCanvas2DEditor {
 
   private commitStroke(g: StrokeGesture): void {
     if (this.view?.audience !== 'gm') return
+    if (g.brush && this.isRoomCarveBrush) {
+      const result = this.brushResult(g, g.brush)
+      if ('polygonMm' in result) {
+        this.create({
+          kind: 'room-carve',
+          operation: this.roomCarveOperation('brush'),
+          polygonMm: result.polygonMm,
+          mode: 'brush',
+        })
+      } else {
+        const text = brushIssues[result.reason]
+        this.drawingError = { pointMm: g.points.at(-1)!, text }
+        this.callbacks.onDrawingError?.(text)
+      }
+      return
+    }
     if (g.brush && isTerrainPaintTool(this.tool)) {
       const result = this.brushResult(g, g.brush)
       if ('polygonMm' in result) this.create({ tool: this.tool, polygonMm: result.polygonMm,
@@ -1715,6 +2122,16 @@ export class SceneweaveCanvas2DEditor {
         const text = brushIssues[result.reason]
         this.drawingError = { pointMm: g.points.at(-1)!, text }
         this.callbacks.onDrawingError?.(text)
+      }
+      return
+    }
+    if (this.tool === 'prop-line') {
+      const smoothed = simplifyAndSmoothPolylineMm(g.points)
+      const pointsMm = smoothed.length >= 2 ? smoothed : g.points.filter((p, i) => i === 0 || !samePoint(p, g.points[i - 1]))
+      if (pointsMm.length < 2) {
+        this.callbacks.onDrawingError?.('绘制路径过短，请拖出更长线段后再松手。')
+      } else {
+        this.create({ kind: 'prop-line', pointsMm })
       }
       return
     }
@@ -1775,10 +2192,11 @@ export class SceneweaveCanvas2DEditor {
         continue
       }
       const landingDistance = distance(point, fit.pointMm)
+      const fittedWidthMm = fit.widthMm
       if (!best || landingDistance < best.separation) best = { separation: landingDistance, preview: {
-        kind: 'wallSnap', ...fit, widthMm, opening: kind,
+        kind: 'wallSnap', ...fit, widthMm: fittedWidthMm, opening: kind,
         guide: { kind: atMidpoint ? 'midpoint' : 'wall', pointMm: fit.pointMm, fromMm: point, segments },
-        hud: { pointMm: fit.pointMm, text: `宽 ${lengthLabel(widthMm)} · 距近端 ${lengthLabel(Math.min(fit.centerOffsetMm, projection.length - fit.centerOffsetMm))}` },
+        hud: { pointMm: fit.pointMm, text: `宽 ${lengthLabel(fittedWidthMm)} · 距近端 ${lengthLabel(Math.min(fit.centerOffsetMm, projection.length - fit.centerOffsetMm))}` },
       } }
     }
     if (best) return { preview: best.preview }
@@ -1879,6 +2297,7 @@ export class SceneweaveCanvas2DEditor {
       let covered = false
       if ('polygonMm' in draft) covered = blocksPlanArea(this.planSlice, draft.polygonMm)
       else if ('centerlineMm' in draft) covered = this.coveredStroke(draft.centerlineMm, draft.widthMm)
+      else if ('kind' in draft) covered = blocksPlanLine(this.planSlice, draft.pointsMm)
       else if (draft.tool === 'wall') covered = this.coveredStroke([draft.startMm, draft.endMm], draft.thicknessMm)
       else if ('positionMm' in draft) {
         covered = blocksPlanPoint(this.planSlice, draft.positionMm)
@@ -1923,7 +2342,7 @@ export class SceneweaveCanvas2DEditor {
   }
 
   private areaBoundary(tool: RectTool, points: readonly PointMm[], roomId?: Id): readonly PointMm[] | null {
-    if (tool === 'room') {
+    if (tool === 'room' && !this.usesExplicitRoomCarve) {
       return diagnoseRoomBoundaryFailureMm(points, this.floorWalls, {
         editingRoomId: roomId,
         minAreaMm2: MIN_POLYGON_AREA_MM2,
@@ -1984,18 +2403,36 @@ export class SceneweaveCanvas2DEditor {
     const tool = this.tool
     const gesture = this.gesture
     const cursorMm = screen ? screenToWorldMm(screen, this.viewport) : undefined
-    if (isTerrainPaintTool(tool) && this.toolConfig.shapeMode === 'brush') {
+    if (this.isRoomCarveBrush || (isTerrainPaintTool(tool) && this.toolConfig.shapeMode === 'brush')) {
       const error = this.drawingError
       const guide = error ? { pointMm: error.pointMm, invalid: true } : undefined
       if (!cursorMm) return error ? { hud: error, guide } : null
       const brush = gesture?.kind === 'stroke' ? gesture.brush : undefined
       const footprint = gesture?.kind === 'stroke' && brush
         ? this.brushResult(gesture, brush) : strokeFootprintMm([cursorMm], this.brushWidthMm)
-      if ('polygonMm' in footprint) return { kind: 'polygon', pointsMm: footprint.polygonMm, freehand: true,
-        guide, hud: error ?? { pointMm: cursorMm, text: `直径 ${lengthLabel(brush?.widthMm ?? this.brushWidthMm)}` },
-        expansion: brush ? this.expansionFor(footprint.polygonMm, cursorMm) : undefined }
+      const isRoomBrush = this.isRoomCarveBrush
+      const op = isRoomBrush ? this.roomCarveOperation('brush') : undefined
+      const variant = isRoomBrush ? (op === 'erase' ? 'carve-erase' : 'carve-add') : undefined
+      const hudLabel = isRoomBrush
+        ? `${op === 'erase' ? '擦除洞室' : '雕琢洞室'} · 直径 ${lengthLabel(brush?.widthMm ?? this.brushWidthMm)}`
+        : `直径 ${lengthLabel(brush?.widthMm ?? this.brushWidthMm)}`
+      if ('polygonMm' in footprint) return { kind: 'polygon', pointsMm: footprint.polygonMm, freehand: true, variant,
+        guide, hud: error ?? { pointMm: cursorMm, text: hudLabel },
+        expansion: brush && op !== 'erase' ? this.expansionFor(footprint.polygonMm, cursorMm) : undefined }
       return { sketch: { pointsMm: gesture?.kind === 'stroke' ? gesture.points : [cursorMm], freehand: true, invalid: true },
         hud: { pointMm: cursorMm, text: brushIssues[footprint.reason] } }
+    }
+    if (tool === 'prop-line') {
+      if (gesture?.kind === 'stroke' && cursorMm) {
+        const last = gesture.points.at(-1)
+        const samples = last && samePoint(last, cursorMm) ? gesture.points : [...gesture.points, cursorMm]
+        const smoothed = simplifyAndSmoothPolylineMm(samples)
+        const previewLine = smoothed.length >= 2 ? smoothed : samples
+        const stamps = this.toolConfig.propLine ? samplePropLineStamps2D(previewLine, this.toolConfig.propLine) : []
+        return { kind: 'propLine', pointsMm: previewLine, stamps,
+          hud: { pointMm: cursorMm, text: `${stamps.length} 个 · ${lengthLabel(polylineLengthMm(previewLine))}` } }
+      }
+      return screen ? { guide: this.drawingPoint(screen) } : null
     }
     if (tool === 'prop-scatter' && cursorMm && this.toolConfig.scatter && !this.pinch) {
       const { radiusMm, previewStamps } = this.toolConfig.scatter
@@ -2135,8 +2572,11 @@ export class SceneweaveCanvas2DEditor {
             hud: { pointMm: resolvedGuide.pointMm, text: `${(w / 1000).toFixed(2)} × ${(h / 1000).toFixed(2)} m · ${areaLabel(boundary)}` } }
         }
         const w = Math.abs(startMm.x - endMm.x) / 1000, h = Math.abs(startMm.y - endMm.y) / 1000
-        const expansion = tool !== 'mask' && boundary ? this.expansionFor(boundary, endMm) : undefined
-        return { kind: 'rect', startMm, endMm, expansion, guide,
+        const carveVariant = tool === 'room' && this.usesExplicitRoomCarve
+          ? (this.roomCarveOperation('rect') === 'erase' ? 'carve-erase' : 'carve-add')
+          : undefined
+        const expansion = tool !== 'mask' && carveVariant !== 'carve-erase' && boundary ? this.expansionFor(boundary, endMm) : undefined
+        return { kind: 'rect', startMm, endMm, variant: carveVariant, expansion, guide,
           hud: { pointMm: endMm, text: `${w.toFixed(2)} × ${h.toFixed(2)} m · ${(w * h).toFixed(2)} m²` } }
       }
       if (tool === 'wall') {
@@ -2162,8 +2602,30 @@ export class SceneweaveCanvas2DEditor {
       } : undefined
       return { kind: 'prop', guide, prop, hud, group: group?.length ? group : undefined }
     }
+    if (gesture?.kind === 'noteCurve' && tool === 'note') {
+      const noteConfig = this.toolConfig.noteConfig
+      const labelStyle: MapLetteringStyle = noteConfig?.labelStyle ?? 'river'
+      const text = noteConfig?.labelText?.trim() || '地名标注'
+      const pts = cursorMm && (!gesture.points.at(-1) || distance(gesture.points.at(-1)!, cursorMm) >= 50)
+        ? [...gesture.points, cursorMm]
+        : gesture.points
+      return {
+        curvedLabelDraft: { pointsMm: pts, text, labelStyle, fontScale: noteConfig?.fontScale },
+        hud: cursorMm ? { pointMm: cursorMm, text: `曲线标注 · ${pts.length} 点` } : undefined,
+      }
+    }
     if (tool === 'light') return { kind: 'light', guide, pointMm: endMm, radiusMm: positiveMm(this.toolConfig.lightRadiusMm, 2700) }
-    if (tool === 'note') return { kind: 'note', guide, pointMm: endMm }
+    if (tool === 'decal') {
+      const stamp = this.toolConfig.decalStamp
+      if (!stamp) return { guide }
+      return { guide, decalStamp: { ...stamp, positionMm: endMm } }
+    }
+    if (tool === 'note') {
+      if (this.toolConfig.noteConfig?.mode === 'curved-label') {
+        return { kind: 'note', guide, pointMm: endMm, hud: { pointMm: endMm, text: '拖动绘制曲线标注 / 轻点放置' } }
+      }
+      return { kind: 'note', guide, pointMm: endMm }
+    }
     return { guide }
   }
 
@@ -2224,7 +2686,11 @@ export class SceneweaveCanvas2DEditor {
         this.callbacks.onDrawingError?.(this.diagnoseAreaFailure(tool, polygonMm))
         return
       }
-      this.create({ tool, polygonMm })
+      if (tool === 'room' && this.usesExplicitRoomCarve) {
+        this.create({ kind: 'room-carve', operation: this.roomCarveOperation('rect'), polygonMm, mode: 'rect' })
+      } else {
+        this.create({ tool, polygonMm })
+      }
       return
     }
     if (tool === 'wall') {
@@ -2236,7 +2702,7 @@ export class SceneweaveCanvas2DEditor {
       return
     }
     if (distance(gesture.startPx, point) > TAP_PX) {
-      if (tool === 'light' || tool === 'note') {
+      if (tool === 'light' || tool === 'note' || tool === 'decal') {
         this.callbacks.onDrawingError?.('点击时鼠标移动过大未落点，请原地轻点放置。')
       }
       return
@@ -2246,10 +2712,11 @@ export class SceneweaveCanvas2DEditor {
     } else if (tool === 'light') {
       this.create({ tool, positionMm: endMm, radiusMm: positiveMm(this.toolConfig.lightRadiusMm, 2700) })
     } else if (tool === 'note') this.create({ tool, positionMm: endMm })
+    else if (tool === 'decal') this.create({ tool: 'decal', positionMm: endMm })
   }
 
   private resolveRectangle(tool: RectTool, polygon: PointMm[]): readonly PointMm[] | null {
-    return tool === 'room'
+    return tool === 'room' && !this.usesExplicitRoomCarve
       ? diagnoseRoomBoundaryFailureMm(polygon, this.floorWalls, { minAreaMm2: MIN_POLYGON_AREA_MM2 }).boundary
       : polygon
   }
@@ -2366,7 +2833,13 @@ export class SceneweaveCanvas2DEditor {
     const tool = this.tool
     const points = this.draftPoints
     this.clearPointDraft()
-    if (isRectTool(tool)) this.create({ tool, polygonMm: points })
+    if (isRectTool(tool)) {
+      if (tool === 'room' && this.usesExplicitRoomCarve) {
+        this.create({ kind: 'room-carve', operation: this.roomCarveOperation('polygon'), polygonMm: points, mode: 'polygon' })
+      } else {
+        this.create({ tool, polygonMm: points })
+      }
+    }
     else if (tool === 'wall') {
       const thicknessMm = positiveMm(this.toolConfig.wallThicknessMm, 240)
       if (this.callbacks.onCreateWallChain) this.callbacks.onCreateWallChain({ pointsMm: points, thicknessMm })
@@ -2663,6 +3136,20 @@ export class SceneweaveCanvas2DEditor {
     if (event.ctrlKey || event.metaKey) {
       return { kind: 'marquee', pointerId, startPx: point, startMm: screenToWorldMm(point, this.viewport), hit, additive: shiftKey }
     }
+    if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+      const hits = this.pickStack(point)
+      if (hits.length > 0) {
+        const current = this.selectedItems.length === 1 ? this.selectedItems[0] : null
+        const currentIndex = current ? hits.findIndex(item => sameHit(item, current)) : -1
+        const nextIndex = currentIndex >= 0 ? (currentIndex + 1) % hits.length : 0
+        const next = hits[nextIndex]
+        this.selectItems([next])
+        this.callbacks.onOverlapCycle?.({ hit: next, index: nextIndex, total: hits.length })
+      } else {
+        this.selectItems([])
+      }
+      return null
+    }
     if (selection && (handles.length || strokeArea)) {
       const { kind, id } = selection
       const startMm = screenToWorldMm(point, this.viewport)
@@ -2730,9 +3217,12 @@ export class SceneweaveCanvas2DEditor {
     }
     const error = this.callbacks.onCheckMove?.(items, deltaMm)
     if (error) return this.callbacks.onDrawingError?.(error)
-    if (items.length === 1 && items[0].kind === 'prop' && this.callbacks.onMoveProp) {
-      this.callbacks.onMoveProp(items[0].id, { x: gesture.anchorMm.x + deltaMm.x, y: gesture.anchorMm.y + deltaMm.y })
-    } else this.callbacks.onBatchMove?.(items, deltaMm)
+    const decalIds = items.filter(item => item.kind === 'decal').map(item => item.id)
+    const batchItems = items.filter((item): item is BatchEntityRef => item.kind !== 'decal')
+    if (decalIds.length) this.callbacks.onMoveDecals?.(decalIds, deltaMm)
+    if (batchItems.length === 1 && batchItems[0].kind === 'prop' && !decalIds.length && this.callbacks.onMoveProp) {
+      this.callbacks.onMoveProp(batchItems[0].id, { x: gesture.anchorMm.x + deltaMm.x, y: gesture.anchorMm.y + deltaMm.y })
+    } else if (batchItems.length) this.callbacks.onBatchMove?.(batchItems, deltaMm)
   }
 
   private beginSculpt(view: WorldViewV2, pointerId: number, point: ScreenPoint): TerrainSculptGesture | null {
@@ -2837,6 +3327,7 @@ export class SceneweaveCanvas2DEditor {
   }
 
   private onPointerDown = (event: PointerEvent): void => {
+    this.interruptTransition()
     if (!this.view) return
     if (event.pointerType === 'touch') {
       if (this.gesture && !this.touches.size) return
@@ -2871,6 +3362,20 @@ export class SceneweaveCanvas2DEditor {
     this.alt = event.altKey
     const pointerId = event.pointerId
     this.suppressContext = false
+    if (this.eyedropperActive) {
+      if (event.button === 2) {
+        this.suppressContext = true
+        this.setEyedropperActive(false)
+        this.callbacks.onEyedropperCancel?.()
+        return
+      }
+      if (event.button === 0 && !this.space) {
+        const worldMm = screenToWorldMm(point, this.viewport)
+        this.lastPointerWorldMm = worldMm
+        this.callbacks.onEyedropperPick?.({ worldMm, hit: this.pick(point) })
+        return
+      }
+    }
     this.editPointerMm = pan ? undefined : screenToWorldMm(point, this.viewport)
     if (this.editPointerMm && blocksPlanPoint(this.planSlice, this.editPointerMm)) {
       this.editPointerMm = undefined
@@ -2904,13 +3409,19 @@ export class SceneweaveCanvas2DEditor {
     else if (this.view.audience === 'gm') {
       if (this.tool === 'terrain-sculpt') this.gesture = this.beginSculpt(this.view, pointerId, point)
       else if (this.tool === 'nature-brush') this.gesture = this.beginNaturalStroke(this.view, pointerId, point)
-      else if (this.tool === 'prop-scatter' || (this.toolConfig.shapeMode === 'freehand' && (isPathTool(this.tool) || isRectTool(this.tool)))
+      else if (this.tool === 'prop-scatter' || this.tool === 'prop-line' || (this.toolConfig.shapeMode === 'freehand' && (isPathTool(this.tool) || isRectTool(this.tool)))
+        || this.isRoomCarveBrush
         || (isTerrainPaintTool(this.tool) && this.toolConfig.shapeMode === 'brush')) {
-        const brush = isTerrainPaintTool(this.tool) && this.toolConfig.shapeMode === 'brush'
-          ? { widthMm: this.brushWidthMm, river: this.tool === 'water' && !!this.toolConfig.riverStroke } : undefined
+        const brush = this.isRoomCarveBrush
+          ? { widthMm: this.brushWidthMm, river: false }
+          : isTerrainPaintTool(this.tool) && this.toolConfig.shapeMode === 'brush'
+            ? { widthMm: this.brushWidthMm, river: this.tool === 'water' && !!this.toolConfig.riverStroke } : undefined
         const stroke: StrokeGesture = { kind: 'stroke', pointerId, points: [], seed: ++this.strokeNumber, placements: [], brush }
         this.updateStroke(stroke, point)
         this.gesture = stroke
+      } else if (this.tool === 'note' && this.toolConfig.noteConfig?.mode === 'curved-label') {
+        const startMm = this.drawingPoint(point).pointMm
+        this.gesture = { kind: 'noteCurve', pointerId, startPx: point, points: [startMm] }
       } else this.gesture = {
         kind: 'draw', pointerId, startPx: point, startMm: this.drawingPoint(point).pointMm, straightPath: this.canDragStraightPath,
       }
@@ -2943,10 +3454,20 @@ export class SceneweaveCanvas2DEditor {
     const point = this.screenPoint(event)
     const previousHover = this.cursor ? this.hoveredId : this.options.hoveredId ?? null
     this.cursor = point
+    this.lastPointerWorldMm = screenToWorldMm(point, this.viewport)
     this.shift = event.shiftKey
     this.alt = event.altKey
     const pointMm = screenToWorldMm(point, this.viewport)
     if (gesture && this.cancelCoveredGesture(gesture, pointMm, event)) return
+    if (this.eyedropperActive && !gesture) {
+      this.callbacks.onEyedropperHover?.({
+        worldMm: { ...pointMm },
+        clientX: event.clientX,
+        clientY: event.clientY,
+        hit: this.pick(point),
+      })
+      return
+    }
     if (this.districtEdit && this.view?.audience === 'gm' && (!gesture || gesture.kind === 'district') && !blocksPlanPoint(this.planSlice, pointMm)) {
       if (gesture) gesture.pointMm = pointMm
       this.callbacks.onDistrictPointer?.('move', pointMm)
@@ -2968,6 +3489,17 @@ export class SceneweaveCanvas2DEditor {
     }
     if (gesture?.kind === 'pan') this.panPreview(gesture, point)
     if (gesture?.kind === 'move') this.movePreview(gesture, point)
+    if (gesture?.kind === 'noteCurve') {
+      for (const sample of event.getCoalescedEvents?.() ?? []) {
+        const nextMm = screenToWorldMm(this.screenPoint(sample), this.viewport)
+        const last = gesture.points.at(-1)
+        if (!last || distance(last, nextMm) >= 200) gesture.points.push(nextMm)
+      }
+      const nextMm = screenToWorldMm(point, this.viewport)
+      const last = gesture.points.at(-1)
+      if (!last || distance(last, nextMm) >= 200) gesture.points.push(nextMm)
+    }
+    if (gesture?.kind === 'draw') { /* live preview reads cursor */ }
     if (gesture?.kind === 'marquee') this.marqueePreview(gesture, point)
     if (gesture?.kind === 'sculpt') gesture.stroke.advance(screenToWorldMm(point, this.viewport))
     this.refreshHover()
@@ -3037,6 +3569,21 @@ export class SceneweaveCanvas2DEditor {
       const b = integerPoint(propLocalPoint(gesture.transform, screenToWorldMm(point, this.viewport)))
       if (!samePoint(a, b)) this.callbacks.onAddPropSightline?.(gesture.propId, [a, b])
     }
+    if (gesture.kind === 'noteCurve') {
+      const endMm = screenToWorldMm(point, this.viewport)
+      if (distance(gesture.startPx, point) > 12) {
+        const last = gesture.points.at(-1)
+        const raw = !last || distance(last, endMm) >= 50 ? [...gesture.points, endMm] : gesture.points
+        const smoothed = simplifyAndSmoothPolylineMm(raw)
+        const curvePointsMm = smoothed.length >= 2 ? smoothed : raw
+        if (curvePointsMm.length >= 2) {
+          const mid = curvePointsMm[Math.floor(curvePointsMm.length / 2)]
+          this.create({ tool: 'note-curve', positionMm: integerPoint(mid), curvePointsMm })
+        }
+      } else {
+        this.create({ tool: 'note', positionMm: this.drawingPoint(point).pointMm })
+      }
+    }
     if (gesture.kind === 'draw') this.commitDrawing(gesture, point)
     if (gesture.kind === 'move') this.finishMove(gesture, point)
     if (gesture.kind === 'sculpt') {
@@ -3085,6 +3632,7 @@ export class SceneweaveCanvas2DEditor {
 
   private onPointerLeave = (): void => {
     if (this.tool === 'terrain-sculpt') this.callbacks.onTerrainReading?.()
+    if (this.eyedropperActive) this.callbacks.onEyedropperHover?.(null)
     if (this.gesture) return
     this.cursor = null
     this.refreshHover()
@@ -3116,6 +3664,7 @@ export class SceneweaveCanvas2DEditor {
   }
 
   private onWheel = (event: WheelEvent): void => {
+    this.interruptTransition()
     if (!this.view || this.gesture || this.pinch) return
     event.preventDefault()
     const units = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? this.viewport.heightPx : 1
@@ -3157,8 +3706,12 @@ export class SceneweaveCanvas2DEditor {
     } else if (event.code === 'Space') {
       event.preventDefault()
     } else if (event.key === 'Escape') {
-      // Consume only an active drawing or drag. A second Escape can leave the tool.
-      if (this.cancelDraft()) event.preventDefault()
+      // Exit eyedropper first, otherwise consume an active drawing or drag.
+      if (this.eyedropperActive) {
+        event.preventDefault()
+        this.setEyedropperActive(false)
+        this.callbacks.onEyedropperCancel?.()
+      } else if (this.cancelDraft()) event.preventDefault()
     } else if (event.key === 'Backspace' && this.drawsClicks && this.draftPoints.length) {
       event.preventDefault()
       event.stopImmediatePropagation()
@@ -3215,6 +3768,11 @@ export class SceneweaveCanvas2DEditor {
 
   private onContextMenu = (event: MouseEvent): void => {
     event.preventDefault()
+    if (this.eyedropperActive) {
+      this.setEyedropperActive(false)
+      this.callbacks.onEyedropperCancel?.()
+      return
+    }
     if (this.gesture?.kind === 'pan' || this.suppressContext) {
       this.suppressContext = false
       return
@@ -3236,8 +3794,9 @@ export class SceneweaveCanvas2DEditor {
       this.invalidate()
       return
     }
+    const hits = this.pickStack(point)
     this.callbacks.onContextMenu?.({ clientX: event.clientX, clientY: event.clientY,
-      worldMm: screenToWorldMm(point, this.viewport), hit: this.pick(point) })
+      worldMm: screenToWorldMm(point, this.viewport), hit: hits[0] ?? null, hits })
   }
 
   private cancelCoveredGesture(gesture: Gesture, point: PointMm, event: PointerEvent) {

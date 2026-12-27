@@ -39,6 +39,8 @@ const WALL_STYLE_LABELS: Readonly<Record<WallStyleKind, string>> = {
   'timber-cabin': '木屋原木',
   'ruins-stone': '遗迹石墙',
   'plaster-timber': '灰泥木架',
+  'dungeon-stone': '地城深石',
+  'cavern-rock': '天然岩壁',
 }
 
 const TOWN_WALL_LABELS: Readonly<Record<WallStyleKind, string>> = {
@@ -46,6 +48,8 @@ const TOWN_WALL_LABELS: Readonly<Record<WallStyleKind, string>> = {
   'tavern-masonry': '石砌墙裙',
   'ruins-stone': '风化石砌',
   'timber-cabin': '原木叠墙',
+  'dungeon-stone': '地城深石',
+  'cavern-rock': '天然岩壁',
 }
 
 const ROOF_MATERIAL_LABELS: Readonly<Record<RoofMaterialKind, string>> = {

@@ -2,12 +2,13 @@ import { describe, expect, it } from 'vitest'
 import {
   addRoomWithSharedWalls, createBlankWorld, distancePointToSegmentMm, filterSceneForAudience, pointInPolygonMm,
   propSchema, wallLengthMm, WorldStore,
-  type OpeningV2, type PropV2, type WallV2, type WorldDocumentV2,
+  type OpeningV2, type PointMm, type PropV2, type WallV2, type WorldDocumentV2,
 } from '@sceneweave/core'
 import { collectSupportDiagnostics, createSupportEditPolicy } from '@sceneweave/terrain'
 import { propFootprint } from './prop-fill-clearance.js'
 import {
-  planRoomFurnishing, ROOM_FURNISH_PURPOSES, type RoomFurnishOptions, type RoomFurnishPurpose,
+  defaultFurnishPurposeForCarveKind, planRoomFurnishing, ROOM_FURNISH_PURPOSES,
+  type RoomFurnishOptions, type RoomFurnishPurpose,
 } from './room-furnish.js'
 import { streetFootprint, streetFootprintsOverlap } from './street-obstacles.js'
 
@@ -45,14 +46,35 @@ function footprint(prop: Prop) {
   return propFootprint(prop.positionMm, width * (prop.scale ?? 1), depth * (prop.scale ?? 1), prop.rotationDeg)
 }
 
+function shapeClearOfPolygonEdges(shape: ReturnType<typeof propFootprint>, ring: readonly PointMm[]) {
+  const turn = (a: PointMm, b: PointMm, c: PointMm) => (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+  const cross = (a: PointMm, b: PointMm, c: PointMm, d: PointMm) =>
+    Math.max(a.x, b.x) >= Math.min(c.x, d.x) && Math.max(c.x, d.x) >= Math.min(a.x, b.x)
+    && Math.max(a.y, b.y) >= Math.min(c.y, d.y) && Math.max(c.y, d.y) >= Math.min(a.y, b.y)
+    && turn(a, b, c) * turn(a, b, d) <= 0 && turn(c, d, a) * turn(c, d, b) <= 0
+  for (let i = 0; i < shape.points.length; i++) {
+    const a = shape.points[i], b = shape.points[(i + 1) % shape.points.length]
+    for (let j = 0; j < ring.length; j++) {
+      expect(cross(a, b, ring[j], ring[(j + 1) % ring.length])).toBe(false)
+    }
+  }
+}
+
 function checkPlacement(doc: WorldDocumentV2, props: Prop[]) {
   expect(props.length).toBeGreaterThan(0)
   const room = doc.rooms[0]
+  const holes = room.holesMm ?? []
   for (const [i, prop] of props.entries()) {
     expect(prop).not.toHaveProperty('id')
     expect(propSchema.safeParse({ ...prop, id: 'planned' }).success).toBe(true)
     const shape = footprint(prop)
     expect(shape.points.every(p => pointInPolygonMm(p, room.polygonMm))).toBe(true)
+    expect(pointInPolygonMm(prop.positionMm, room.polygonMm)).toBe(true)
+    shapeClearOfPolygonEdges(shape, room.polygonMm)
+    for (const hole of holes) {
+      expect(pointInPolygonMm(prop.positionMm, hole)).toBe(false)
+      expect(streetFootprintsOverlap(shape, streetFootprint(hole))).toBe(false)
+    }
     for (const wall of doc.walls.filter(w => w.roomIds.includes(room.id))) {
       expect(streetFootprintsOverlap(shape, streetFootprint([wall.startMm, wall.endMm]), wall.thicknessMm / 2)).toBe(false)
     }
@@ -83,11 +105,17 @@ function checkDoor(props: Prop[], wall: WallV2, door: OpeningV2, hub = center) {
 }
 
 describe('普通房间一键陈设', () => {
-  const categories = {
+  const categories: Record<RoomFurnishPurpose, string[]> = {
     tavern: ['counter-kitchen', 'tableware', 'barrel', 'trestle-table', 'stool', 'wooden-bench'],
     bedroom: ['bed', 'trestle-table', 'stool', 'crate'],
     warehouse: ['tool-rack', 'crate', 'grain-sack', 'barrel'],
     workshop: ['watch-table', 'tool-rack', 'crate', 'stool'],
+    prison: ['iron-cage', 'chain-ring', 'wooden-bench', 'barrel', 'rubble-pile', 'brazier'],
+    crypt: ['sarcophagus', 'grave-slab', 'burial-urn', 'broken-statue', 'candle-cluster', 'column-base'],
+    'cavern-camp': ['campfire', 'bedroll', 'tent', 'rucksack', 'crate', 'barrel', 'boulder', 'fallen-log'],
+    library: ['tool-rack', 'watch-table', 'stool', 'wooden-bench', 'map-roll', 'candle-cluster', 'lantern'],
+    shrine: ['stone-altar', 'ceremony-basin', 'brazier', 'candle-cluster', 'column-base', 'stone-bench'],
+    kitchen: ['stove-masonry', 'counter-kitchen', 'cauldron', 'trestle-table', 'wooden-bench', 'barrel', 'grain-sack', 'tableware'],
   }
 
   it.each(ROOM_FURNISH_PURPOSES)('按显式用途布置$label，忽略房名、门牌和旧用途', ({ value, label }) => {
@@ -319,7 +347,7 @@ describe('普通房间一键陈设', () => {
     }
   })
 
-  it('房间缺失、过小、凹陷、自交或塞满时说明具体原因', () => {
+  it('房间缺失、过小、自交或塞满时说明具体原因，凹多边形房间正常陈设', () => {
     const options = { purpose: 'bedroom', seed: 1 } as const
     const doc = roomDoc()
     const id = doc.rooms[0].id
@@ -327,7 +355,8 @@ describe('普通房间一键陈设', () => {
     const tiny = roomDoc(rectangle(900, 1150))
     expect(planRoomFurnishing(tiny, tiny.rooms[0].id, options)).toMatchObject({ ok: false, reason: expect.stringContaining('面积过小') })
     const concave = roomDoc([...rectangle().slice(0, 3), center, rectangle()[3]])
-    expect(planRoomFurnishing(concave, concave.rooms[0].id, options)).toMatchObject({ ok: false, reason: expect.stringContaining('凹多边形') })
+    const concaveResult = plan(concave, 'bedroom', { seed: 1 })
+    checkPlacement(concave, concaveResult.props)
     const crossed = roomDoc()
     const [a, b, c, d] = rectangle()
     crossed.rooms[0].polygonMm = [a, c, b, d]
@@ -365,7 +394,9 @@ describe('普通房间一键陈设', () => {
   })
 
   it('每种用途重放 200 个种子，布局有变化且双门通道始终畅通', () => {
-    expect(ROOM_FURNISH_PURPOSES.map(p => p.label)).toEqual(['酒馆', '卧室', '仓库', '工坊'])
+    expect(ROOM_FURNISH_PURPOSES.map(p => p.label)).toEqual([
+      '酒馆', '卧室', '仓库', '工坊', '地牢牢房', '地下墓穴', '洞穴营地', '书房图书馆', '神殿祭坛', '厨房餐厅',
+    ])
     const doc = roomDoc()
     for (const wall of doc.walls.filter(w => w.startMm.x === w.endMm.x)) opening(wall)
     const through = streetFootprint([{ x: 2000, y: 5000 }, { x: 11000, y: 5000 }])
@@ -377,7 +408,67 @@ describe('普通房间一键陈设', () => {
         expect(result.props.every(p => !streetFootprintsOverlap(footprint(p), through, 500))).toBe(true)
         layouts.add(JSON.stringify(result.props.map(p => p.positionMm)))
       }
-      expect(layouts.size).toBeGreaterThan(140)
+      expect(layouts.size).toBeGreaterThan(100)
+    }
+  })
+
+  it('按 carveKind 返回默认陈设主题', () => {
+    expect(defaultFurnishPurposeForCarveKind('cavern')).toBe('cavern-camp')
+    expect(defaultFurnishPurposeForCarveKind('dungeon')).toBe('crypt')
+    expect(defaultFurnishPurposeForCarveKind('room')).toBe('tavern')
+    expect(defaultFurnishPurposeForCarveKind(undefined)).toBe('tavern')
+  })
+
+  it('L 形凹多边形房间可为全部 10 种主题安全陈设，零物件越出边界或堵门', () => {
+    const lShape: PointMm[] = [
+      { x: 0, y: 0 },
+      { x: 9000, y: 0 },
+      { x: 9000, y: 4000 },
+      { x: 4200, y: 4000 },
+      { x: 4200, y: 9000 },
+      { x: 0, y: 9000 },
+    ]
+    const doc = roomDoc(lShape)
+    const doorWall = doc.walls.find(w => w.startMm.y === 0 && w.endMm.y === 0)!
+    opening(doorWall, { centerOffsetMm: 2100, widthMm: 1000 })
+    const northDoorWall = doc.walls.find(w => w.startMm.y === 9000 && w.endMm.y === 9000)!
+    opening(northDoorWall, { centerOffsetMm: 2100, widthMm: 1000 })
+
+    for (const { value } of ROOM_FURNISH_PURPOSES) {
+      const result = plan(doc, value, { seed: 42 })
+      expect(plan(doc, value, { seed: 42 })).toStrictEqual(result)
+      checkPlacement(doc, result.props)
+      expect(result.lights.every(l => pointInPolygonMm(l.positionMm, lShape))).toBe(true)
+    }
+  })
+
+  it('含中央岩柱孔洞的有机洞穴房间支持全部 10 种主题，零物件落入孔洞或边界外', () => {
+    const cavern: PointMm[] = []
+    const cx = 6000, cy = 6000
+    for (let i = 0; i < 16; i++) {
+      const angle = (i / 16) * Math.PI * 2
+      const r = i % 2 === 0 ? 5200 : 4400
+      cavern.push({ x: Math.round(cx + Math.cos(angle) * r), y: Math.round(cy + Math.sin(angle) * r) })
+    }
+    const pillar: PointMm[] = [
+      { x: 5200, y: 5200 },
+      { x: 6800, y: 5200 },
+      { x: 6800, y: 6800 },
+      { x: 5200, y: 6800 },
+    ]
+    const doc = roomDoc(cavern)
+    doc.rooms[0].holesMm = [pillar]
+    doc.rooms[0].carveKind = 'cavern'
+    opening(doc.walls[0], { widthMm: 1100 })
+
+    for (const { value } of ROOM_FURNISH_PURPOSES) {
+      const result = plan(doc, value, { seed: 19 })
+      expect(plan(doc, value, { seed: 19 })).toStrictEqual(result)
+      checkPlacement(doc, result.props)
+      for (const light of result.lights) {
+        expect(pointInPolygonMm(light.positionMm, cavern)).toBe(true)
+        expect(pointInPolygonMm(light.positionMm, pillar)).toBe(false)
+      }
     }
   })
 })

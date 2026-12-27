@@ -1,13 +1,13 @@
 import { Grid2X2, Image, Layers, LockKeyhole, X } from 'lucide-react'
 import { useEffect, useId, useRef, useState } from 'react'
 import type { ChangeEvent, FormEvent } from 'react'
-import { createBlankWorld, getTacticalGrid, mapLengthToMm, measureGridBounds, type TacticalGridV2 } from '@sceneweave/core'
+import { createBlankWorld, getMapStylePreset, getTacticalGrid, MAP_STYLE_PRESETS, mapLengthToMm, measureGridBounds, type ArtStyle2D, type FlagshipMapStyleId, type TacticalGridV2 } from '@sceneweave/core'
 import { formatLength, formatSize, GridSizeField, UnitField, unitLabels } from './MapUnits.js'
 import { StudioShowcases } from './StudioHome.js'
 import type { ShowcaseGroup, ShowcaseProgress } from './studio-showcases.js'
 import { StudioHomeStatus, type HomeActionError } from './studio-home-ui.js'
 import type { BlankMapSize, BlankStarterKey, StarterShowcaseKey, StudioNewMapEntry } from './studio-types.js'
-import { CREATION_THEME_LABELS, DEFAULT_CREATION_THEME, type CreationThemeId } from './pack-registry.js'
+import type { CreationThemeId } from './pack-registry.js'
 import type { UnderlayGridSuggestion } from './underlay-grid.js'
 import { prepareUnderlayMap, readUnderlayImage, type UnderlayImage, type UnderlayMapDraft } from './underlay-import.js'
 import { innPlan } from './inn-practice.js'
@@ -41,7 +41,7 @@ interface StudioNewMapModalProps {
   download: ShowcaseProgress | null
   error: HomeActionError | null
   onClose: () => void
-  onCreateBlank: (theme: BlankStarterKey, size: BlankMapSize, packId: CreationThemeId) => void
+  onCreateBlank: (theme: BlankStarterKey, size: BlankMapSize, packId: CreationThemeId, artStyle2D?: ArtStyle2D) => void
   onCreateFromUnderlay: (draft: UnderlayMapDraft) => void
   onStartInn: (size: typeof innSize, draft?: UnderlayMapDraft) => void
   onOpenShowcase: (key: StarterShowcaseKey, startIn3D?: boolean) => void
@@ -268,7 +268,7 @@ export default function StudioNewMapModal({
   const [mode, setMode] = useState<'blank' | 'underlay' | 'template' | null>(entry?.kind === 'image' ? 'underlay' : null)
   const [category, setCategory] = useState<ShowcaseGroup>('精选')
   const [theme, setTheme] = useState<BlankStarterKey>('indoor')
-  const [packId, setPackId] = useState<CreationThemeId>(DEFAULT_CREATION_THEME)
+  const [stylePresetId, setStylePresetId] = useState<FlagshipMapStyleId>(MAP_STYLE_PRESETS[0].id)
   const [grid, setGrid] = useState(() => getTacticalGrid({}))
   const [width, setWidth] = useState('')
   const [depth, setDepth] = useState('')
@@ -322,7 +322,8 @@ export default function StudioNewMapModal({
 
   function submitBlank(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (widthMm && heightMm) onCreateBlank(theme, { widthMm, heightMm, grid }, packId)
+    const preset = getMapStylePreset(stylePresetId)
+    if (widthMm && heightMm) onCreateBlank(theme, { widthMm, heightMm, grid }, preset.packId, preset.artStyle2D)
   }
 
   async function startTrace() {
@@ -392,17 +393,39 @@ export default function StudioNewMapModal({
           </section>}
           {defaults && (
             <form className="sw-new-map-form" onSubmit={submitBlank}>
-              <label className="sw-field">
+              <div className="sw-style-preset-field">
+                <span className="sw-style-preset-label">2D 地图风格</span>
+                <div className="sw-style-preset-grid" role="radiogroup" aria-label="2D 地图风格"
+                  onKeyDown={event => {
+                    if (isBusy) return
+                    const step = event.key === 'ArrowRight' || event.key === 'ArrowDown' ? 1
+                      : event.key === 'ArrowLeft' || event.key === 'ArrowUp' ? -1 : 0
+                    if (!step) return
+                    event.preventDefault()
+                    const index = MAP_STYLE_PRESETS.findIndex(item => item.id === stylePresetId)
+                    const next = MAP_STYLE_PRESETS[(index + step + MAP_STYLE_PRESETS.length) % MAP_STYLE_PRESETS.length]
+                    setStylePresetId(next.id)
+                    event.currentTarget.querySelector<HTMLButtonElement>(`[data-style-preset="${next.id}"]`)?.focus()
+                  }}>
+                  {MAP_STYLE_PRESETS.map(preset => {
+                    const selected = stylePresetId === preset.id
+                    return <button key={preset.id} type="button" role="radio" aria-checked={selected}
+                      data-style-preset={preset.id} className="sw-style-preset-card" disabled={isBusy}
+                      tabIndex={selected ? 0 : -1} onClick={() => setStylePresetId(preset.id)}>
+                      <span className="sw-style-preset-swatches" aria-hidden="true">
+                        {preset.swatches.map((color, idx) => <i key={idx} style={{ backgroundColor: color }} />)}
+                      </span>
+                      <strong>{preset.label}</strong>
+                      <small>{preset.description}</small>
+                    </button>
+                  })}
+                </div>
+              </div>
+              <label className="sw-field sw-new-map-scene-field">
                 <span>场景</span>
                 <select value={theme} disabled={isBusy} onChange={event => setTheme(event.currentTarget.value as BlankStarterKey)}>
                   <option value="indoor">室内建筑</option>
                   <option value="outdoor">野外地形</option>
-                </select>
-              </label>
-              <label className="sw-field">
-                <span>地图主题</span>
-                <select value={packId} disabled={isBusy} onChange={event => setPackId(event.currentTarget.value as CreationThemeId)}>
-                  {Object.entries(CREATION_THEME_LABELS).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
                 </select>
               </label>
               <UnitField label="输入单位" value={grid.unit} disabled={isBusy} onChange={changeUnit} />

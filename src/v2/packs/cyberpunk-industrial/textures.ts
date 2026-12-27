@@ -387,11 +387,75 @@ const coping: Recipe = {
   },
 }
 
-const wallRecipes: Record<WallStyleKind, { exterior: Recipe; interior: Recipe }> = {
+function dungeonStoneRecipe(seed: number, tones: readonly string[]): Recipe {
+  return {
+    seed,
+    material: { color: tones[0], roughness: 0.91, metalness: 0, bumpScale: 0.046, repeatMeters: [2.5, 2.5] },
+    paint(tile, rand) {
+      tile.rect(0, 0, tileSize, tileSize, ['#1f2125', 66, 250])
+      const w = 64, h = 51.2
+      for (let row = 0; row < 5; row++) {
+        const y = row * h
+        const shift = (row % 2) * 32
+        for (let col = -1; col <= 4; col++) {
+          const x = col * w - shift
+          const tone = tones[Math.floor(rand() * tones.length)]
+          tile.rect(x + 2, y + 2, w - 4, h - 4, [tone, 146, 232])
+          tile.rect(x + 3, y + 2, w - 6, 2, ['#666a73', 176, 214])
+          tile.rect(x + 3, y + h - 4, w - 6, 2, ['#1e2024', 96, 246])
+        }
+      }
+      for (let i = 0; i < 160; i++) {
+        const mx = rand() * tileSize, my = tileSize - rand() * 68
+        tile.ellipse(mx, my, 4 + rand() * 5, 2 + rand() * 3, ['#405036', 142, 246])
+      }
+      tile.grain(rand, 1200, 1.5)
+    },
+  }
+}
+
+function cavernRockRecipe(seed: number, base: string, ridge: string, crack: string): Recipe {
+  return {
+    seed,
+    material: { color: base, roughness: 0.94, metalness: 0, bumpScale: 0.056, repeatMeters: [2.8, 2.6] },
+    paint(tile, rand) {
+      tile.rect(0, 0, tileSize, tileSize, [base, 128, 242])
+      for (let row = 0; row < 7; row++) {
+        const y0 = row * (tileSize / 7) + 18
+        const phase = rand() * Math.PI * 2
+        const pts: Point[] = Array.from({ length: 17 }, (_, i) => [
+          (i / 16) * tileSize, y0 + Math.sin(i * 0.8 + phase) * 9 + Math.cos(i * 1.9 - phase) * 4,
+        ])
+        tile.stroke(pts, 4.4, [crack, 70, 250])
+        tile.stroke(pts.map(([x, y]) => [x, y - 2.6]), 2, [ridge, 184, 224])
+      }
+      for (let i = 0; i < 24; i++) {
+        const x = rand() * tileSize, y = rand() * tileSize
+        tile.stroke([[x, y], [x + (rand() - 0.5) * 32, y + 18 + rand() * 36]], 2.1, [crack, 62, 252])
+      }
+      tile.grain(rand, 1400, 2.2)
+    },
+  }
+}
+
+const dungeonStoneCap = dungeonStoneRecipe(84221, ['#373a40', '#41444b', '#303339'])
+const cavernRockCap = cavernRockRecipe(84229, '#3e3832', '#524940', '#241f1b')
+
+const wallRecipes: Record<WallStyleKind, { exterior: Recipe; interior: Recipe; cap?: Recipe }> = {
   'tavern-masonry': { exterior: wallRecipe(44101, false, false, 'cyan'), interior: wallRecipe(47123, true, true, 'amber') },
   'timber-cabin': { exterior: wallRecipe(52631, true, false, 'amber'), interior: wallRecipe(91213, true, true, 'cyan') },
   'ruins-stone': { exterior: wallRecipe(81611, false, false, 'amber'), interior: wallRecipe(25633, false, true, 'cyan') },
   'plaster-timber': { exterior: wallRecipe(65119, true, false, 'cyan'), interior: wallRecipe(38707, false, true, 'amber') },
+  'dungeon-stone': {
+    exterior: dungeonStoneRecipe(84231, ['#4b4e54', '#3b3d42', '#52565c', '#42454b']),
+    interior: dungeonStoneRecipe(84233, ['#3b3d42', '#35383e', '#464a51', '#3d4046']),
+    cap: dungeonStoneCap,
+  },
+  'cavern-rock': {
+    exterior: cavernRockRecipe(84241, '#574e45', '#6e6257', '#26211d'),
+    interior: cavernRockRecipe(84243, '#47413c', '#5c5249', '#211d19'),
+    cap: cavernRockCap,
+  },
 }
 
 function createContext(): CanvasRenderingContext2D | null {
@@ -435,11 +499,12 @@ export function createCyberpunkTextures() {
     getRoofMaterial: (three: typeof THREE, kind: RoofMaterialKind) => getMaterial(three, roofRecipes[kind]),
     getWallMaterials(three: typeof THREE, style: WallStyleKind) {
       const recipes = wallRecipes[style]
+      const cap = recipes.cap ?? coping
       return {
         exterior: getMaterial(three, recipes.exterior),
         interior: getMaterial(three, recipes.interior),
-        cap: getMaterial(three, coping),
-        trimColor: coping.material.color,
+        cap: getMaterial(three, cap),
+        trimColor: cap.material.color,
       }
     },
     disposeAll() {

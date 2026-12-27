@@ -1,17 +1,29 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import {
-  Grid2X2, House, Maximize2, Minus, Mountain, Pause, Play, Plus, RotateCcw, Ruler, SlidersHorizontal, X,
+  Grid2X2, House, Layers, Maximize2, Minus, Mountain, Pause, Play, Plus, RotateCcw, Ruler, SlidersHorizontal, X,
 } from 'lucide-react'
 import { hasPlanElevation, type Audience, type CameraViewpointV2, type FloorCompositionV2, type Id,
   type PlanViewSliceConfig, type ResolvedPlanViewSlice, type RoofMode } from '@sceneweave/core'
 import type { StudioViewMode } from '../studio-types.js'
-import { planQualities, type PlanQuality } from '../viewport-preferences.js'
+import { isOrthoPlanQuality, planQualities, type PlanQuality } from '../viewport-preferences.js'
 import { PlanElevationControl } from './PlanElevationControl.js'
 
 export type ActiveViewport = Exclude<StudioViewMode, 'split'>
 
 export function resolveActiveViewport(viewMode: StudioViewMode, activeViewport: ActiveViewport): ActiveViewport {
   return viewMode === 'split' ? activeViewport : viewMode
+}
+
+export type OnionSkinMode = 'off' | 'below' | 'above'
+
+export function nextOnionSkinMode(
+  current: OnionSkinMode,
+  canBelow: boolean,
+  canAbove: boolean,
+): OnionSkinMode {
+  if (current === 'off') return canBelow ? 'below' : canAbove ? 'above' : 'off'
+  if (current === 'below') return canAbove ? 'above' : 'off'
+  return 'off'
 }
 
 export interface ViewportRailProps {
@@ -40,6 +52,11 @@ export interface ViewportRailProps {
   onAnimateMapChange?: (enabled: boolean) => void
   showContours?: boolean
   onContoursChange?: (show: boolean) => void
+  onionSkinMode?: OnionSkinMode
+  onionSkinLabel?: string
+  canOnionSkinBelow?: boolean
+  canOnionSkinAbove?: boolean
+  onOnionSkinChange?: (mode: OnionSkinMode) => void
   onReset3D: () => void
   floorCount: number
   composition: FloorCompositionV2
@@ -58,6 +75,9 @@ const compositions = [['single', '单层'], ['xray', '叠层透视'], ['world', 
 
 export function ViewportRail(props: ViewportRailProps) {
   const { viewMode, roofMode, onRoofModeChange, showGrid, showClearance, animateMap } = props
+  const onionSkinMode: OnionSkinMode = props.onionSkinMode ?? 'off'
+  const canOnionSkinBelow = !!props.canOnionSkinBelow
+  const canOnionSkinAbove = !!props.canOnionSkinAbove
   const viewport = resolveActiveViewport(props.viewMode, props.activeViewport)
   const viewpoints = props.audience === 'player' ? props.viewpoints.filter(v => v.visibility === 'public') : props.viewpoints
   const [expanded, setExpanded] = useState(false)
@@ -97,8 +117,8 @@ export function ViewportRail(props: ViewportRailProps) {
     <div className="sw-ws-rail-body" id={controlsId}>
       {viewport === '2d' ? <div className="sw-ws-rail-controls" role="group" aria-label="2D 视口">
         {props.onPlanQualityChange && <select className="sw-ws-story sw-plan-quality" aria-label="2D 画质"
-          value={viewMode === 'split' ? 'vector' : props.planQuality}
-          title={viewMode === 'split' ? '分屏使用矢量底图，切回平面恢复俯视画质' : '2D 画质'}
+          value={viewMode === 'split' ? (props.planQuality === 'sketch' ? 'sketch' : 'vector') : props.planQuality}
+          title={viewMode === 'split' ? '分屏使用 2D 平面底图，切回平面恢复俯视画质' : '2D 画质'}
           disabled={viewMode === 'split'}
           onChange={event => props.onPlanQualityChange?.(event.currentTarget.value as PlanQuality)}>
           {Object.entries(planQualities).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
@@ -116,7 +136,7 @@ export function ViewportRail(props: ViewportRailProps) {
           aria-pressed={showGrid} onClick={() => props.onGridChange(!showGrid)}>
           <Grid2X2 size={15} aria-hidden="true" />格线
         </button>
-        {viewMode === '2d' && props.planQuality && props.planQuality !== 'vector' ?
+        {viewMode === '2d' && isOrthoPlanQuality(props.planQuality) ?
           <select className="sw-ws-story" aria-label="俯视屋顶" value={roofMode}
             onChange={event => onRoofModeChange(event.currentTarget.value as RoofMode)}>
             {roofModes.map(([mode, label]) => <option value={mode} key={mode}>{label}</option>)}
@@ -137,6 +157,16 @@ export function ViewportRail(props: ViewportRailProps) {
           aria-pressed={!!props.showContours} onClick={() => props.onContoursChange?.(!props.showContours)}>
           <Mountain size={15} aria-hidden="true" />等高线
         </button>}
+        {props.audience === 'gm' && props.floorCount > 1 && props.onOnionSkinChange && (
+          <button type="button" className="sw-ws-button sw-ws-onion-skin" aria-label="跨层洋葱皮"
+            title="对照相邻楼层轮廓并吸附对齐"
+            aria-pressed={onionSkinMode !== 'off'}
+            disabled={onionSkinMode === 'off' && !canOnionSkinBelow && !canOnionSkinAbove}
+            onClick={() => props.onOnionSkinChange?.(nextOnionSkinMode(onionSkinMode, canOnionSkinBelow, canOnionSkinAbove))}>
+            <Layers size={15} aria-hidden="true" />
+            {onionSkinMode !== 'off' && props.onionSkinLabel ? `洋葱皮 · ${props.onionSkinLabel}` : '洋葱皮'}
+          </button>
+        )}
       </div> : <div className="sw-ws-rail-controls" role="group" aria-label="3D 视口">
           <button type="button" className="sw-ws-button" aria-label="镜头适应" onClick={() => props.onFit('3d')}>
             <Maximize2 size={15} aria-hidden="true" />适应

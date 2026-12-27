@@ -46,6 +46,9 @@ import { buildFluidFootprintMm, transformFluidSettingsMm } from './fluid.js'
 import { getMapTokenAssetIds } from './map-token.js'
 import type { NaturalSurfaceV2 } from './natural-surface.js'
 import { getPackPropLabel, isPackDefaultPropName } from './pack-labels.js'
+import { applyReorderEntityZ, type ZOrderDirection, type ZOrderTarget } from './reorder.js'
+import { planDuplicateRoom, type DuplicateRoomOptions } from './room-copy.js'
+import { carveRoomSpace as applyCarveRoomSpace, type RoomCarveInput, type RoomCarveResult } from './room-carve.js'
 import { applyRelationGroup, type RelationGroupRef } from './relations/baked-groups.js'
 import {
   applyBakeRoomFusion, applyPinDerivedRelation, applySetEntityAutoRelations, applySetRoomFusionMode,
@@ -76,7 +79,7 @@ import {
 import { insertWallJoint, moveWallJoint, removeWallJoint, type WallJointEnd } from './wall-joints.js'
 import { hasNonZeroHeightfield, isTrustedPublicBackdropProp, MAX_TERRAIN_LANDFORM_RUNS, MAX_TERRAIN_LANDFORMS, withFloorHeightfield } from './world.js'
 import type {
-  AssemblyV2, BoundsMm, BuildingV2, EmbeddedAssetV2, EnvironmentV2, FloorV2, FloorUnderlayV2, FluidSettingsV2, FrontageV2, Id, LightV2, NoteV2, OpeningAssetRefV2, OpeningStyleKind, OpeningV2, PathV2, PointMm, PrivacyMaskV2, PropV2,
+  AssemblyV2, BoundsMm, BuildingV2, DecalV2, EmbeddedAssetV2, EnvironmentV2, FloorV2, FloorUnderlayV2, FluidSettingsV2, FrontageV2, Id, LightV2, NoteV2, OpeningAssetRefV2, OpeningStyleKind, OpeningV2, PathV2, PointMm, PrivacyMaskV2, PropV2,
   MapTokenAppearanceV2, MaterialCategory, RoomV2, RoofSpecV2, SurfaceAssetRefV2, TacticalGridV2, TerrainAreaV2, TerrainHeightfieldV2, TerrainLandformEditV2,
   TokenFootprintV2, UserLayerV2,
   Visibility, WallStyleKind, WallV2, WorldDocumentV2, WorldViewV2,
@@ -84,6 +87,9 @@ import type {
 
 export type { AddRoomInput } from './topology.js'
 export type { BuildingStamp } from './building-stamp.js'
+export type { DuplicateRoomOptions } from './room-copy.js'
+export type { RoomCarveInput, RoomCarveResult } from './room-carve.js'
+export type { ZOrderDirection, ZOrderTarget } from './reorder.js'
 export type BatchEntityRef = { kind: 'prop' | 'light' | 'note'; id: Id }
 
 export interface CreateDistrictInput {
@@ -463,7 +469,15 @@ function batchIds(items: readonly BatchEntityRef[]) {
 
 function translateEntity<T extends MovableEntity>(doc: WorldDocumentV2, entity: T, offset: PointMm, rooms: RoomV2[], previousRooms = rooms): T | null {
   const positionMm = { x: entity.positionMm.x + offset.x, y: entity.positionMm.y + offset.y }
-  if ('text' in entity) return { ...entity, positionMm }
+  if ('text' in entity) {
+    return {
+      ...entity,
+      positionMm,
+      ...(entity.curvePointsMm?.length
+        ? { curvePointsMm: entity.curvePointsMm.map(pt => ({ x: pt.x + offset.x, y: pt.y + offset.y })) }
+        : {}),
+    }
+  }
   const room = rooms.findLast(candidate => pointInPolygonMm(positionMm, candidate.polygonMm))
   const previousRoom = previousRooms.find(candidate => candidate.id === entity.roomId)
     ?? previousRooms.findLast(candidate => pointInPolygonMm(entity.positionMm, candidate.polygonMm))
@@ -1093,6 +1107,15 @@ export class WorldStore {
     return this.getSnapshot() === before && this.setExtensionData(extensionId, next)
   }
 
+  private commitRelief(next: WorldDocumentV2): boolean {
+    const doc = this.getSnapshot()
+    // Only the affected districts need the planner. Keep the fast sculpt
+    // path for ordinary worlds without a terrain-dependent water district.
+    return this.districtPlanner && doc.districts?.some(d => d.kind === 'water' && (d.waterForm ?? 'auto') === 'auto')
+      ? this.change(null, () => next)
+      : this.commit(next)
+  }
+
   setEnvironment(patch: Partial<EnvironmentV2>): boolean {
     const doc = this.getSnapshot()
     assertSafeJsonKeys(patch)
@@ -1108,7 +1131,9 @@ export class WorldStore {
     for (const key of ['globalWaterLevelMm', 'sky', 'landscape', 'underwater'] as const) {
       if (environment[key] === undefined) delete environment[key]
     }
-    return !sameJsonValue(environment, doc.environment) && this.commit({ ...doc, environment })
+    if (sameJsonValue(environment, doc.environment)) return false
+    if (environment.globalWaterLevelMm !== doc.environment.globalWaterLevelMm) return this.commitRelief({ ...doc, environment })
+    return this.commit({ ...doc, environment })
   }
 
   setVisualModule<K extends VisualModule>(key: K, patch: Visuals3D[K] | null): boolean {
@@ -1265,7 +1290,7 @@ export class WorldStore {
     }
     const updated = withFloorHeightfield(floor, heightfield)
     if (clearLandforms) delete updated.terrainLandforms
-    return this.commit({ ...doc, floors: doc.floors.with(index, updated) })
+    return this.commitRelief({ ...doc, floors: doc.floors.with(index, updated) })
   }
 
   commitTerrainLandform(floorId: Id, edit: TerrainLandformEditV2): Id | null {
@@ -1293,7 +1318,7 @@ export class WorldStore {
       }
       if (sameJsonValue(heightfield, floor.heightfield) && sameJsonValue(all, previous)) return null
       const next = { ...withFloorHeightfield(floor, heightfield), terrainLandforms: all }
-      return this.commit({ ...doc, floors: doc.floors.with(index, next) }) ? id : null
+      return this.commitRelief({ ...doc, floors: doc.floors.with(index, next) }) ? id : null
     } catch {
       return null
     }
@@ -1338,6 +1363,19 @@ export class WorldStore {
       if (underlay === null) delete floor.underlay
       else floor.underlay = underlay
       return { ...doc, floors: doc.floors.with(index, floor) }
+    })
+  }
+
+  setFloorSubterraneanBackdrop(floorId: Id, enabled: boolean): boolean {
+    return this.change({ floorId, enabled }, doc => {
+      const index = doc.floors.findIndex(floor => floor.id === floorId)
+      if (index < 0) return this.fail('找不到指定的楼层')
+      const floor = doc.floors[index]
+      if (Boolean(floor.subterraneanBackdrop) === enabled) return null
+      const nextFloor: FloorV2 = { ...floor }
+      if (enabled) nextFloor.subterraneanBackdrop = true
+      else delete nextFloor.subterraneanBackdrop
+      return { ...doc, floors: doc.floors.with(index, nextFloor) }
     })
   }
 
@@ -1387,6 +1425,7 @@ export class WorldStore {
         buildings: doc.buildings.filter(keep), rooms: doc.rooms.filter(keep), walls: doc.walls.filter(keep),
         terrainAreas: doc.terrainAreas.filter(keep), paths: doc.paths.filter(keep), props: doc.props.filter(keep).map(detachRoom),
         lights: doc.lights.filter(keep).map(detachRoom), privacyMasks: doc.privacyMasks.filter(keep), notes: doc.notes.filter(keep),
+        ...(doc.decals && { decals: doc.decals.filter(keep) }),
       }
     })
   }
@@ -1586,6 +1625,31 @@ export class WorldStore {
       const next = reshapeRoomWithSharedWalls(doc, roomId, polygonMm, this.reservedIds, offset)
       return next && next !== doc ? this.encloseRoomPoints(next, roomId) : next
     })
+  }
+
+  duplicateRoom(roomId: Id, deltaMm?: PointMm, options?: DuplicateRoomOptions): Id | null {
+    return this.edit({ roomId, deltaMm, options }, doc => {
+      const planned = planDuplicateRoom(doc, roomId, deltaMm, options, this.reservedIds)
+      if (!planned) return this.fail('目标位置与现有房间重叠、已锁定或无法复制，请换一处空白位置重试。')
+      return { doc: this.encloseRoomPoints(planned.doc, planned.roomId), result: planned.roomId }
+    })
+  }
+
+  carveRoomSpace(input: RoomCarveInput): RoomCarveResult | null {
+    return this.edit(input, doc => {
+      if (!canAssignLayer(doc, input.layerId)) return this.fail('目标图层不存在或已锁定')
+      const carved = applyCarveRoomSpace(doc, input, this.reservedIds)
+      if (!carved) return null
+      let nextDoc = carved.doc
+      for (const roomId of carved.result.affectedRoomIds) {
+        nextDoc = this.encloseRoomPoints(nextDoc, roomId)
+      }
+      return { doc: nextDoc, result: carved.result }
+    })
+  }
+
+  reorderEntityZ(floorId: Id, target: ZOrderTarget, direction: ZOrderDirection): boolean {
+    return this.change({ floorId, target, direction }, doc => applyReorderEntityZ(doc, floorId, target, direction))
   }
 
   deleteRoom(roomId: Id): boolean {
@@ -2091,17 +2155,22 @@ export class WorldStore {
 
   private moveFloorShape(key: 'terrainAreas' | 'paths' | 'privacyMasks', id: Id, deltaMm: PointMm): boolean {
     return this.change(deltaMm, doc => {
-      const shapes: (TerrainAreaV2 | PathV2 | PrivacyMaskV2)[] = doc[key]
-      const index = shapes.findIndex(shape => shape.id === id)
-      if (index < 0) return null
-      const shape = shapes[index]
-      if ('layerId' in shape && isLayerLocked(doc, shape.layerId)) return null
       const offset = roundPointMm(deltaMm)
       if (!offset.x && !offset.y) return null
+      const shapes: (TerrainAreaV2 | PathV2 | PrivacyMaskV2)[] = doc[key]
+      const index = shapes.findIndex(shape => shape.id === id)
+      const district = key === 'terrainAreas' && doc.districts?.find(d => d.areaId === id)
+      if (index < 0) {
+        if (!district || district.domain?.kind !== 'outline' || isLayerLocked(doc, district.domain.layerId)) return null
+        const next = this.refreshSeparatedSeams(translateDistrict(doc, district, offset))
+        const polygon = district.domain.polygonMm.map(point => translatePointMm(point, offset))
+        return this.encloseFloorPoints(next, district.floorId, polygon)
+      }
+      const shape = shapes[index]
+      if ('layerId' in shape && isLayerLocked(doc, shape.layerId)) return null
       const move = (point: PointMm) => translatePointMm(point, offset)
       const moved = 'centerlineMm' in shape ? { ...shape, centerlineMm: shape.centerlineMm.map(move) }
         : 'kind' in shape ? translateTerrainArea(shape, offset) : { ...shape, polygonMm: shape.polygonMm.map(move) }
-      const district = key === 'terrainAreas' && doc.districts?.find(d => d.areaId === id)
       const shifted = { ...doc, [key]: shapes.with(index, moved) }
       if ('centerlineMm' in moved && moved.kind === 'bridge') {
         const ids = bridgeRailIds(doc.paths, doc.props, id)
@@ -2634,6 +2703,92 @@ export class WorldStore {
 
   deleteNote(id: Id): boolean {
     return this.deleteEntity('notes', id)
+  }
+
+  addDecal(input: NewEntity<DecalV2>): Id | null {
+    return this.edit(input, doc => {
+      if (!doc.floors.some(floor => floor.id === input.floorId)) return this.fail('找不到目标楼层')
+      if (!canAssignLayer(doc, input.layerId)) return this.fail('目标图层不存在或已锁定')
+      const id = this.entityId(doc, 'decal', input.id)
+      if (!id) return this.fail('该贴花 ID 已存在')
+      const decal: DecalV2 = {
+        ...input,
+        id,
+        positionMm: { x: Math.round(input.positionMm.x), y: Math.round(input.positionMm.y) },
+        widthMm: Math.max(200, Math.min(20_000, Math.round(input.widthMm))),
+        depthMm: Math.max(200, Math.min(20_000, Math.round(input.depthMm))),
+        rotationDeg: Number.isFinite(input.rotationDeg) ? input.rotationDeg : 0,
+        opacity: Math.max(0.15, Math.min(1, Number.isFinite(input.opacity) ? input.opacity : 0.88)),
+        seed: Math.round(Number.isFinite(input.seed) ? input.seed : 1),
+      }
+      return { doc: { ...doc, decals: [...(doc.decals ?? []), decal] }, result: id }
+    })
+  }
+
+  updateDecal(id: Id, patch: Partial<Omit<DecalV2, 'id' | 'floorId'>>): boolean {
+    return this.change({ id, patch }, doc => {
+      const decals = doc.decals ?? []
+      const index = decals.findIndex(item => item.id === id)
+      if (index < 0) return null
+      const current = decals[index]
+      if (isLayerLocked(doc, current.layerId)) return this.fail('目标图层已锁定，无法修改')
+      if (patch.layerId !== undefined && patch.layerId !== current.layerId && !canAssignLayer(doc, patch.layerId)) {
+        return this.fail('目标图层不存在或已锁定')
+      }
+      const next: DecalV2 = {
+        ...current,
+        ...patch,
+        positionMm: patch.positionMm
+          ? { x: Math.round(patch.positionMm.x), y: Math.round(patch.positionMm.y) }
+          : current.positionMm,
+        widthMm: patch.widthMm !== undefined
+          ? Math.max(200, Math.min(20_000, Math.round(patch.widthMm)))
+          : current.widthMm,
+        depthMm: patch.depthMm !== undefined
+          ? Math.max(200, Math.min(20_000, Math.round(patch.depthMm)))
+          : current.depthMm,
+        opacity: patch.opacity !== undefined
+          ? Math.max(0.15, Math.min(1, Number.isFinite(patch.opacity) ? patch.opacity : current.opacity))
+          : current.opacity,
+      }
+      if (patch.layerId === undefined && 'layerId' in patch) delete next.layerId
+      if (patch.tint === undefined && 'tint' in patch) delete next.tint
+      if (patch.label === undefined && 'label' in patch) delete next.label
+      return { ...doc, decals: decals.with(index, next) }
+    })
+  }
+
+  moveDecals(floorId: Id, ids: readonly Id[], deltaMm: PointMm): boolean {
+    return this.change({ floorId, ids, deltaMm }, doc => {
+      if (!Number.isFinite(deltaMm.x) || !Number.isFinite(deltaMm.y)) return null
+      const dx = Math.round(deltaMm.x)
+      const dy = Math.round(deltaMm.y)
+      if (dx === 0 && dy === 0) return null
+      const decals = doc.decals ?? []
+      const idSet = new Set(ids)
+      let changed = false
+      const next = decals.map(item => {
+        if (item.floorId !== floorId || !idSet.has(item.id) || isLayerLocked(doc, item.layerId)) return item
+        changed = true
+        return { ...item, positionMm: { x: item.positionMm.x + dx, y: item.positionMm.y + dy } }
+      })
+      return changed ? { ...doc, decals: next } : null
+    })
+  }
+
+  deleteDecal(id: Id): boolean {
+    return this.deleteDecals([id])
+  }
+
+  deleteDecals(ids: readonly Id[]): boolean {
+    return this.change({ ids }, doc => {
+      const decals = doc.decals ?? []
+      const idSet = new Set(ids)
+      if (!decals.some(item => idSet.has(item.id))) return null
+      const remaining = decals.filter(item => !idSet.has(item.id) || isLayerLocked(doc, item.layerId))
+      if (remaining.length === decals.length) return this.fail('目标图层已锁定，无法删除')
+      return { ...doc, decals: remaining }
+    })
   }
 
   batchMoveEntities(floorId: Id, items: readonly BatchEntityRef[], deltaMm: PointMm): boolean {

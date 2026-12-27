@@ -23,6 +23,13 @@ const facadeStyles: Record<WallStyleKind, FacadeStyle3D> = {
     corner: { kind: 'post', color: '#8e836f', widthMm: 213, reliefMm: 49 },
     baseWeathering: { stainColor: '#908775', mossColor: '#758773', patchesPerMeter: 0.42 },
   },
+  'dungeon-stone': {
+    corner: { kind: 'quoins', color: '#454950', widthMm: 270, reliefMm: 48 },
+    baseWeathering: { stainColor: '#292d34', mossColor: '#3f5140', patchesPerMeter: 0.72 },
+  },
+  'cavern-rock': {
+    baseWeathering: { stainColor: '#342f2a', mossColor: '#42533e', patchesPerMeter: 0.68 },
+  },
 }
 
 export function createOceanArchipelagoPack(): ThemePack3D<typeof THREE, THREE.Object3D, THREE.Texture> {

@@ -1023,6 +1023,17 @@ export const BUILTIN_OPENING_PRESETS: readonly BuiltinOpeningPresetMeta[] = [
     defaultSillMm: 0,
   },
   {
+    id: 'cavern-mouth',
+    kind: 'door',
+    name: '山洞敞口',
+    description: '无门扇的自然岩壁洞口，向野外草林或地城自由打通',
+    roles: ['door', 'architecture'],
+    tags: ['自然', '石材', '奇幻', '建筑'],
+    defaultWidthMm: 1800,
+    defaultHeightMm: 2500,
+    defaultSillMm: 0,
+  },
+  {
     id: 'gate',
     kind: 'door',
     name: '城门/铁门',

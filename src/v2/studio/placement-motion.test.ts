@@ -40,3 +40,29 @@ describe('placement motion', () => {
     expect(placementMotion(before, { ...view, sourceId: 'another' })).toBeUndefined()
   })
 })
+
+it('uses bounded spatial groups and ghost samples without touching the source world', () => {
+  const doc = createBlankWorld({ theme: 'outdoor' })
+  const forest = { ...doc, props: Array.from({ length: 400 }, (_, index) => ({
+    id: 'tree-' + index, floorId: 'ground', name: 'Pine', category: 'pine-tree' as const, elevationMm: 0,
+    positionMm: { x: (index % 20) * 900, y: Math.floor(index / 20) * 900 }, rotationDeg: 0, layer: 'canopy' as const,
+    sizeMm: { width: 800, depth: 800, height: 3000 }, visibility: 'public' as const,
+  })) }
+  const view = filterWorldForAudience(forest, 'gm')
+  const frozen = JSON.stringify(forest)
+  const added = placementMotion(doc, view)!
+  const frame = added(20)!
+  expect(frame.size).toBe(400)
+  expect(new Set(frame.values()).size).toBeLessThanOrEqual(108)
+  expect(new Set(frame.values()).size).toBeGreaterThan(8)
+  expect([...frame.values()].every(p => p.alpha === 0)).toBe(true)
+  added(720)
+  expect(new Set([...frame.values()].map(p => p.progress)).size).toBeGreaterThan(3)
+  expect(added(1000)).toBeUndefined()
+  const clear = placementMotion(forest, filterWorldForAudience(doc, 'gm'))!
+  const collapse = clear(0)!
+  expect('stage' in collapse && (collapse.stage as { ghosts: unknown[] }).ghosts).toHaveLength(180)
+  expect(clear(220)).toBeUndefined()
+  expect(placementMotion(doc, { ...view, environment: { ...view.environment, artStyle2D: 'lineArt' } })).toBeUndefined()
+  expect(JSON.stringify(forest)).toBe(frozen)
+})

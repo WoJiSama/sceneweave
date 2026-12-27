@@ -26,7 +26,7 @@
 
 .sw-export-image-layout {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(230px, 268px);
+  grid-template-columns: minmax(0, 1fr) minmax(240px, 286px);
   align-items: start;
   gap: 14px;
 }
@@ -60,7 +60,16 @@
 .sw-export-image-actions .sw-player-download { text-decoration: none; }
 .sw-player-download[aria-disabled="true"] { opacity: .55; cursor: wait; }
 
-.sw-export-image-settings .sw-field { margin-block: 3px 8px; }
+.sw-export-image-settings {
+  display: grid;
+  gap: 8px;
+  max-height: min(68dvh, 660px);
+  overflow-y: auto;
+  padding-right: 2px;
+  scrollbar-width: thin;
+}
+
+.sw-export-image-settings .sw-field { margin-block: 3px 6px; }
 .sw-export-image-settings fieldset > .sw-button { margin-bottom: 5px; }
 
 .sw-export-checks {
@@ -76,6 +85,31 @@
   font-size: .8rem;
 }
 
+.sw-export-print-tiles .sw-export-tile-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.sw-export-tile-readout {
+  margin: 2px 0 7px;
+  font-size: .78rem;
+  line-height: 1.4;
+}
+
+.sw-export-tile-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.sw-export-tile-actions > .sw-button {
+  flex: 1 1 auto;
+  justify-content: center;
+  font-size: .78rem;
+  padding-inline: 8px;
+}
+
 .sw-export-other {
   display: grid;
   gap: 8px;
@@ -86,4 +120,5 @@
 @media (max-width: 650px) {
   .sw-export-image-layout { grid-template-columns: minmax(0, 1fr); }
   .sw-export-preview-column .sw-player-image { block-size: 40dvh; }
+  .sw-export-image-settings { max-height: none; overflow-y: visible; }
 }

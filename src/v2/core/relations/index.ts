@@ -70,6 +70,13 @@ export function buildRecordsByEntityId(
 export function resolveWorldRelations(source: WorldViewV2, reservedDoorWalls?: ReadonlySet<Id>): WorldViewV2 {
   const view = suppressGmHiddenBackdropProps(source)
   const config = resolveRelationsConfig(view.relations)
+  // New streams opt into crossings locally. Keep legacy water, unrelated rules and
+  // an explicit map-level opt-out unchanged. This view was already audience-filtered.
+  const guardOnly = view.relations?.spatialVersion && !view.relations.enabled
+    && view.relations.districtCrossings !== false && view.relations.autoBridge === undefined
+  const localCrossings = (!view.relations || guardOnly) && view.paths.some(p => p.kind === 'road' && p.autoBridge !== false)
+    && view.terrainAreas.some(a => a.kind === 'water' && a.autoCrossings)
+  if (localCrossings) config.enabled = config.autoBridge = true
   const join = config.autoPropJoin || view.props.some(prop => prop.bakedJoinGroup)
   const merge = config.autoWaterMerge || view.terrainAreas.some(area => area.bakedWaterGroup)
   const piersEnabled = config.autoWaterfront || view.rooms.some(room => room.bakedWaterGroup)
@@ -108,7 +115,11 @@ export function resolveWorldRelations(source: WorldViewV2, reservedDoorWalls?: R
   }
 
   // Pass 2: Paths, bridges/jetties, wall archways/low fences, slope stairs, road junctions
-  const pathResult = solvePathAndWallRelations(intermediateView, config, {
+  const crossingView = localCrossings ? { ...intermediateView,
+    terrainAreas: intermediateView.terrainAreas.filter(a => a.kind !== 'water' || a.autoCrossings),
+    derivedRelations: undefined,
+  } : intermediateView
+  const pathResult = solvePathAndWallRelations(crossingView, config, {
     wallSourceIds: roomResult.wallSourceIds,
     reservedDoorWalls,
   })

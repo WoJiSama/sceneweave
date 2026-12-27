@@ -1,6 +1,7 @@
 import { boundsOfPointsMm, ringsOverlap, wallsConflict } from './assembly-geometry.js'
 import { pointInPolygonMm } from './audience.js'
 import { mapBuildingOverridePositions } from './building-attributes.js'
+import { transformFluidSettingsMm } from './fluid.js'
 import { translatePointMm } from './drawing.js'
 import { getTokenFootprintMm } from './map-token.js'
 import { sameJsonValue } from './safe-json.js'
@@ -26,9 +27,11 @@ export function districtForestRole(district: DistrictV2, props: ReadonlyMap<Id, 
 export function districtGround(doc: WorldDocumentV2, district: DistrictV2): TerrainAreaV2 | undefined {
   const { areaId, floorId, domain } = district
   if (domain?.kind !== 'outline') return doc.terrainAreas.find(a => a.id === areaId && a.floorId === floorId && a.kind === 'ground')
+  const floor = doc.floors.find(f => f.id === floorId)
+  if (!floor) return undefined
   return { id: areaId, floorId, kind: 'ground', polygonMm: domain.polygonMm, material: 'ground-grass', priority: 0,
     visibility: domain.visibility ?? 'public', layerId: domain.layerId, spaceId: domain.spaceId,
-    elevationMm: domain.elevationMm ?? doc.floors.find(f => f.id === floorId)?.elevationMm ?? 0 }
+    elevationMm: domain.elevationMm ?? floor.elevationMm }
 }
 
 /** A seam stays put when collinear vertices are inserted or removed. */
@@ -58,7 +61,7 @@ export function pinMember(member: DistrictMemberV2): DistrictMemberV2 {
   return { ...rest, pinned: true }
 }
 
-export type DistrictEdit = Pick<DistrictV2, 'areaId' | 'kind' | 'side' | 'density' | 'seed' | 'roadId' | 'pattern' | 'generationPacks'> & {
+export type DistrictEdit = Pick<DistrictV2, 'areaId' | 'kind' | 'side' | 'density' | 'seed' | 'roadId' | 'pattern' | 'generationPacks' | 'waterForm' | 'plateauHeightMm'> & {
   /** Explicit role changes override an existing forest's saved role. */
   forestRole?: 'backdrop' | 'solid'
   patternAssets?: WorldDocumentV2['assets']
@@ -111,6 +114,12 @@ export function trackDistrictEdits(before: WorldDocumentV2, next: WorldDocumentV
   const oldWalls = wallsByRoom(before.walls), walls = wallsByRoom(next.walls)
   const oldGround = new Map(before.terrainAreas.map(a => [a.id, a]))
   const newGround = new Map(next.terrainAreas.map(a => [a.id, a]))
+  const oldSurfaces = new Map([...before.terrainAreas, ...before.escarpments ?? [], ...before.paths].map(a => [a.id, a]))
+  const newSurfaces = {
+    terrain: newGround,
+    escarpment: new Map(next.escarpments?.map(a => [a.id, a])),
+    path: new Map(next.paths.map(a => [a.id, a])),
+  }
   const occupants = [...next.props, ...next.lights]
   const occupied = new Set(occupants.map(p => p.roomId))
   const editedInteriors = new Set<Id>()
@@ -147,6 +156,17 @@ export function trackDistrictEdits(before: WorldDocumentV2, next: WorldDocumentV
           return { kind: member.kind, slot: member.slot, clearedId: yard ? undefined : id }
         }
         return !member.pinned && !sameJsonValue(oldGround.get(id), yard) ? { ...member, pinned: true } : member
+      }
+      if (member.kind === 'terrain' || member.kind === 'escarpment' || member.kind === 'path') {
+        const current = newSurfaces[member.kind].get(id)
+        const previous = oldSurfaces.get(id)
+        if (!current || current.floorId !== ground.floorId) {
+          const points = previous && ('guideMm' in previous ? previous.guideMm :
+            'centerlineMm' in previous ? previous.centerlineMm : previous.polygonMm)
+          const { pinned: _pinned, entityId: _id, ...binding } = member
+          return { ...binding, clearedId: current ? undefined : id, clearedAnchorMm: points?.[0] }
+        }
+        return !member.pinned && !sameJsonValue(previous, current) ? pinMember(member) : member
       }
       const prop = member.kind === 'prop'
       const current = prop ? props.get(id) : rooms.get(id)
@@ -209,12 +229,18 @@ export function translateDistrict(doc: WorldDocumentV2, district: DistrictV2, of
     members.has(item.id) || item.roomId && members.has(item.roomId) ? { ...item, positionMm: move(item.positionMm) } : item
   return {
     ...doc, rooms, walls, props: doc.props.map(moveObject), lights: doc.lights.map(moveObject),
-    terrainAreas: doc.terrainAreas.map(a => members.has(a.id) ? { ...a, polygonMm: a.polygonMm.map(move) } : a),
+    terrainAreas: doc.terrainAreas.map(a => members.has(a.id) ? { ...a, polygonMm: a.polygonMm.map(move),
+      ...(a.fluid && { fluid: transformFluidSettingsMm(a.fluid, move) }) } : a),
+    ...(doc.escarpments && { escarpments: doc.escarpments.map(c => members.has(c.id) ? { ...c, guideMm: c.guideMm.map(move) } : c) }),
     buildings: doc.buildings.map(b => b.roomIds.some(id => members.has(id)) ? { ...b, roof: roof(b.roof),
       ...(b.profile && { profile: mapBuildingOverridePositions(b.profile, move) }) } : b),
-    paths: doc.paths.map(p => p.id === district.roadId ? { ...p, centerlineMm: p.centerlineMm.map(move) } : p),
+    paths: doc.paths.map(p => (p.id === district.roadId || members.has(p.id)) ? { ...p, centerlineMm: p.centerlineMm.map(move) } : p),
     districts: doc.districts!.map(d => d !== district ? d : { ...d, anchorMm: move(d.anchorMm),
-      members: d.members.map(m => m.clearedAnchorMm ? { ...m, clearedAnchorMm: move(m.clearedAnchorMm) } : m),
+      ...(d.domain?.kind === 'outline' && { domain: { ...d.domain, polygonMm: d.domain.polygonMm.map(move) } }),
+      members: d.members.map((m): DistrictMemberV2 => ({
+        ...m, ...(m.clearedAnchorMm && { clearedAnchorMm: move(m.clearedAnchorMm) }),
+        ...(m.seamEdgeMm && { seamEdgeMm: [move(m.seamEdgeMm[0]), move(m.seamEdgeMm[1])] }),
+      })),
       roadAnchorMm: d.roadAnchorMm && move(d.roadAnchorMm) }),
   }
 }
@@ -275,7 +301,10 @@ export function refreshDistricts(
 ) {
   if (!before.districts?.length || next.districts !== before.districts) return next
   const tracked = trackDistrictEdits(before, next)
-  if (before.paths === next.paths && before.terrainAreas === next.terrainAreas && before.rooms === next.rooms &&
+  const changedWaterLevel = before.environment.globalWaterLevelMm !== next.environment.globalWaterLevelMm
+  const priorFields = new Map(before.floors.map(f => [f.id, f.heightfield]))
+  const changedFields = new Set(next.floors.filter(f => priorFields.get(f.id) !== f.heightfield).map(f => f.id))
+  if (!changedWaterLevel && !changedFields.size && before.escarpments === next.escarpments && before.paths === next.paths && before.terrainAreas === next.terrainAreas && before.rooms === next.rooms &&
     before.walls === next.walls && before.props === next.props && before.buildings === next.buildings &&
     before.privacyMasks === next.privacyMasks && before.grid === next.grid) return tracked
   const changes = changedFootprints(before, next)
@@ -291,7 +320,13 @@ export function refreshDistricts(
     if ((area.layerId && locked.has(area.layerId)) || (road?.layerId && locked.has(road.layerId))) continue
     const changedRoad = road && (previousRoad.widthMm !== road.widthMm ||
       !sameJsonValue(previousRoad.centerlineMm, road.centerlineMm))
-    if (!reshaped && !changedRoad && !changedSurface &&
+    // Re-evaluate automatic water in the same command as a terrain edit.
+    // Never replace a hand-edited shoreline or a manually removed surface.
+    const changedRelief = district.kind === 'water' && (district.waterForm ?? 'auto') === 'auto'
+      && district.members.some(m => m.slot === 'eco:water:surface:0' && m.entityId && !m.pinned)
+      && (changedWaterLevel || changedFields.has(area.floorId) || before.escarpments !== next.escarpments
+        || before.terrainAreas !== next.terrainAreas)
+    if (!reshaped && !changedRoad && !changedSurface && !changedRelief &&
       !district.members.some(m => m.seamEdgeMm && !seamIntact(next, area, m.seamEdgeMm))) {
       const b = boundsOfPointsMm(area.polygonMm)!
       // Editing a house or its furnishings must not regenerate the same street around it.

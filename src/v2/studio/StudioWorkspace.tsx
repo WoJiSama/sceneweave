@@ -7,20 +7,20 @@ import type { PointerEvent as ReactPointerEvent, ReactNode } from 'react'
 import type { BufferGeometry, Material, Object3D, Texture } from 'three'
 import {
   defaultPlanViewSliceConfig, hasPlanElevation, resolvePlanViewSlice, type PlanViewSliceConfig,
-  ARCHIVE_LIMITS, ATMOSPHERE_MOODS, buildDefaultPropSightlinesMm, collectViewPackIds, computeClearanceWarnings, defaultWeatheringForPack, districtForestRole, emptyPlayerView, filterWorldForAudience, visibleAudienceFloors, getPackPropLabel, inspectImageBytes as inspectStaticImageBytes,
-  clampOpeningOnWall, createNaturalSurface, footprintInside, getAssemblyFocus, getTacticalGrid, getTokenFootprintMm, isBuildingLocked, isLayerLocked, matchesConstructionSite, MAX_NATURAL_STROKES, PackRegistry, pointInPolygonMm,
-  adaptsVegetation, canAdaptVegetation, joinedPropIds, layoutBuildingDetails, moodEnvironmentPatch, propFixtureGlow, relationGroupIds, resolveAssemblyLayerId, resolveLookStyle, resolveMood, resolveWeathering, sameJsonValue, setNaturalSurfacePreset, wallLengthMm, WorldStore, type BatchEntityRef, type RelationGroupRef,
+  ARCHIVE_LIMITS, ATMOSPHERE_MOODS, buildDefaultPropSightlinesMm, collectViewPackIds, computeClearanceWarnings, DECAL_KIND_LABELS, defaultCarveDefaults, defaultWeatheringForPack, districtForestRole, emptyPlayerView, extractNearestHostCurveMm, filterWorldForAudience, visibleAudienceFloors, getMapStylePreset, getPackPropLabel, getStoryDecalPreset, inspectImageBytes as inspectStaticImageBytes,
+  clampOpeningOnWall, createNaturalSurface, footprintInside, getAssemblyFocus, getTacticalGrid, getTokenFootprintMm, isBuildingLocked, isLayerLocked, MAP_STYLE_PRESETS, matchesConstructionSite, MAX_NATURAL_STROKES, nextEncounterPinNumber, PackRegistry, pointInPolygonMm, STORY_DECAL_PRESETS,
+  adaptsVegetation, canAdaptVegetation, joinedPropIds, layoutBuildingDetails, moodEnvironmentPatch, propFixtureGlow, relationGroupIds, resolveAssemblyLayerId, resolveLookStyle, resolveMapStylePresetId, resolveMood, resolveWeathering, sameJsonValue, setNaturalSurfacePreset, wallLengthMm, WorldStore, type BatchEntityRef, type RelationGroupRef,
 } from '@sceneweave/core'
 import type {
   CreateDistrictInput, DistrictEdit, DistrictV2,
-  ArtStyle2D, AssetUsageRole, AtmosphereMood, Audience, AudienceSceneV2, BoundsMm, BuildingV2, CameraViewpointV2, FloorCompositionV2, DerivedRelationRecordV2, EmbeddedAssetV2, EnvironmentV2, FloorUnderlayV2, FloorV2, FluidSettingsV2, Id, MapTokenPlacementV2, MaterialCategory, NoteV2, OpeningAssetRefV2, OpeningV2, PathV2, PointMm, PropV2,
-  FrontageV2, LightingLook, NaturalSeasonV2, NaturalSurfaceV2, RenderProfilePreference, RoofMaterialKind, RoofMode, RoomFusionModeV2, StageMode3D, SurfaceAssetRefV2, TimeOfDay, TokenFootprintV2, TownRoofTone, Visibility, WallStyleKind, WeatheringLevel, WorldDocumentV2, WorldViewV2,
+  ArtStyle2D, AssetUsageRole, AtmosphereMood, Audience, AudienceSceneV2, BoundsMm, BuildingV2, CameraViewpointV2, DecalKind, FlagshipMapStyleId, FloorCompositionV2, DerivedRelationRecordV2, EmbeddedAssetV2, EnvironmentV2, FloorUnderlayV2, FloorV2, FluidSettingsV2, Id, MapLetteringStyle, MapTokenPlacementV2, MaterialCategory, NotePinTone, NoteV2, OpeningAssetRefV2, OpeningV2, PathV2, PointMm, PropV2,
+  FrontageV2, LightingLook, NaturalSeasonV2, NaturalSurfaceV2, RenderProfilePreference, RoofMaterialKind, RoofMode, RoomCarveKind, RoomFusionModeV2, StageMode3D, SurfaceAssetRefV2, TimeOfDay, TokenFootprintV2, TownRoofTone, Visibility, WallStyleKind, WeatheringLevel, WorldDocumentV2, WorldViewV2,
 } from '@sceneweave/core'
 import {
   PlanLayerCache2D, roundTowerDraft, SceneweaveCanvas2DEditor, snapPointMm, snapToBoardMm, togglePlanSelection, visibleLayerView2D, type Canvas2DEditorOptions, type DrawShapeMode, type Editor2DCallbacks, type EditorDraft2D, type HitResult2D,
-  type FluidEditMode2D, type NaturalBrushConfig2D, type PointDraftState2D, type PropScatterConfig2D, type SnapMode2D, type SnapStepMm, type Tool2D, type WallDrawMode,
+  type FluidEditMode2D, type NaturalBrushConfig2D, type OnionSkinConfig2D, type PointDraftState2D, type PropScatterConfig2D, type SnapMode2D, type SnapStepMm, type Tool2D, type WallDrawMode,
 } from '@sceneweave/render-canvas2d'
-import { beginTerrainStroke, createNaturalRelief, createSupportEditPolicy, floodLowlands, getFluidSurfaceElevationMm, gradeRoad, gradeTerrain,
+import { analyzeRegionHydrology, beginTerrainStroke, createNaturalRelief, createSupportEditPolicy, floodLowlands, getFluidSurfaceElevationMm, gradeRoad, gradeTerrain,
   NO_SUPPORT_PLANE, type SupportDiagnostic,
   hasNonZeroHeightfield, heightfieldFromGrayscale, mapClock, timeAnchors, reliefBounds, resolveFluidSettings, type TerrainAnalysis } from '@sceneweave/terrain'
 import { defaultSculpt, Grading, RoadGrading, SculptPanel, SculptQuickBar, SeaLevel, type TerrainOperation } from './TerrainTools.js'
@@ -46,17 +46,19 @@ import { MapDrawingSession } from './map-drawing-session.js'
 import { MapLabelEditor } from './MapLabels.js'
 import type { MapLabelMode } from '@sceneweave/core'
 import { DrawingOptions } from './DrawingOptions.js'
-import { districtBounds, fillElasticCavity, FILL_VARIANT_SEEDS, planDistrict, planRoomFurnishing, ROOM_FURNISH_PURPOSES, type RoomFurnishPurpose } from '@sceneweave/generators'
+import { defaultFurnishPurposeForCarveKind, districtBounds, fillElasticCavity, FILL_VARIANT_SEEDS, planDistrict, planRoomFurnishing, ROOM_FURNISH_PURPOSES, type RoomFurnishPurpose } from '@sceneweave/generators'
 import { placementMotion } from './placement-motion.js'
 import { groundOnly, groundProjection, placementChecks } from './placement-support.js'
 import { PlanElevationNotice } from './workspace/PlanElevationControl.js'
 import { PlanHandleLayer, planSelectionCovered } from './PlanHandleLayer.js'
 import { categories, categoryOf, MapToolRail, railTools, ToolChoices, type Category } from './MapToolRail.js'
 import {
-  DistrictActions, DistrictCutInsertBar, DistrictInlineBar, ToolContextBar, ViewportRail, WorkspaceFooter, WorkspaceTopBar,
-  atmospherePeriod, readWorkspaceLayout, saveWorkspaceLayout, shouldAutoOpenLeftPanel,
-  type DistrictDrawingSettings, type DistrictInlineBarProps, type SelectionOwner, type WorkspaceIntent, type WorkspaceLayout, type WorkspaceMenu,
+  CanvasContextMenu, CarveBarControls, DecalBarControls, DISTRICT_ECOLOGIES, DistrictActions, DistrictCutInsertBar, DistrictInlineBar, LinearPropControls, NoteBarControls, ToolContextBar, ViewportRail, WorkspaceFooter, WorkspaceTopBar,
+  atmospherePeriod, nextOnionSkinMode, readWorkspaceLayout, saveWorkspaceLayout, shouldAutoOpenLeftPanel,
+  type CarveOperation, type CarveShape, type DistrictDrawingSettings, type DistrictInlineBarProps, type NoteToolMode, type OnionSkinMode, type SelectionOwner, type WorkspaceIntent, type WorkspaceLayout, type WorkspaceMenu,
 } from './workspace/index.js'
+import { describeHit2D, sampleEyedropperTarget, type EyedropperSample } from './eyedropper.js'
+import { getLinearPropPreset, LINEAR_PROP_PRESETS, planLinearPropPlacements, type LinearPropPresetId } from './linear-prop-presets.js'
 import './workspace/workspace.css'
 import { RenderQualityPopover, selectQualityPreset } from './workspace/RenderQualityPopover.js'
 export { readWorkspaceLayout } from './workspace/workspace-layout.js'
@@ -91,7 +93,7 @@ import { FeedbackOverlay } from './FeedbackOverlay.js'
 import { PRESET_ASSET_TAGS, ROLE_LABELS } from './pack-asset-metadata.js'
 import { bakePersonalModelThumbnails, requestLazyModelThumb } from './thumb-baker.js'
 import {
-  LightInspector, LightToolPresets, MultiInspector, NoteInspector, OpeningInspector, OpeningToolPresets,
+  DecalInspector, LightInspector, LightToolPresets, MultiInspector, NoteInspector, OpeningInspector, OpeningToolPresets,
   PathInspector, PrivacyMaskInspector, PropInspector, RoomInspector, TerrainInspector, WallInspector, WaterExtraFields,
   type LightToolPreset, type MultiSelectionSummaryItem, type OpeningToolPreset,
 } from './inspector/index.js'
@@ -111,7 +113,7 @@ import { DEFAULT_FLUID_BANK_BRUSH, DEFAULT_FLUID_PREVIEW, FluidCreationControls,
 } from './FluidInspector.js'
 import './prop-catalog.css'
 import { bindingKey, inControl, keyLabel, useMapNavigation } from './use-map-navigation.js'
-import { controlPreference, controlPresets, planPreference, planQualities, renderProfilePreference, type ControlPreset, type PlanQuality } from './viewport-preferences.js'
+import { controlPreference, controlPresets, isOrthoPlanQuality, planPreference, planQualities, renderProfilePreference, type ControlPreset, type PlanQuality } from './viewport-preferences.js'
 import { Check as SpatialCheck, Metres, SpaceField } from './SpatialFields.js'
 import type { SpatialTool } from './spatial-tools-model.js'
 import { escarpmentPlacementSupport, hasPublicPortalSource, openingNavigation, openingView, planConstructionSite, preparePlayerSwitch, projectWorkspace, workspaceProjection, workspaceProjectionWithLook, workspacePublicScene,
@@ -288,8 +290,23 @@ function PersonalAssetEditBody({ item, onSave, onDelete, onCancel }: {
 }
 
 type ContextTarget = Parameters<NonNullable<Editor2DCallbacks['onContextMenu']>>[0]
+type WorkspaceClipboard = { kind: 'batch'; items: BatchEntityRef[] } | { kind: 'room'; roomId: Id }
 function isMovable(hit: HitResult2D): hit is BatchEntityRef {
   return hit.kind === 'prop' || hit.kind === 'light' || hit.kind === 'note'
+}
+function floorCodeLabel(index: number): string {
+  return index < 0 ? 'B' + -index : index + 1 + 'F'
+}
+function polygonCenterMm(points: readonly PointMm[]): PointMm | null {
+  if (!points.length) return null
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity
+  for (const p of points) {
+    if (p.x < minX) minX = p.x
+    if (p.x > maxX) maxX = p.x
+    if (p.y < minY) minY = p.y
+    if (p.y > maxY) maxY = p.y
+  }
+  return { x: Math.round((minX + maxX) / 2), y: Math.round((minY + maxY) / 2) }
 }
 
 export type StudioSaveStatus = { kind: 'saved' | 'temporary' | 'saving' | 'preview' } | { kind: 'error'; message: string }
@@ -302,7 +319,7 @@ const templateRotations = [0, 1, 2, 3] as const
 const tabs: Record<StudioPanelTab, string> = {
   inspect: '属性', layers: '图层', scene: '场景', extensions: '扩展',
 }
-const districtLabels: Record<DistrictV2['kind'], string> = { meadow: '草地', forest: '森林', village: '住宅区' }
+const districtLabels = Object.fromEntries(DISTRICT_ECOLOGIES.map(([kind, label]) => [kind, label]))
 const surfaceModes: Record<SurfaceTextureMode, string> = { 'blend-2d': '2D 血脉融合', 'pure-3d': '纯 3D PBR' }
 const artStyles: Record<ArtStyle2D, string> = { original: '原画', handDrawn: '手绘', tea: '茶绘', lineArt: '线稿' }
 const times: Record<TimeOfDay, string> = { dawn: '清晨', noon: '正午', dusk: '黄昏', night: '深夜' }
@@ -320,10 +337,12 @@ const pathMaterials = { ...floorMaterials, ...roadMaterials, 'bridge-timber': '�
 const pathNames: Record<PathV2['kind'], string> = { road: '道路', bridge: '桥梁', stairs: '楼梯', ramp: '坡道' }
 const wallStyles: Record<WallStyleKind, string> = {
   'tavern-masonry': '酒馆砌石', 'timber-cabin': '木屋原木', 'ruins-stone': '遗迹石墙', 'plaster-timber': '灰泥木架',
+  'dungeon-stone': '地城深石', 'cavern-rock': '天然岩壁',
 }
 const terraces = { auto: '自动搭配', ...terraceNames } as const
 const townWalls: Record<WallStyleKind, string> = {
   'plaster-timber': '半木构抹灰', 'tavern-masonry': '石砌墙裙', 'ruins-stone': '风化石砌', 'timber-cabin': '原木叠墙',
+  'dungeon-stone': '地城深石', 'cavern-rock': '天然岩壁',
 }
 const PackSwitchDialog = lazy(() => import('./StudioModals.js').then(module => ({ default: module.StudioDialog })))
 const roofMaterials: Record<RoofMaterialKind, string> = {
@@ -347,7 +366,7 @@ const toolHints: Record<Tool2D, string> = {
   terrain: '拖出地面区域', water: '拖出水域', road: '逐点绘制 · 双击或 Enter 完成', bridge: '逐点绘制 · 双击或 Enter 完成',
   stairs: '逐点绘制楼梯 · 双击或 Enter 完成', ramp: '逐点绘制坡道 · 双击或 Enter 完成', 'terrain-sculpt': '拖动雕塑地形',
   'nature-brush': '拖动绘制地表 · 松开应用笔画 · Esc 取消当前笔画',
-  'prop-scatter': '拖动笔刷批量撒点 · 单步撤销', prop: '点击放置 · 可旋转印章', light: '点击放置光源', mask: '拖出玩家遮罩', note: '点击放置注记',
+  'prop-scatter': '拖动笔刷批量撒点 · 单步撤销', 'prop-line': '按住拖出路径沿线连续铺设物件 · 单步撤销', prop: '点击放置 · 可旋转印章', decal: '点击铺设故事贴花 · R 旋转 · 单步撤销', light: '点击放置光源', mask: '拖出玩家遮罩', note: '点击放置图钉/注记 · 弯曲地名模式下拖出弧线',
 }
 
 const scatterPresets = { forest: '林地树丛', meadow: '草地花灌', rocks: '乱石废墟', camp: '营地杂物', current: '当前物件' }
@@ -359,7 +378,7 @@ const snapSteps: readonly SnapStepMm[] = [1000, 500, 250, 100]
 const placementModes: Record<PropPlacementMode3D, string> = { auto: '自动', ground: '贴地', surface: '桌面', wall: '贴墙' }
 function isPathTool(tool: Tool2D): tool is PathV2['kind'] { return Object.hasOwn(pathNames, tool) }
 
-const geometryCollections = ['layers', 'floors', 'buildings', 'rooms', 'walls', 'terrainAreas', 'paths', 'props', 'lights', 'privacyMasks', 'notes', 'assets', 'enclosures', 'excavations', 'escarpments'] as const
+const geometryCollections = ['layers', 'floors', 'buildings', 'rooms', 'walls', 'terrainAreas', 'paths', 'props', 'decals', 'lights', 'privacyMasks', 'notes', 'assets', 'enclosures', 'excavations', 'escarpments'] as const
 const lightingLookLabels: Record<LightingLook, string> = { miniature: '清透微缩', monumental: '史诗巨构' }
 
 // Studio reads the URL before loading the renderer. Keep this in sync with a4-contract.ts.
@@ -932,14 +951,31 @@ function bindCanvasTouches(viewport: HTMLDivElement | null) {
   return () => viewport.removeEventListener('touchmove', preventFling)
 }
 
-type DistrictPatch = Partial<Pick<DistrictV2, 'kind' | 'density' | 'seed'>>
+type DistrictPatch = Partial<Pick<DistrictV2, 'kind' | 'density' | 'seed' | 'waterForm' | 'plateauHeightMm'>>
 
 function districtRule(district: DistrictV2, patch: DistrictPatch): DistrictEdit {
-  const { areaId, kind, density, seed, side, roadId, pattern } = district
+  const { areaId, kind, density, seed, side, roadId, pattern, waterForm, plateauHeightMm } = district
+  const next = { kind, density, seed, waterForm, plateauHeightMm, ...patch }
   return {
-    areaId, kind, density, seed, side, ...patch,
-    ...((patch.kind ?? kind) === 'village' && { roadId, pattern }),
+    areaId, side, kind: next.kind, density: next.density, seed: next.seed,
+    ...(next.kind === 'village' && { roadId, pattern }),
+    ...(next.kind === 'water' && { waterForm: next.waterForm }),
+    ...(next.kind === 'plateau' && { plateauHeightMm: next.plateauHeightMm }),
   }
+}
+
+function districtWaterForm(doc: WorldDocumentV2, floorId: Id, visibility: Visibility, polygonMm: PointMm[],
+  district?: DistrictV2): DistrictInlineBarProps['resolvedWaterForm'] {
+  const view = filterWorldForAudience(doc, visibility === 'public' ? 'player' : 'gm', floorId)
+  const id = district?.members.find(item => item.slot === 'eco:water:surface:0')?.entityId
+  const water = id && view.terrainAreas.find(area => area.kind === 'water' && area.id === id)
+  if (district?.kind === 'water' && !water) return
+  const terrain = id ? { ...view, terrainAreas: view.terrainAreas.filter(a => a.id !== id) } : view
+  const { form, reason } = analyzeRegionHydrology(terrain, polygonMm, district?.areaId)
+  if (water && (water.fluid?.mode === 'river') !== (form === 'river')) {
+    return water.fluid?.mode === 'river' ? 'river' : 'lake'
+  }
+  return reason === 'flat' || reason === 'slope' ? form : reason
 }
 
 // Keep a slider drag out of history until release. Keyboard changes commit immediately.
@@ -1025,7 +1061,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const [controlPreset, setControlPreset] = useState(controlPreference.read)
   const [topDown, setTopDown] = useState(false)
   // A split view dedicates the single WebGL canvas to the interactive sandbox.
-  const orthoPlan = viewMode === '2d' && planQuality !== 'vector'
+  const orthoPlan = viewMode === '2d' && isOrthoPlanQuality(planQuality)
   const orthoPreview = viewMode === '3d' && topDown
   const needsThree = viewMode !== '2d' || orthoPlan
   const lastViewport = useRef<{ scope: string; plan: ReturnType<SceneweaveCanvas2DEditor['getViewport']> } | null>(null)
@@ -1112,6 +1148,25 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const [patternMode, setPatternMode] = useState<'make' | 'switch'>()
   const [bindGroundId, setBindGroundId] = useState<Id>()
   const [furnishPurpose, setFurnishPurpose] = useState<RoomFurnishPurpose>(ROOM_FURNISH_PURPOSES[0].value)
+  const [carveKind, setCarveKind] = useState<RoomCarveKind>('room')
+  const [carveOp, setCarveOp] = useState<CarveOperation>('add')
+  const [carveShape, setCarveShape] = useState<CarveShape>('rect')
+  const [carveBrushWidthMm, setCarveBrushWidthMm] = useState(2400)
+  const [carveMergeExplicit, setCarveMergeExplicit] = useState(false)
+  const [carveSeed, setCarveSeed] = useState(101)
+  const [linearPropPresetId, setLinearPropPresetId] = useState<LinearPropPresetId>(LINEAR_PROP_PRESETS[0].id)
+  const [linearPropSpacingMm, setLinearPropSpacingMm] = useState<number>(LINEAR_PROP_PRESETS[0].defaultSpacingMm)
+  const [linearPropJitter, setLinearPropJitter] = useState<boolean>(LINEAR_PROP_PRESETS[0].defaultJitterMm > 0)
+  const [decalKind, setDecalKind] = useState<DecalKind>('bloodstain')
+  const [decalSizeScale, setDecalSizeScale] = useState<number>(1)
+  const [decalOpacity, setDecalOpacity] = useState<number>(0.85)
+  const [decalRotationDeg, setDecalRotationDeg] = useState<number>(0)
+  const [decalVisibility, setDecalVisibility] = useState<Visibility>('public')
+  const [decalSeed, setDecalSeed] = useState<number>(17)
+  const [noteToolMode, setNoteToolMode] = useState<NoteToolMode>('note')
+  const [notePinTone, setNotePinTone] = useState<NotePinTone>('crimson')
+  const [noteLabelStyle, setNoteLabelStyle] = useState<MapLetteringStyle>('region')
+  const [noteCurveText, setNoteCurveText] = useState<string>('微光河谷')
   const [areaShape, setAreaShape] = useState<Exclude<DrawShapeMode, 'brush'>>('rect')
   const [terrainShape, setTerrainShape] = useState<Exclude<DrawShapeMode, 'circle'>>('rect')
   const [brushWidthMm, setBrushWidthMm] = useState(1500)
@@ -1142,9 +1197,11 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const painting = tool === 'terrain' || tool === 'water'
   const riverStroke = tool === 'water' && fluidMode === 'river'
   const shapeMode = drawingDistrict ? districtSettings.shape : isPathTool(tool) ? pathShape : riverStroke ? 'brush' : painting ? terrainShape
-    : tool !== 'room' && areaShape === 'circle' ? 'rect' : areaShape
+    : tool === 'room' ? carveShape : areaShape === 'circle' ? 'rect' : areaShape
   const areaTool = tool === 'room' || painting || tool === 'mask'
   const activeHint = riverStroke ? '从上游拖向下游 · 点按生成静水'
+    : tool === 'room' && shapeMode === 'brush' ? (carveOp === 'erase' ? '按住拖动画笔擦除或挖出岩柱 · X 切回加画' : '按住拖动画笔无缝雕琢连通空间 · 按住 Alt 临时擦除')
+    : tool === 'room' && carveOp === 'erase' ? '拖出区域从房间或洞穴中擦除 · X 切回加画'
     : tool === 'room' && shapeMode === 'circle' ? '从塔心向外拖出半径 · 松开建塔'
     : painting && shapeMode === 'brush' ? '按住拖动画笔 · 松开完成 · 一笔一次撤销'
     : (areaTool || isPathTool(tool)) && shapeMode === 'freehand' ? '按住拖动手绘 · 松开完成'
@@ -1152,9 +1209,11 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     : areaTool && shapeMode === 'polygon' ? '逐点绘制 · 点击起点或 Enter 闭合'
     : tool === 'wall' && wallMode === 'chain' ? '逐点绘制连续墙 · Enter 完成' : toolHints[tool]
   const [selectedItems, setSelectedItems] = useState<HitResult2D[]>([])
-  const [clipboard, setClipboard] = useState<BatchEntityRef[]>([])
+  const [clipboard, setClipboard] = useState<WorkspaceClipboard | null>(null)
   const [contextMenu, setContextMenu] = useState<ContextTarget | null>(null)
-  const menuRef = useRef<HTMLDivElement>(null)
+  const [onionSkinMode, setOnionSkinMode] = useState<OnionSkinMode>('off')
+  const [eyedropperActive, setEyedropperActive] = useState(false)
+  const [eyedropperHover, setEyedropperHover] = useState<{ clientX: number; clientY: number; label: string } | null>(null)
   const [newLayerName, setNewLayerName] = useState('')
   const [showSightlines, setShowSightlines] = useState(false)
   const [sightlineEditPropId, setSightlineEditPropId] = useState<Id | null>(null)
@@ -1495,7 +1554,24 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const buildingGroup = groupRooms.length > 0 && visibleSelection.length > 1
   // A command on furniture alone must never alter part of a building selection.
   const movable = buildingGroup ? [] : visibleSelection.filter(isMovable)
-  const copied = clipboard.filter(item => selectedInView(view, item))
+  const copiedBatch = clipboard?.kind === 'batch' ? clipboard.items.filter(item => selectedInView(view, item)) : []
+  const copiedRoom = clipboard?.kind === 'room' ? view.rooms.find(room => room.id === clipboard.roomId) : undefined
+  const canPasteClipboard = copiedBatch.length > 0 || !!copiedRoom
+  const sortedFloors = useMemo(() => [...floors].sort((a, b) => a.index - b.index), [floors])
+  const activeFloorOrder = sortedFloors.findIndex(floor => floor.id === activeFloor.id)
+  const belowFloor = activeFloorOrder > 0 ? sortedFloors[activeFloorOrder - 1] : undefined
+  const aboveFloor = activeFloorOrder >= 0 && activeFloorOrder < sortedFloors.length - 1 ? sortedFloors[activeFloorOrder + 1] : undefined
+  const effectiveOnionSkinMode: OnionSkinMode = onionSkinMode === 'below' && belowFloor ? 'below'
+    : onionSkinMode === 'above' && aboveFloor ? 'above' : 'off'
+  const onionSkinFloor = effectiveOnionSkinMode === 'below' ? belowFloor : effectiveOnionSkinMode === 'above' ? aboveFloor : undefined
+  const onionSkinConfig = useMemo<OnionSkinConfig2D | null>(() => {
+    if (!isGM || !show2D || !onionSkinFloor || effectiveOnionSkinMode === 'off') return null
+    return {
+      view: filterWorldForAudience(doc, audience, onionSkinFloor.id),
+      label: floorCodeLabel(onionSkinFloor.index),
+      direction: effectiveOnionSkinMode,
+    }
+  }, [isGM, show2D, onionSkinFloor, effectiveOnionSkinMode, doc, audience])
   const hit = visibleSelection.length === 1 ? visibleSelection[0] : null
   const selectedRoom = hit?.kind === 'room' ? view.rooms.find(room => room.id === hit.id) : undefined
   const selectedWall = hit?.kind === 'wall' || hit?.kind === 'opening'
@@ -1510,6 +1586,18 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const floatingFloor = activeFloor.terrainDomain === 'patches'
   const boundGround = drawingDistrict && floatingFloor && selectedArea?.kind === 'ground' && selectedArea.id === bindGroundId
     ? selectedArea : undefined
+  const draftVisibility = boundGround?.visibility ?? roomCaves.find(cave => cave.id === buildSpaceId)?.visibility ?? 'public'
+  const resolvedWaterForm = useMemo(() => {
+    if (!isGM) return
+    if (drawingDistrict) {
+      if (districtSettings.kind !== 'water' || (districtSettings.waterForm ?? 'auto') !== 'auto') return
+      const points = boundGround?.polygonMm ?? (pointDraft?.canFinish && editor.current?.getDraftSnapshot()?.pointsMm)
+      if (points) return districtWaterForm(doc, activeFloor.id, draftVisibility, [...points], boundGround && selectedDistrict)
+    } else if (selectedDistrict?.kind === 'water' && selectedArea && (selectedDistrict.waterForm ?? 'auto') === 'auto') {
+      return districtWaterForm(doc, activeFloor.id, selectedArea.visibility, selectedArea.polygonMm, selectedDistrict)
+    }
+  }, [isGM, drawingDistrict, districtSettings.kind, districtSettings.waterForm, pointDraft, activeFloor.id, doc,
+    draftVisibility, boundGround, selectedDistrict, selectedArea])
   const districtRoads = drawingDistrict ? view.paths.filter(path => path.kind === 'road' && !isLayerLocked(doc, path.layerId)
     && (boundGround?.visibility === 'gm' || path.visibility === 'public')) : []
   const districtRoadId = districtRoads.find(road => road.id === districtSettings.roadId)?.id
@@ -1519,7 +1607,9 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const slotContext = { view, selectedProp, store, setNaturalSeason }
   const selectedLight = hit?.kind === 'light' ? view.lights.find(light => light.id === hit.id) : undefined
   const selectedNote = hit?.kind === 'note' ? view.notes.find(note => note.id === hit.id) : undefined
-  const layerOwner = selectedRoom ?? selectedWall ?? selectedArea ?? selectedPath ?? selectedProp ?? selectedLight ?? selectedNote
+  const selectedDecal = hit?.kind === 'decal' ? view.decals?.find(item => item.id === hit.id) : undefined
+  const nextPinNumber = useMemo(() => nextEncounterPinNumber(doc, activeFloor.id), [doc, activeFloor.id])
+  const layerOwner = selectedRoom ?? selectedWall ?? selectedArea ?? selectedPath ?? selectedProp ?? selectedDecal ?? selectedLight ?? selectedNote
   const editingLayer = isGM && assemblyFocus ? layers.find(layer => layer.id === assemblyFocus.layerId && layer.assemblyId === assemblyFocus.assemblyId) : undefined
   const activeLayerId = editingLayer?.id
   const practicing = isGM && practiceFloor === activeFloor.id && !editingLayer
@@ -1632,7 +1722,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     selectedProp.moduleKind, selectedProp.mount, selectedProp.pinnedMount, selectedProp.joint, selectedProp.growth]) : ''
   const currentScope = useRef<{ gm: boolean; floor: Id; show3D: boolean } | null>(null)
 
-  function apply<T>(action: () => T): T | null {
+  function apply<T>(action: () => T, animateChanges = true): T | null {
     if (observingPlan) {
       notifyToast('当前建造空间不可见。恢复自动高度后即可编辑。', { tone: 'info' })
       return null
@@ -1648,6 +1738,15 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         }
         return result
       }
+      const after = store.getSnapshot()
+      if (animateChanges && animateMap && after !== doc && isGM && !modal
+        && after.packId === doc.packId && after.environment.artStyle2D === doc.environment.artStyle2D
+        && (after.props.length !== doc.props.length || after.rooms.length !== doc.rooms.length
+          || after.paths.length !== doc.paths.length || after.terrainAreas.length !== doc.terrainAreas.length
+          || after.escarpments?.length !== doc.escarpments?.length
+          || (after.props !== doc.props && after.props.some((p, i) => p.id !== doc.props[i]?.id
+            || p.category !== doc.props[i]?.category || p.modelSeed !== doc.props[i]?.modelSeed
+            || p.textureAssetId !== doc.props[i]?.textureAssetId || p.modelAssetId !== doc.props[i]?.modelAssetId)))) markPlacement()
       clearToasts()
       return result
     } catch (error) {
@@ -1678,6 +1777,34 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     setPackSwitchOptions({ syncProps: true, syncBuildings: true, syncSurfaces: true })
     setPendingPackSwitch(packId)
     setModal('pack-switch')
+  }
+
+  function applyMapStylePreset(presetId: FlagshipMapStyleId) {
+    const preset = getMapStylePreset(presetId)
+    const samePack = doc.packId === preset.packId
+    const sameStyle = doc.environment.artStyle2D === preset.artStyle2D
+    if (samePack && sameStyle) return
+    if (samePack) {
+      apply(() => store.setEnvironment({ artStyle2D: preset.artStyle2D }))
+      return
+    }
+    if (sameStyle) {
+      if (apply(() => store.switchPack(preset.packId, { syncProps: true, syncBuildings: true, syncSurfaces: true })) === false) {
+        setEditError('存在锁定图层实体，已取消本次风格切换。')
+      }
+      return
+    }
+    const preview = store.previewCommand(draft =>
+      draft.switchPack(preset.packId, { syncProps: true, syncBuildings: true, syncSurfaces: true })
+      && draft.setEnvironment({ artStyle2D: preset.artStyle2D }),
+    )
+    if ('error' in preview) {
+      setEditError(preview.error || '存在锁定图层实体，已取消本次风格切换。')
+      return
+    }
+    if (apply(() => store.replaceDocument(preview.doc)) === false) {
+      setEditError('存在锁定图层实体，已取消本次风格切换。')
+    }
   }
 
   function toggleNaturalSurface(enabled: boolean) {
@@ -1773,9 +1900,29 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     if (terrainHint.current && terrainHint.current.textContent !== reading) terrainHint.current.textContent = reading
   }
 
+  function districtSelection(hit: HitResult2D): HitResult2D {
+    if (!isGM || tool !== 'select' || hit.kind !== 'terrainArea') return hit
+    return districtTerrainOwner(hit.id, 'terrain') ?? hit
+  }
+
+  function districtTerrainOwner(id: Id, kind: 'terrain' | 'escarpment'): HitResult2D | undefined {
+    const district = doc.districts?.find(item => item.floorId === activeFloor.id &&
+      item.members.some(member => member.kind === kind && member.entityId === id))
+    if (district && view.terrainAreas.some(area => area.id === district.areaId)) {
+      return { kind: 'terrainArea', id: district.areaId }
+    }
+  }
+
+  function selectEscarpment(id: Id) {
+    const owner = districtTerrainOwner(id, 'escarpment')
+    if (owner) selectHit(owner)
+    else openSpatialTool('escarpment', id)
+  }
+
   function selectHit(next: HitResult2D | null, activeTool = tool) {
-    setSelectedItems(next ? [next] : [])
-    inspectHit(next, activeTool)
+    const selection = next && districtSelection(next)
+    setSelectedItems(selection ? [selection] : [])
+    inspectHit(selection, activeTool)
   }
 
   function inspectHit(next: HitResult2D | null, activeTool = tool) {
@@ -1831,6 +1978,8 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     }
     setSightlineEditPropId(null)
     setFluidEdit(undefined)
+    setEyedropperActive(false)
+    setEyedropperHover(null)
     setTool(next)
     setWorkspaceIntent(intent ?? (next === 'select' ? { kind: 'select' } : { kind: 'draw', tool: next }))
     setCategory(group)
@@ -1944,8 +2093,8 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         ? selectedArea : undefined
       const settings = { ...districtSettings }
       if (ground && selectedDistrict) {
-        const { kind, density, seed, roadId, side } = selectedDistrict
-        Object.assign(settings, { kind, density, seed, roadId, side })
+        const { kind, density, seed, roadId, side, waterForm, plateauHeightMm } = selectedDistrict
+        Object.assign(settings, { kind, density, seed, roadId, side, waterForm, plateauHeightMm })
       }
       if (ground && selectedDistrict?.kind === 'forest') {
         settings.forestRole = districtForestRole(selectedDistrict, new Map(doc.props.map(p => [p.id, p])))
@@ -1969,15 +2118,16 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     setModal('fill')
   }
 
-  function commitDistrict(polygonMm: PointMm[], site?: Id | null) {
-    if (!isGM || !drawingDistrict || modal || store.getSnapshot() !== doc) return
-    const { kind, density, seed, side, forestRole } = districtSettings
+  function districtInput(polygonMm: PointMm[], site?: Id | null): CreateDistrictInput {
+    const { kind, density, seed, side, forestRole, waterForm, plateauHeightMm } = districtSettings
     const district: CreateDistrictInput['district'] = {
       kind, density, seed, side,
       ...(kind === 'forest' && { forestRole }),
+      ...(kind === 'water' && { waterForm }),
+      ...(kind === 'plateau' && { plateauHeightMm }),
       ...(kind === 'village' && { roadId: districtRoadId, pattern: boundGround ? selectedDistrict?.pattern : undefined }),
     }
-    const input: CreateDistrictInput = {
+    return {
       ground: {
         floorId: activeFloor.id, layerId: activeLayerId, polygonMm, material: terrainMaterial,
         visibility: roomCaves.find(cave => cave.id === site)?.visibility ?? 'public', elevationMm: siteDatum(site),
@@ -1986,8 +2136,13 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       },
       district, site: site ?? null,
     }
+  }
+
+  function commitDistrict(polygonMm: PointMm[], site?: Id | null) {
+    if (!isGM || !drawingDistrict || modal || store.getSnapshot() !== doc) return
+    const input = districtInput(polygonMm, site)
     const ok = apply(() => boundGround
-      ? store.updateDistrict({ areaId: boundGround.id, ...district }, doc)
+      ? store.updateDistrict({ areaId: boundGround.id, ...input.district }, doc)
       : store.createDistrict(input, doc))
     if (!ok) {
       // finishDraft clears its points before onCreate. Keep a rejected polygon editable.
@@ -2000,15 +2155,19 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     markPlacement()
     chooseTool('select')
     if (areaId) selectHit({ kind: 'terrainArea', id: areaId }, 'select')
-    if (kind === 'village') setRoofMode('exterior')
+    if (input.district.kind === 'village') setRoofMode('exterior')
     if (floatingFloor) notifyToast(boundGround ? '已在所选地面设置分区，保留原岛形。' : '已新建分区地面，未生成浮岛岩壳。', { tone: 'info' })
   }
 
   function updateSelectedDistrict(patch: DistrictPatch) {
     if (!isGM || selectedLocked || !selectedDistrict) return
-    const { kind, density, seed } = selectedDistrict
-    if ((patch.kind ?? kind) === kind && (patch.density ?? density) === density && (patch.seed ?? seed) === seed) return
-    apply(() => store.updateDistrict(districtRule(selectedDistrict, patch), doc))
+    const current = { ...selectedDistrict, waterForm: selectedDistrict.waterForm ?? 'auto',
+      plateauHeightMm: selectedDistrict.plateauHeightMm ?? 2200 }
+    if (Object.entries(patch).every(([key, value]) => current[key as keyof DistrictPatch] === value)) return
+    if (apply(() => store.updateDistrict(districtRule(selectedDistrict, patch), doc))) {
+      markPlacement()
+      if (patch.kind === 'village') setRoofMode('exterior')
+    }
   }
 
   function openDistrictDialog(mode?: 'make' | 'switch') {
@@ -2252,7 +2411,9 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     setFluidDraft(undefined)
     setFluidPreview(DEFAULT_FLUID_PREVIEW)
     setContextMenu(null)
-    setClipboard([])
+    setClipboard(null)
+    setEyedropperActive(false)
+    setEyedropperHover(null)
     setEditError(null)
   }
 
@@ -2929,9 +3090,83 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     notifyToast(`已导入「${saved.name}」到个人素材库`, { tone: 'info' })
   }
 
+  function selectCarveKind(next: RoomCarveKind) {
+    setCarveKind(next)
+    const defaults = defaultCarveDefaults(next)
+    setRoomMaterial(defaults.floorMaterial)
+    setWallStyle(defaults.wallStyle)
+    setCarveOp('add')
+    if (next === 'cavern' || next === 'dungeon') {
+      setCarveShape('brush')
+    } else if (carveShape === 'brush') {
+      setCarveShape('rect')
+    }
+    setCorner(null)
+  }
+
+  function selectLinearPropPreset(nextId: string) {
+    const preset = getLinearPropPreset(nextId as LinearPropPresetId)
+    setLinearPropPresetId(preset.id)
+    setLinearPropSpacingMm(preset.defaultSpacingMm)
+    setLinearPropJitter(preset.defaultJitterMm > 0 || preset.defaultAngleJitterDeg > 0)
+  }
+
   function createDraft(draft: EditorDraft2D, site = buildSpaceId, supportElevationMm?: number, cliffId?: Id) {
     if (!isGM || modal) return
     const floorId = activeFloor.id
+    if (!('tool' in draft)) {
+      if (draft.kind === 'room-carve') {
+        const seed = carveSeed
+        setCarveSeed(current => (current + 17) >>> 0)
+        const defaults = defaultCarveDefaults(carveKind)
+        const result = apply(() => store.carveRoomSpace({
+          floorId,
+          carveKind,
+          operation: draft.operation,
+          mode: draft.mode,
+          mergeExplicit: carveMergeExplicit,
+          polygonMm: draft.polygonMm,
+          floorMaterial: roomMaterial,
+          wallStyle,
+          wallThicknessMm: defaults.wallThicknessMm,
+          wallHeightMm: defaults.wallHeightMm,
+          visibility: defaultVisibility,
+          layerId: activeLayerId,
+          packId: doc.packId,
+          name: defaults.name,
+          seed,
+        }))
+        if (result?.primaryRoomId) {
+          markPlacement()
+          selectNew('room', result.primaryRoomId)
+        } else if (result?.affectedRoomIds.length) {
+          markPlacement()
+        }
+        return
+      }
+      if (draft.kind === 'prop-line') {
+        const items = planLinearPropPlacements(draft.pointsMm, linearPropPresetId, {
+          floorId,
+          spacingMm: linearPropSpacingMm,
+          jitter: linearPropJitter,
+          seed: carveSeed,
+          visibility: 'public',
+          layerId: activeLayerId,
+          packId: doc.packId,
+          elevationMm: siteDatum(site),
+        })
+        if (!items.length) return
+        setCarveSeed(current => (current + 31) >>> 0)
+        const ids = apply(() => store.addPropsBatch(items))
+        if (ids?.length) {
+          markPlacement()
+          setSelectedItems(ids.map(id => ({ kind: 'prop' as const, id })))
+          inspectHit({ kind: 'prop', id: ids[ids.length - 1] })
+        }
+        return
+      }
+      return
+    }
     if (drawingDistrict && draft.tool === 'terrain') {
       // Never infer a private cave from a public brush footprint.
       commitDistrict(draft.polygonMm, site)
@@ -2991,7 +3226,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         const id = apply(() => store.addOpening(draft.wallId, {
           kind: draft.tool,
           centerOffsetMm: draft.centerOffsetMm,
-          widthMm: usePreset ? preset.widthMm : draft.widthMm,
+          widthMm: usePreset ? Math.min(preset.widthMm, draft.widthMm) : draft.widthMm,
           ...(usePreset ? {
             heightMm: preset.heightMm,
             sillMm: preset.sillMm,
@@ -3074,10 +3309,74 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         if (id) selectNew('privacyMask', `${id}:0`)
         break
       }
-      case 'note':
-        selectNew('note', apply(() => store.addNote({ floorId, layerId: activeLayerId, positionMm: draft.positionMm,
-          visibility: noteScope, kind: noteScope === 'gm' ? 'note' : 'label', text: noteText.trim() || '注记' }, site)))
+      case 'decal': {
+        const preset = getStoryDecalPreset(decalKind)
+        const id = apply(() => store.addDecal({
+          floorId,
+          layerId: activeLayerId,
+          kind: decalKind,
+          positionMm: draft.positionMm,
+          widthMm: Math.round(preset.defaultWidthMm * decalSizeScale),
+          depthMm: Math.round(preset.defaultDepthMm * decalSizeScale),
+          rotationDeg: decalRotationDeg,
+          opacity: decalOpacity,
+          ...(preset.defaultTint ? { tint: preset.defaultTint } : {}),
+          seed: decalSeed,
+          visibility: decalVisibility,
+        }))
+        if (id) {
+          setDecalSeed(s => (s + 37) >>> 0)
+          selectNew('decal', id)
+        }
         break
+      }
+      case 'note-curve': {
+        const labelText = noteCurveText.trim() || noteText.trim() || '地名标注'
+        selectNew('note', apply(() => store.addNote({
+          floorId,
+          layerId: activeLayerId,
+          positionMm: draft.positionMm,
+          visibility: noteScope,
+          kind: 'label',
+          text: labelText,
+          curvePointsMm: draft.curvePointsMm,
+          labelStyle: noteLabelStyle,
+          fontScale: noteLabelStyle === 'region' ? 1.25 : 1,
+        }, site)))
+        break
+      }
+      case 'note': {
+        if (noteToolMode === 'pin') {
+          const pinNum = nextEncounterPinNumber(store.getSnapshot(), floorId)
+          selectNew('note', apply(() => store.addNote({
+            floorId,
+            layerId: activeLayerId,
+            positionMm: draft.positionMm,
+            visibility: noteScope,
+            kind: 'note',
+            title: noteText.trim() || `遭遇点 ${pinNum}`,
+            text: noteText.trim() || '',
+            pinNumber: pinNum,
+            pinTone: notePinTone,
+          }, site)))
+        } else if (noteToolMode === 'curved-label') {
+          const labelText = noteCurveText.trim() || noteText.trim() || '地名标注'
+          selectNew('note', apply(() => store.addNote({
+            floorId,
+            layerId: activeLayerId,
+            positionMm: draft.positionMm,
+            visibility: noteScope,
+            kind: 'label',
+            text: labelText,
+            labelStyle: noteLabelStyle,
+            fontScale: noteLabelStyle === 'region' ? 1.25 : 1,
+          }, site)))
+        } else {
+          selectNew('note', apply(() => store.addNote({ floorId, layerId: activeLayerId, positionMm: draft.positionMm,
+            visibility: noteScope, kind: noteScope === 'gm' ? 'note' : 'label', text: noteText.trim() || '注记' }, site)))
+        }
+        break
+      }
     }
   }
 
@@ -3593,8 +3892,8 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         }
         inspectHit(next)
       },
-      onSelectionChange: setSelectedItems,
-      onSelectEscarpment: id => { if (isGM && !modal) openSpatialTool('escarpment', id) },
+      onSelectionChange: items => setSelectedItems(items.length === 1 ? [districtSelection(items[0])] : items),
+      onSelectEscarpment: id => { if (isGM && !modal) selectEscarpment(id) },
       onPointDraftChange: setPointDraft,
       onDrawingError: message => notifyToast(message, { tone: 'warning' }),
       onCheckPlacement: draft => checks?.placement(draft, siteDatum(buildSpaceId), buildSpaceId ?? undefined, allowAirborne),
@@ -3713,14 +4012,47 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         const refs = items.filter(isMovable)
         if (isGM && !modal && refs.length) apply(() => store.batchMoveEntities(activeFloor.id, refs, deltaMm))
       },
+      onMoveDecals(ids, deltaMm) {
+        if (isGM && !modal && ids.length) apply(() => store.moveDecals(activeFloor.id, ids, deltaMm))
+      },
       onContextMenu(info) {
         if (!isGM || modal || planSlice?.readOnly) return
+        setEyedropperActive(false)
+        setEyedropperHover(null)
         if (!info.hit || !visibleSelection.some(item => item.kind === info.hit?.kind && item.id === info.hit.id)) selectHit(info.hit)
         setContextMenu(info)
       },
+      onOverlapCycle(info) {
+        if (!isGM || modal) return
+        selectHit(info.hit)
+        const desc = describeHit2D(view, info.hit, doc.districts)
+        notifyToast(`${info.index + 1}/${info.total} · ${desc.title}（${desc.kindLabel}）`, { tone: 'info' })
+      },
+      onEyedropperHover(info) {
+        if (!info || !isGM || modal) {
+          setEyedropperHover(null)
+          return
+        }
+        const sample = sampleEyedropperTarget(view, info.hit, doc.districts)
+        if (sample) {
+          setEyedropperHover({ clientX: info.clientX, clientY: info.clientY, label: sample.label })
+        } else {
+          setEyedropperHover({ clientX: info.clientX, clientY: info.clientY, label: '空白处（无样式可吸取）' })
+        }
+      },
+      onEyedropperPick(info) {
+        if (!isGM || modal) return
+        applyEyedropperHit(info.hit)
+      },
+      onEyedropperCancel() {
+        setEyedropperActive(false)
+        setEyedropperHover(null)
+      },
     } satisfies Editor2DCallbacks)
     onSpatialPick.current = (kind, id) => {
-      if (isGM && tool === 'select') openSpatialTool(kind, id)
+      if (!isGM || tool !== 'select') return
+      if (kind === 'escarpment') selectEscarpment(id)
+      else openSpatialTool(kind, id)
     }
     onThreeSelection.current = (hit, pick, additive) => {
       if (isGM && additive) {
@@ -3830,6 +4162,14 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   }, [show2D, audience, extensionHost, districtEdit.preview])
 
   useLayoutEffect(() => {
+    editor.current?.setOnionSkin(onionSkinConfig)
+  }, [show2D, audience, extensionHost, onionSkinConfig])
+
+  useLayoutEffect(() => {
+    editor.current?.setEyedropperActive(isGM && show2D && eyedropperActive && !modal)
+  }, [isGM, show2D, eyedropperActive, modal, audience, extensionHost])
+
+  useLayoutEffect(() => {
     if (!show2D || !editor.current) return
     const focus = fromSandTable.current
     fromSandTable.current = null
@@ -3888,10 +4228,70 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     } else {
       prop = buildCatalogProp(stamp)
     }
-    editor.current?.setTool(canvasTool, { externalStampRotation: true, pathWidthMm, brushWidthMm, riverStroke: isGM && riverStroke, prop: { ...prop, ...propSample, ...airborne }, propGroup: furniture?.parts, shapeMode, wallMode, snapMm,
-      snapMode, followGrid: step === 'cell', snapToEndpoints, snapToEdges, scatter, naturalBrush: editingNature ? naturalBrush : undefined,
-      environmentBrush: editingLocal ? localBrush : undefined })
-  }, [show2D, isGM, canvasTool, allowAirborne, stamp, armedAsset, personalStamp, propSample, furniture, tokenStamp, pose, pathWidthMm, brushWidthMm, riverStroke, shapeMode, wallMode, step, snapMm, snapMode, snapToEndpoints, snapToEdges, scatter, editingNature, naturalBrush, editingLocal, localBrush, extensionHost, catalogPackId, doc.packId])
+    const linearPreset = getLinearPropPreset(linearPropPresetId)
+    const linearPrimaryCategory = linearPreset.categories[0]
+    const linearStamp = {
+      category: linearPrimaryCategory,
+      sizeMm: linearPreset.sizeMm,
+      packId: doc.packId,
+      positionMm: { x: 0, y: 0 },
+      rotationDeg: linearPreset.angleOffsetDeg,
+    }
+    editor.current?.setTool(canvasTool, {
+      externalStampRotation: true,
+      pathWidthMm,
+      brushWidthMm: canvasTool === 'room' ? carveBrushWidthMm : brushWidthMm,
+      riverStroke: isGM && riverStroke,
+      prop: { ...prop, ...propSample, ...airborne },
+      propGroup: furniture?.parts,
+      shapeMode,
+      wallMode,
+      snapMm,
+      snapMode,
+      followGrid: step === 'cell',
+      snapToEndpoints,
+      snapToEdges,
+      scatter,
+      roomCarve: canvasTool === 'room' && isGM
+        ? { carveKind, operation: carveOp, brushWidthMm: carveBrushWidthMm, mergeExplicit: carveMergeExplicit }
+        : undefined,
+      propLine: canvasTool === 'prop-line' && isGM
+        ? {
+            spacingMm: linearPropSpacingMm,
+            stamp: linearStamp,
+            jitterMm: linearPropJitter ? linearPreset.defaultJitterMm : 0,
+            angleJitterDeg: linearPropJitter ? linearPreset.defaultAngleJitterDeg : 0,
+            seed: carveSeed,
+          }
+        : undefined,
+      decalStamp: canvasTool === 'decal' && isGM
+        ? (() => {
+            const preset = getStoryDecalPreset(decalKind)
+            return {
+              kind: decalKind,
+              widthMm: Math.round(preset.defaultWidthMm * decalSizeScale),
+              depthMm: Math.round(preset.defaultDepthMm * decalSizeScale),
+              rotationDeg: decalRotationDeg,
+              opacity: decalOpacity,
+              ...(preset.defaultTint ? { tint: preset.defaultTint } : {}),
+              seed: decalSeed,
+            }
+          })()
+        : undefined,
+      noteConfig: canvasTool === 'note' && isGM
+        ? {
+            mode: noteToolMode,
+            pinNumber: nextPinNumber,
+            pinTone: notePinTone,
+            labelStyle: noteLabelStyle,
+            labelText: noteCurveText.trim() || '地名标注',
+            fontScale: noteLabelStyle === 'region' ? 1.25 : 1,
+          }
+        : undefined,
+      naturalBrush: editingNature ? naturalBrush : undefined,
+      environmentBrush: editingLocal ? localBrush : undefined,
+    })
+  }, [show2D, isGM, canvasTool, allowAirborne, stamp, armedAsset, personalStamp, propSample, furniture, tokenStamp, pose, pathWidthMm, brushWidthMm, carveBrushWidthMm, carveKind, carveOp, carveMergeExplicit, carveSeed, linearPropPresetId, linearPropSpacingMm, linearPropJitter, decalKind, decalSizeScale, decalRotationDeg, decalOpacity, decalSeed, noteToolMode, nextPinNumber, notePinTone, noteLabelStyle, noteCurveText, riverStroke, shapeMode, wallMode, step, snapMm, snapMode, snapToEndpoints, snapToEdges, scatter, editingNature, naturalBrush, editingLocal, localBrush, extensionHost, catalogPackId, doc.packId])
 
   useLayoutEffect(() => {
     if (isGM && show2D && editor.current) {
@@ -3942,12 +4342,13 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   useLayoutEffect(() => {
     editor.current?.setEditorGuides(isGM ? makeGuides(guides, doc.districts) : undefined)
     editor.current?.setOptions({ backdropMode: overlay ? 'transparent-overlay' : 'vector', controlPreset,
+      detailMode: planQuality === 'sketch' ? 'sketch' : 'illustrated',
       supportWarnings: cleanView ? undefined : supportWarnings,
       terrainAnalysis: isGM ? relief : undefined, showGrid, labelMode, showGuides, showClearanceHints: showClearance, clearanceWarnings: clearance,
       showBuildingRoofs: roofMode === 'exterior' && (planRoofs
         || (isGM && tool === 'select' && buildingFocus?.mode === 'attachment')),
       showSightlines: isGM && showSightlines, hideFluidDecorations: isGM && fluidPreview.hideDecorations })
-  }, [show2D, isGM, overlay, controlPreset, supportWarnings, cleanView, guides, doc.districts, relief, showGrid, labelMode, showGuides, showClearance, clearance, showSightlines,
+  }, [show2D, isGM, overlay, controlPreset, planQuality, supportWarnings, cleanView, guides, doc.districts, relief, showGrid, labelMode, showGuides, showClearance, clearance, showSightlines,
     fluidPreview.hideDecorations, buildingFocus?.mode, roofMode, tool, planRoofs])
 
   useLayoutEffect(() => {
@@ -4002,7 +4403,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     setSwitching3D(undefined)
     setTopDown(false)
     if (next !== '2d' && !show3D) setThreeError(null)
-    setOutgoing(planQuality === 'vector' && animateMap && viewMode !== 'split' && next !== 'split' && !preparing && !threeError
+    setOutgoing(!isOrthoPlanQuality(planQuality) && animateMap && viewMode !== 'split' && next !== 'split' && !preparing && !threeError
       ? { pane: viewMode, scope: runtimeScope } : undefined)
     if (!show2D && next !== '3d' && runtime && activeThreePack && !orthoPreview) {
       const focus = runtime.engine.getEditedPlanFocus()
@@ -4310,8 +4711,9 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   useLayoutEffect(() => {
     const edit = placed.current
     placed.current = null
-    if (!animateMap || !isGM || !edit || edit.after !== doc || modal) return
-    const motion = placementMotion(edit.before, view)
+    if (!animateMap || !isGM || !edit || edit.after !== doc || modal
+      || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return
+    const motion = placementMotion(edit.before, visibleLayerView2D(view), !sameJsonValue(edit.before.districts, doc.districts))
     if (!motion) return
     const plan = show2D && view.environment.artStyle2D !== 'lineArt' ? editor.current : null
     const sandTable = show3D && activeThreePack ? runtime?.engine : undefined
@@ -4411,6 +4813,223 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     }
   }
 
+  function duplicateRoomById(roomId: Id, deltaMm?: PointMm) {
+    const room = view.rooms.find(candidate => candidate.id === roomId)
+    if (!room) return
+    if (groupLocked('rooms') || isLayerLocked(doc, room.layerId)) {
+      notifyToast('所选房间所在图层或类别已锁定，请先解锁后再操作。', { tone: 'warning' })
+      return
+    }
+    const createdId = apply(() => store.duplicateRoom(roomId, deltaMm))
+    if (createdId) {
+      const nextHit: HitResult2D = { kind: 'room', id: createdId }
+      setSelectedItems([nextHit])
+      inspectHit(nextHit)
+      chooseTool('select')
+    }
+  }
+
+  function copyCurrentSelection() {
+    if (movable.length) {
+      setClipboard({ kind: 'batch', items: movable })
+      notifyToast(`已复制 ${movable.length} 项对象`, { tone: 'info' })
+    } else if (selectedRoom) {
+      setClipboard({ kind: 'room', roomId: selectedRoom.id })
+      notifyToast(`已复制房间「${selectedRoom.name}」`, { tone: 'info' })
+    }
+  }
+
+  function pasteClipboardAt(targetMm?: PointMm | null) {
+    if (copiedBatch.length) {
+      let deltaMm: PointMm | undefined
+      if (targetMm) {
+        const points = copiedBatch.map(ref => movableEntity(ref)?.positionMm).filter((pt): pt is PointMm => !!pt)
+        const center = polygonCenterMm(points)
+        if (center) deltaMm = { x: Math.round(targetMm.x - center.x), y: Math.round(targetMm.y - center.y) }
+      }
+      duplicate(copiedBatch, deltaMm)
+    } else if (copiedRoom) {
+      let deltaMm: PointMm | undefined
+      if (targetMm) {
+        const center = polygonCenterMm(copiedRoom.polygonMm)
+        if (center) deltaMm = { x: Math.round(targetMm.x - center.x), y: Math.round(targetMm.y - center.y) }
+      }
+      duplicateRoomById(copiedRoom.id, deltaMm)
+    }
+  }
+
+  function mirrorSelection(axis: 'x' | 'y') {
+    if (selectedLocked) {
+      notifyToast('所选对象所在图层或类别已锁定，请先解锁后再操作。', { tone: 'warning' })
+      return
+    }
+    const ids = (kind: HitResult2D['kind']) => visibleSelection.filter(item => item.kind === kind).map(item => item.id)
+    const roomIds = ids('room'), propIds = ids('prop'), lightIds = ids('light'), noteIds = ids('note')
+    if (!roomIds.length && !propIds.length && !lightIds.length && !noteIds.length) return
+    apply(() => store.transformPlanSelection(view.floor.id, { roomIds, propIds, lightIds, noteIds }, { kind: 'flip', axis }))
+  }
+
+  function reorderSelectionZ(direction: 'front' | 'back') {
+    if (!hit || (hit.kind !== 'prop' && hit.kind !== 'terrainArea')) return
+    if (selectedLocked) {
+      notifyToast('所选对象所在图层或类别已锁定，请先解锁后再操作。', { tone: 'warning' })
+      return
+    }
+    const target = { kind: hit.kind, id: hit.id } as const
+    const changed = apply(() => store.reorderEntityZ(activeFloor.id, target, direction))
+    if (!changed) notifyToast(direction === 'front' ? '已在当前图层最顶层。' : '已在当前图层最底层。', { tone: 'info' })
+  }
+
+  function applyEyedropperSample(sample: EyedropperSample) {
+    setEyedropperActive(false)
+    setEyedropperHover(null)
+    switch (sample.kind) {
+      case 'prop': {
+        const catalogItem = getPropCatalogItem(sample.category)
+        setTokenStamp(null)
+        setFurniture(null)
+        setArmedAsset(null)
+        setStamp(catalogItem ?? {
+          ...PROP_CATALOG[0],
+          category: sample.category,
+          label: sample.propName,
+          defaultSizeMm: sample.sizeMm,
+          layer: sample.layer,
+        })
+        setStampAngle(((Math.round(sample.rotationDeg) % 360) + 360) % 360)
+        setPropRandomConfig(current => ({ ...current, randomizeRotation: false }))
+        chooseRailTool('prop')
+        break
+      }
+      case 'room': {
+        if (Object.hasOwn(floorMaterials, sample.floorMaterial)) setRoomMaterial(sample.floorMaterial)
+        if (sample.wallStyle) setWallStyle(sample.wallStyle)
+        setDefaultVisibility(sample.visibility)
+        chooseRailTool('room')
+        break
+      }
+      case 'wall': {
+        setWallStyle(sample.style)
+        chooseRailTool('wall')
+        break
+      }
+      case 'opening': {
+        if (sample.openingKind === 'door') {
+          setDoorPreset(prev => ({
+            ...prev,
+            style: sample.style ?? prev.style,
+            widthMm: sample.widthMm,
+            heightMm: sample.heightMm,
+            sillMm: sample.sillMm,
+            secret: !!sample.secret,
+          }))
+          chooseRailTool('door')
+        } else {
+          setWindowPreset(prev => ({
+            ...prev,
+            style: sample.style ?? prev.style,
+            widthMm: sample.widthMm,
+            heightMm: sample.heightMm,
+            sillMm: sample.sillMm,
+            secret: !!sample.secret,
+          }))
+          chooseRailTool('window')
+        }
+        break
+      }
+      case 'path': {
+        const widthKey = (['1200', '1600', '2400'] as const).reduce((best, key) =>
+          Math.abs(Number(key) - sample.widthMm) < Math.abs(Number(best) - sample.widthMm) ? key : best, '1600' as keyof typeof pathWidths)
+        if (sample.pathKind === 'road') {
+          if (Object.hasOwn(roadMaterials, sample.material)) setRoadMaterial(sample.material as keyof typeof roadMaterials)
+          setRoadWidth(widthKey)
+        } else if (sample.pathKind === 'bridge') {
+          if (Object.hasOwn(pathMaterials, sample.material)) setBridgeMaterial(sample.material as keyof typeof pathMaterials)
+          setBridgeWidth(widthKey)
+        } else {
+          setPathSettings(prev => ({
+            ...prev,
+            widthMm: sample.widthMm,
+            material: Object.hasOwn(pathMaterials, sample.material) ? sample.material : prev.material,
+          }))
+        }
+        chooseRailTool(sample.pathKind)
+        break
+      }
+      case 'district': {
+        const next: DistrictDrawingSettings = {
+          ...districtSettings,
+          kind: sample.districtKind,
+          density: sample.density,
+          seed: sample.seed,
+          ...(sample.waterForm !== undefined ? { waterForm: sample.waterForm } : {}),
+          ...(sample.plateauHeightMm !== undefined ? { plateauHeightMm: sample.plateauHeightMm } : {}),
+        }
+        setDistrictSettings(next)
+        beginDistrict(next)
+        break
+      }
+      case 'terrain': {
+        if (sample.terrainKind === 'water') {
+          if (sample.fluidLiquid) setFluidLiquid(sample.fluidLiquid)
+          if (sample.fluidMode) setFluidMode(sample.fluidMode)
+          chooseRailTool('water')
+        } else {
+          if (Object.hasOwn(terrainMaterials, sample.material)) setTerrainMaterial(sample.material as keyof typeof terrainMaterials)
+          chooseRailTool('terrain')
+        }
+        break
+      }
+      case 'light': {
+        setLightPreset({
+          color: sample.color,
+          radiusMm: sample.radiusMm,
+          intensity: sample.intensity,
+          elevationMm: sample.elevationMm,
+          flicker: sample.flicker,
+          visibility: sample.visibility,
+        })
+        chooseRailTool('light')
+        break
+      }
+      case 'decal': {
+        const preset = getStoryDecalPreset(sample.decalKind)
+        setDecalKind(sample.decalKind)
+        setDecalSizeScale(Math.max(0.5, Math.min(2, Number((sample.widthMm / preset.defaultWidthMm).toFixed(2)))))
+        setDecalOpacity(sample.opacity)
+        setDecalRotationDeg(sample.rotationDeg)
+        setDecalVisibility(sample.visibility)
+        chooseRailTool('decal')
+        break
+      }
+      case 'note': {
+        chooseRailTool('note')
+        break
+      }
+    }
+    notifyToast(`已吸取样式：${sample.label}`, { tone: 'info' })
+  }
+
+  function applyEyedropperHit(targetHit: HitResult2D | null) {
+    const sample = sampleEyedropperTarget(view, targetHit, doc.districts)
+    if (!sample) {
+      setEyedropperActive(false)
+      setEyedropperHover(null)
+      notifyToast('此处没有可吸取的绘制样式。', { tone: 'info' })
+      return
+    }
+    applyEyedropperSample(sample)
+  }
+
+  function toggleEyedropperMode() {
+    if (!isGM || !show2D) return
+    setContextMenu(null)
+    setEyedropperActive(active => {
+      if (active) setEyedropperHover(null)
+      return !active
+    })
+  }
+
   function rotateStamp(reverse: boolean) {
     if (singleProp && propRandomConfig.randomizeRotation) {
       setPropRandomConfig(current => ({ ...current, randomizeRotation: false }))
@@ -4439,6 +5058,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       }
     }
     if (props.length) apply(() => store.batchRotateProps(props.map(prop => prop.id), reverse ? -90 : 90))
+    else if (selectedDecal) apply(() => store.updateDecal(selectedDecal.id, { rotationDeg: (selectedDecal.rotationDeg + (reverse ? -45 : 45) + 360) % 360 }))
   }
 
   function deleteSelection() {
@@ -4462,6 +5082,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         case 'opening': return store.deleteOpening(hit.wallId, hit.id)
         case 'path': return store.deletePath(hit.id)
         case 'terrainArea': return store.deleteTerrainArea(hit.id)
+        case 'decal': return store.deleteDecal(hit.id)
         case 'privacyMask': return store.deletePrivacyMask(hit.id.replace(/:\d+$/, ''))
       }
     })
@@ -4491,6 +5112,10 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       toggleVisibility(movable[0])
       return
     }
+    if (selectedDecal) {
+      apply(() => store.updateDecal(selectedDecal.id, { visibility: selectedDecal.visibility === 'gm' ? 'public' : 'gm' }))
+      return
+    }
     const source = selectedRoom ?? selectedPath ?? selectedArea
     if (!source) return
     const visibility = source.visibility === 'gm' ? 'public' : 'gm'
@@ -4499,33 +5124,13 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     else apply(() => store.updateTerrainArea(source.id, { visibility }))
   }
 
-  useLayoutEffect(() => {
-    const menu = menuRef.current
-    if (!contextMenu || !menu) return
-    const position = () => {
-      menu.style.left = `${Math.max(0, Math.min(contextMenu.clientX, window.innerWidth - menu.offsetWidth - 4))}px`
-      menu.style.top = `${Math.max(0, Math.min(contextMenu.clientY, window.innerHeight - menu.offsetHeight - 4))}px`
-    }
-    const closeOutside = (event: PointerEvent) => {
-      if (event.target instanceof Node && !menu.contains(event.target)) setContextMenu(null)
-    }
-    position()
-    menu.focus({ preventScroll: true })
-    window.addEventListener('resize', position)
-    window.addEventListener('pointerdown', closeOutside, true)
-    return () => {
-      window.removeEventListener('resize', position)
-      window.removeEventListener('pointerdown', closeOutside, true)
-    }
-  }, [contextMenu])
-
   function focusDrawing() {
     canvas.current?.focus({ preventScroll: true })
   }
 
   function undoEdit() {
     if (!pointDraft) {
-      if (store.canUndo()) apply(() => store.undo())
+      if (store.canUndo()) apply(() => store.undo(), false)
     } else {
       editor.current?.undoDraftPoint()
       focusDrawing()
@@ -4534,7 +5139,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
 
   function redoEdit() {
     if (!pointDraft) {
-      if (store.canRedo()) apply(() => store.redo())
+      if (store.canRedo()) apply(() => store.redo(), false)
     } else {
       editor.current?.redoDraftPoint()
       focusDrawing()
@@ -4634,6 +5239,11 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       return
     }
     if (key === 'escape') {
+      if (eyedropperActive) {
+        setEyedropperActive(false)
+        setEyedropperHover(null)
+        return
+      }
       if (orthoPreview) return setTopDown(false)
       if (contextMenu || popoverOpen) {
         setContextMenu(null)
@@ -4666,7 +5276,15 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       if (digit >= 1 && digit <= 8 && event.shiftKey && digit <= 3) {
         switchView(digit === 1 ? '2d' : digit === 2 ? 'split' : '3d')
       } else if (isGM && !event.shiftKey && digit >= 1 && digit <= 8) chooseCategory(categories[digit - 1].id)
-      else if (key === nav.bindings.fit) {
+      else if (isGM && show2D && !event.shiftKey && key === 'i' && !Object.values(nav.bindings).includes('i')) {
+        toggleEyedropperMode()
+      } else if (isGM && show2D && !event.shiftKey && tool === 'room' && key === 'x' && !Object.values(nav.bindings).includes('x')) {
+        setCarveOp(current => {
+          const next = current === 'add' ? 'erase' : 'add'
+          if (next === 'erase' && carveShape === 'circle') setCarveShape('brush')
+          return next
+        })
+      } else if (key === nav.bindings.fit) {
         editor.current?.fitToView()
         if (show3D) runtime?.engine.setCameraPreset('overview')
       } else if (key === nav.bindings.focus) focusSelection()
@@ -4691,14 +5309,15 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       event.preventDefault()
       if (!event.repeat) {
         if (movable.length) duplicate(movable)
+        else if (selectedRoom) duplicateRoomById(selectedRoom.id)
         else if (visibleSelection.length) notifyToast('当前所选对象类型不支持快捷复制。', { tone: 'info' })
       }
-    } else if (modifier && key === 'c' && movable.length) {
+    } else if (modifier && key === 'c' && (movable.length || selectedRoom)) {
       event.preventDefault()
-      setClipboard(movable)
-    } else if (modifier && key === 'v' && copied.length) {
+      copyCurrentSelection()
+    } else if (modifier && key === 'v' && canPasteClipboard) {
       event.preventDefault()
-      if (!event.repeat) duplicate(copied)
+      if (!event.repeat) pasteClipboardAt(show2D ? editor.current?.getLastPointerWorldMm() : null)
     } else if (!pointDraft && !modifier && (key === 'delete' || key === 'backspace') && visibleSelection.length) {
       event.preventDefault()
       deleteSelection()
@@ -4707,6 +5326,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       event.stopImmediatePropagation()
       if (!event.repeat) {
         if (tool === 'prop') rotateStamp(event.shiftKey)
+        else if (tool === 'decal') setDecalRotationDeg(deg => (deg + (event.shiftKey ? 315 : 45)) % 360)
         else rotateSelection(event.shiftKey)
       }
     } else return
@@ -4803,7 +5423,10 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     chooseTool('select')
     setTab('inspect')
     setHidden([])
-    setClipboard([])
+    setClipboard(null)
+    setEyedropperActive(false)
+    setEyedropperHover(null)
+    setOnionSkinMode('off')
     setThumbnail(null)
     setComposition(initial.composition)
     requestViewpoint(initial.pose && { id: initial.pose.id, arrive: false })
@@ -4833,7 +5456,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   }
 
   function renderLayerField() {
-    if (!layerOwner || !hit || hit.kind === 'privacyMask') return null
+    if (!layerOwner || !hit || hit.kind === 'privacyMask' || hit.kind === 'decal') return null
     const ref = hit.kind === 'opening' ? { kind: 'wall' as const, id: hit.wallId } : { kind: hit.kind, id: hit.id }
     return <>
       <div className="sw-inline-field"><label htmlFor={entityLayerId}>{hit.kind === 'opening' ? '墙体所属图层' : '所属图层'}</label>
@@ -5513,8 +6136,35 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     </div>
   }
 
+  const activeMapStylePreset = resolveMapStylePresetId(doc.packId, doc.environment.artStyle2D)
+
+  function renderMapStylePresets(label: string, compact = false) {
+    return <div className="sw-mood-pills" role="group" aria-label={label}
+      style={{ gridTemplateColumns: 'repeat(3, minmax(0, 1fr))' }}>
+      {MAP_STYLE_PRESETS.map(preset => {
+        const active = activeMapStylePreset === preset.id
+        return <button key={preset.id} type="button" className="sw-button"
+          aria-pressed={active} title={preset.description}
+          style={{ display: 'grid', justifyItems: 'center', gap: 4, padding: compact ? '6px 4px' : '7px 5px', fontSize: '0.76rem', lineHeight: 1.2 }}
+          onClick={() => applyMapStylePreset(preset.id)}>
+          <span aria-hidden="true" style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+            {preset.swatches.map((color, idx) => <i key={idx} style={{
+              width: 9, height: 9, borderRadius: '50%', backgroundColor: color,
+              border: '1px solid rgba(0, 0, 0, 0.22)',
+            }} />)}
+          </span>
+          <span>{preset.label}</span>
+        </button>
+      })}
+    </div>
+  }
+
   function renderAtmosphere() {
     return <>
+      <PanelSection title="2D 地图风格">
+        {renderMapStylePresets('2D 地图风格')}
+        <p className="sw-muted">一键切换三种平级 2D 地图风格，线稿与茶绘可在下方「画风」微调。</p>
+      </PanelSection>
       <PanelSection title="主题包">
         <SelectField label="地图主题" choices={creationThemeChoices(doc.packId)} value={doc.packId} onChange={requestPackSwitch} />
         <div className="sw-field">
@@ -5662,22 +6312,16 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       {boundGround ? <p className="sw-muted">点击「确认」给所选地面赋予分区规则，原边界和材质保持不变。</p> : drawingDistrict ? <>
         {renderSiteChoice()}
         <SelectField label="地面材质" choices={terrainMaterials} value={terrainMaterial} onChange={setTerrainMaterial} />
-        <p className="sw-muted">闭合轮廓即可创建分区，地面与生成内容可一起撤销。</p>
-        <div className="sw-actions">
-          <button type="button" className="sw-button" onClick={() => districtAction({ kind: 'fill' })}>区域填充</button>
-          <button type="button" className="sw-button" onClick={() => districtAction({ kind: 'fill', targetKind: 'road' })}>沿路填充</button>
-          <button type="button" className="sw-button" onClick={startInsert}>弹性插块</button>
-        </div>
-      </> : <>
-        <p className="sw-muted">从快捷条画分区，或用弹性插块拉开空间。选中已有分区后可切分、合并、划转、用画笔擦除或恢复填充，也可进行结构嫁接。</p>
-        <div className="sw-actions">
-          <button type="button" className="sw-button" onClick={() => openDistrictDialog()}>地区</button>
-          <button type="button" className="sw-button" onClick={() => districtAction({ kind: 'fill' })}>批量填充</button>
-          <button type="button" className="sw-button" onClick={startInsert}>弹性插块</button>
-          {scenerySource && <button type="button" className="sw-button" disabled={selectedLocked}
-            onClick={() => setModal('scenery')}>{scenerySource.kind === 'road' ? '沿路建房' : '区域植林'}</button>}
-        </div>
-      </>}
+        <p className="sw-muted">闭合轮廓即可创建分区，地面与生成内容可一起撤销。也可从下方进行批量填充、弹性插块，或选中已有分区后切分、合并、划转与结构嫁接。</p>
+      </> : <p className="sw-muted">从快捷条画分区，或用弹性插块拉开空间。选中已有分区后可切分、合并、划转、用画笔擦除或恢复填充，也可进行结构嫁接。</p>}
+      <div className="sw-actions">
+        <button type="button" className="sw-button" onClick={() => openDistrictDialog()}>地区</button>
+        <button type="button" className="sw-button" onClick={() => districtAction({ kind: 'fill' })}>批量填充</button>
+        {drawingDistrict && !boundGround && <button type="button" className="sw-button" onClick={() => districtAction({ kind: 'fill', targetKind: 'road' })}>沿路填充</button>}
+        <button type="button" className="sw-button" data-district-action={drawingDistrict ? 'insert' : undefined} onClick={startInsert}>弹性插块</button>
+        {scenerySource && <button type="button" className="sw-button" disabled={selectedLocked}
+          onClick={() => setModal('scenery')}>{scenerySource.kind === 'road' ? '沿路建房' : '区域植林'}</button>}
+      </div>
     </PanelSection>
     if (tool === 'select') return <>
       <PanelSection title="选择与移动">
@@ -6469,6 +7113,17 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         onDelete={() => { apply(() => store.deleteLight(selectedLight.id)) }}
       /></>
     }
+    if (selectedDecal) {
+      return <DecalInspector
+        decal={selectedDecal}
+        grid={grid}
+        layers={doc.layers ?? []}
+        locked={selectedLocked}
+        lockedReason={selectedLockReason}
+        onUpdate={patch => { apply(() => store.updateDecal(selectedDecal.id, patch)) }}
+        onDelete={() => { if (apply(() => store.deleteDecal(selectedDecal.id))) setSelectedItems([]) }}
+      />
+    }
     if (selectedNote) {
       return <NoteInspector
         note={selectedNote}
@@ -6476,6 +7131,18 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         layers={doc.layers ?? []}
         locked={selectedLocked}
         lockedReason={selectedLockReason}
+        onSnapCurveToHost={() => {
+          const snapped = extractNearestHostCurveMm(view, selectedNote.positionMm)
+          if (!snapped) {
+            notifyToast('附近 4.5 米内未找到道路或河道中心线。', { tone: 'info' })
+            return
+          }
+          apply(() => store.updateNote(selectedNote.id, {
+            kind: 'label',
+            curvePointsMm: snapped.curvePointsMm,
+            labelStyle: snapped.labelStyle,
+          }))
+        }}
         onUpdate={patch => {
           if ('layerId' in patch) {
             apply(() => store.setEntityLayer({ kind: 'note', id: selectedNote.id }, patch.layerId ?? null))
@@ -6559,9 +7226,10 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const minimumStoreys = quickBuilding ? Math.max(1, ...convertedStoreys(doc, frontage && selectedRoom
     ? [selectedRoom.id] : quickBuilding.roomIds).map(room => room.storeySection!.storeyNumber)) : 1
   const quickBuildingLocked = selectedLocked || housesLocked || (!!quickBuilding && isBuildingLocked(doc, quickBuilding))
-  const quickVisibility = (selectedRoom ?? selectedProp ?? selectedPath ?? selectedArea ?? selectedLight ?? selectedNote)?.visibility
+  const quickVisibility = (selectedRoom ?? selectedProp ?? selectedDecal ?? selectedPath ?? selectedArea ?? selectedLight ?? selectedNote)?.visibility
   const quickLabel = visibleSelection.length > 1 ? `已选 ${visibleSelection.length} 项`
     : selectedRoom?.mapLabel?.name || selectedRoom?.name || selectedProp?.name || selectedNote?.title
+      || (selectedDecal ? (selectedDecal.label?.trim() || DECAL_KIND_LABELS[selectedDecal.kind]) : undefined)
       || selectedArea?.mapLabel?.name || selectedPath?.mapLabel?.name || selectedOpening?.name
       || railTools.find(entry => entry.tool === (selectedPath?.kind ?? selectedOpening?.kind))?.label
       || (selectedArea ? selectedArea.kind === 'water' ? '水域' : '地形'
@@ -6612,6 +7280,14 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const spatialHandles = spatialProps && (spatialProps.tool.section === 'excavation' || spatialProps.tool.section === 'enclosure') &&
     (spatialProps.tool.drawing || spatialProps.tool.id) && spatialProps
   const showToolSettings = leftOpen && tab === 'inspect' && !viewsOpen
+  const lastFurnishRoomId = useRef<Id | undefined>(undefined)
+  useEffect(() => {
+    if (!selectedRoom || selectedRoom.id === lastFurnishRoomId.current) return
+    lastFurnishRoomId.current = selectedRoom.id
+    if (selectedRoom.carveKind === 'cavern' || selectedRoom.carveKind === 'dungeon') {
+      setFurnishPurpose(defaultFurnishPurposeForCarveKind(selectedRoom.carveKind))
+    }
+  }, [selectedRoom])
   const furnishing = isGM && selectedRoom && selectedRoom.purpose !== 'district-exterior' ? {
     purpose: furnishPurpose, onPurpose: setFurnishPurpose, onApply: () => furnishRoom(furnishPurpose),
     disabled: selectedLocked || groupLocked('props') || groupLocked('lights'),
@@ -6686,7 +7362,8 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       return <>
         {boundGround && <><span>沿用所选地面</span><button type="button" className="sw-ws-button"
           onClick={() => { setBindGroundId(undefined); setCorner(null) }}>另画地面</button></>}
-        <DistrictInlineBar mode="draw" value={{ ...districtSettings, roadId: districtRoadId }}
+        <DistrictInlineBar mode="draw" drafting={!!pointDraft} value={{ ...districtSettings, roadId: districtRoadId }}
+          resolvedWaterForm={resolvedWaterForm}
           roads={districtRoads.map((road, index) => ({ id: road.id, name: road.mapLabel?.name || `道路 ${index + 1}` }))}
           onChange={patch => {
             const next = { ...districtSettings, ...patch }
@@ -6698,6 +7375,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
             }
           }}
           onReroll={() => setDistrictSettings(current => ({ ...current, seed: (current.seed + 1) >>> 0 }))}
+          onInsert={startInsert}
           canConfirm={!!boundGround && !selectedLocked} onConfirm={() => { if (boundGround) commitDistrict(boundGround.polygonMm) }}
           onCancel={() => { editor.current?.cancelDraft(); chooseTool('select', 'districts'); canvas.current?.focus({ preventScroll: true }) }} />
       </>
@@ -6721,10 +7399,23 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       {tool === 'terrain-sculpt' && ownsTerrain && !showToolSettings &&
         <SculptQuickBar brush={sculpt} change={setSculpt} />}
       {show2D && <>
-        {painting ? !riverStroke && <Segmented label="绘制形状" choices={{ rect: '矩形', polygon: '多边形', freehand: '手绘', brush: '画笔' }}
+        {tool === 'room' ? <CarveBarControls
+          carveKind={carveKind}
+          operation={carveOp}
+          shape={carveShape}
+          brushWidthMm={carveBrushWidthMm}
+          mergeExplicit={carveMergeExplicit}
+          subterraneanBackdrop={!!activeFloor.subterraneanBackdrop}
+          onCarveKindChange={selectCarveKind}
+          onOperationChange={next => { setCarveOp(next); if (next === 'erase' && carveShape === 'circle') setCarveShape('brush') }}
+          onShapeChange={next => { setCarveShape(next); setCorner(null) }}
+          onBrushWidthChange={setCarveBrushWidthMm}
+          onMergeExplicitChange={setCarveMergeExplicit}
+          onSubterraneanChange={enabled => { apply(() => store.setFloorSubterraneanBackdrop(activeFloor.id, enabled)) }}
+        /> : painting ? !riverStroke && <Segmented label="绘制形状" choices={{ rect: '矩形', polygon: '多边形', freehand: '手绘', brush: '画笔' }}
           value={terrainShape} onChange={next => { setTerrainShape(next); setCorner(null) }} />
-          : areaTool && <Segmented label="绘制形状" choices={{ rect: '矩形', ...(tool === 'room' && { circle: '圆塔' }), polygon: '多边形', freehand: '手绘' }}
-            value={tool !== 'room' && areaShape === 'circle' ? 'rect' : areaShape}
+          : areaTool && <Segmented label="绘制形状" choices={{ rect: '矩形', polygon: '多边形', freehand: '手绘' }}
+            value={areaShape === 'circle' ? 'rect' : areaShape}
             onChange={value => { setAreaShape(value); setCorner(null) }} />}
         {painting && shapeMode === 'brush' && <label>{riverStroke ? '河宽' : '直径'} <input type="range" aria-label={riverStroke ? '河流画笔宽度' : '画笔直径'} min={250} max={6000} step={250}
           value={brushWidthMm} onChange={event => setBrushWidthMm(event.currentTarget.valueAsNumber)} />{brushWidthMm / 1000} 米</label>}
@@ -6732,8 +7423,47 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         {isPathTool(tool) && !pointDraft?.extendingPathId &&
           <Segmented label="路径形状" choices={{ polygon: '折线', freehand: '手绘' }} value={pathShape} onChange={setPathShape} />}
       </>}
-      {(tool === 'prop' || tool === 'prop-scatter') && <Segmented label="物件放置模式" choices={{ prop: '单点印章', 'prop-scatter': '撒点笔刷' }}
+      {(tool === 'prop' || tool === 'prop-scatter' || tool === 'prop-line' || tool === 'decal') && <Segmented label="物件放置模式"
+        choices={{ prop: '单点印章', 'prop-scatter': '撒点笔刷', 'prop-line': '沿线刷', decal: '故事贴花' }}
         value={tool} onChange={chooseTool} />}
+      {tool === 'prop-line' && <LinearPropControls
+        presets={LINEAR_PROP_PRESETS}
+        presetId={linearPropPresetId}
+        spacingMm={linearPropSpacingMm}
+        jitter={linearPropJitter}
+        onPresetChange={selectLinearPropPreset}
+        onSpacingChange={setLinearPropSpacingMm}
+        onJitterChange={setLinearPropJitter}
+      />}
+      {tool === 'decal' && <DecalBarControls
+        presets={STORY_DECAL_PRESETS}
+        kind={decalKind}
+        sizeScale={decalSizeScale}
+        opacity={decalOpacity}
+        rotationDeg={decalRotationDeg}
+        visibility={decalVisibility}
+        onKindChange={next => {
+          setDecalKind(next)
+          setDecalOpacity(getStoryDecalPreset(next).defaultOpacity)
+        }}
+        onSizeScaleChange={setDecalSizeScale}
+        onOpacityChange={setDecalOpacity}
+        onRotate={() => setDecalRotationDeg(deg => (deg + 45) % 360)}
+        onVisibilityChange={setDecalVisibility}
+      />}
+      {tool === 'note' && <NoteBarControls
+        mode={noteToolMode}
+        nextPinNumber={nextPinNumber}
+        pinTone={notePinTone}
+        labelStyle={noteLabelStyle}
+        labelText={noteCurveText}
+        visibility={noteScope}
+        onModeChange={setNoteToolMode}
+        onPinToneChange={setNotePinTone}
+        onLabelStyleChange={setNoteLabelStyle}
+        onLabelTextChange={setNoteCurveText}
+        onVisibilityChange={setNoteScope}
+      />}
       {tool === 'prop' && !tokenStamp && <label className="sw-check"><input type="checkbox" checked={continuous}
         onChange={event => setContinuous(event.currentTarget.checked)} />连续放置</label>}
       {!showToolSettings && renderDrawingSettings()}
@@ -6757,6 +7487,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     </>
     return <>
       {selectedDistrict && <DistrictEditBar doc={doc} store={store} district={selectedDistrict} disabled={selectedLocked}
+        resolvedWaterForm={resolvedWaterForm}
         onPreview={setGesturePreview}
         canGraft={doc.rooms.some(r => r.floorId === activeFloor.id)}
         onOperation={mode => {
@@ -6796,9 +7527,9 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
               }}><i style={{ backgroundColor: roofMaterialColors[material] }} /></button>)}
         </div>
       </>}
-      {(buildingGroup || movable.some(item => item.kind === 'prop')) &&
+      {(buildingGroup || movable.some(item => item.kind === 'prop') || !!selectedDecal) &&
         <button type="button" className="sw-button" disabled={selectedLocked} onClick={() => rotateSelection()}>
-          <RotateCw size={14} aria-hidden="true" />旋转 90°
+          <RotateCw size={14} aria-hidden="true" />{selectedDecal ? '旋转 45°' : '旋转 90°'}
         </button>}
       {quickVisibility && <button type="button" className="sw-button" aria-pressed={quickVisibility === 'gm'}
         title={quickVisibility === 'gm' ? '设为公开' : '设为秘密'} disabled={selectedLocked} onClick={toggleQuickVisibility}>
@@ -6863,7 +7594,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       {(show2D || fading === '2d') && <section className="sw-viewport-pane sw-viewport-2d" aria-label={isGM ? '2D 战术编辑' : '2D 玩家视图'}
         onPointerDownCapture={() => nav.setActiveViewport('2d')} onWheelCapture={() => nav.setActiveViewport('2d')}
         onClickCapture={() => nav.setActiveViewport('2d')} onFocusCapture={() => nav.setActiveViewport('2d')}
-        data-plan-quality={overlay ? planQuality : 'vector'} aria-busy={orthoPlan && !overlay && !threeError}
+        data-plan-quality={overlay ? planQuality : planQuality === 'sketch' ? 'sketch' : 'vector'} aria-busy={orthoPlan && !overlay && !threeError}
         data-leaving={fading === '2d' || undefined} inert={!show2D} aria-hidden={!show2D}>
         <canvas onDoubleClick={() => { if (tool === 'select') focusSelection() }}
           key={audience} ref={canvas} className="sw-canvas2d" data-tool={editingSightlines ? 'sightline' : editingFluid ?? canvasTool}
@@ -6950,6 +7681,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         </button>}
       </>}
       environment={doc.environment} clockMinute={clock.minute} atmosphere={<>
+        <div className="sw-field"><span>2D 地图风格</span>{renderMapStylePresets('快捷 2D 地图风格', true)}</div>
         <div className="sw-field"><span>氛围基调</span>{renderMoodPills('场景氛围基调')}</div>
         {renderLookStyle()}
         <div className="sw-field"><span>时段</span>
@@ -7006,6 +7738,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
 
     <ToolContextBar layout={layout} category={category} audience={audience} menus={menus}
       activeDraft={pointDraft ? {
+        controls: drawingDistrict ? renderDrawingControls() : undefined,
         pointCount: pointDraft.pointCount, canFinish: pointDraft.canFinish, onUndoPoint: undoEdit,
         onFinish: () => { editor.current?.finishDraft(); focusDrawing() },
         onCancel: () => { editor.current?.cancelDraft(); focusDrawing() },
@@ -7018,7 +7751,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         : modal === 'fill' || modal === 'district' || modal === 'scenery' || modal === 'catalog'
         ? <span role="status">正在预览生成内容</span> : undefined}
       drawingParams={isGM && tool !== 'select' ? {
-        controls: renderDrawingControls(), snapSummary, relations: doc.relations,
+        controls: drawingDistrict && pointDraft ? undefined : renderDrawingControls(), snapSummary, relations: doc.relations,
         onRelationsChange: patch => apply(() => store.setWorldRelations(patch)),
         snapOptions: <>
           <p className="sw-muted">吸附决定落笔位置。战术格距在下方「格距」设置。</p>
@@ -7048,30 +7781,63 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         : isGM && tool === 'select' && visibleSelection.length ? { label: quickLabel, actions: renderSelectionActions(), owners: selectionOwners() }
         : undefined}
       onPromoteSelection={promoteSelection} onOpenSettings={() => toggleToolSettings(true)}
+      eyedropperActive={isGM && show2D && eyedropperActive}
+      eyedropperLabel={eyedropperHover?.label ?? null}
+      onToggleEyedropper={isGM && show2D ? toggleEyedropperMode : undefined}
       emptyHint={category === 'houses' ? '从建筑拼装面板选择房型、街道样板或布景模板' : '点击选择对象 · 拖动画布平移'} />
 
-    {contextMenu && isGM && !modal && <div className="sw-context-menu" ref={menuRef} role="menu" tabIndex={-1} aria-label="画布操作"
-      onKeyDown={event => {
-        if (event.key === 'Tab') { setContextMenu(null); return }
-        if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
-        event.preventDefault()
-        const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('button:enabled'))
-        const index = buttons.indexOf(document.activeElement as HTMLButtonElement)
-        buttons[(index + (event.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length]?.focus()
-      }} onClick={event => { if ((event.target as Element).closest('button')) setContextMenu(null) }}>
-      {movable.some(item => item.kind === 'prop') && <button type="button" role="menuitem" disabled={selectedLocked} onClick={() => rotateSelection()}>旋转 90°</button>}
-      {!!movable.length && <>
-        <button type="button" role="menuitem" onClick={() => setClipboard(movable)}>复制 <kbd>Ctrl+C</kbd></button>
-        <button type="button" role="menuitem" disabled={selectedLocked} onClick={() => duplicate(movable)}>创建副本 <kbd>Ctrl+D</kbd></button>
-      </>}
-      {movable.length === 1 && <button type="button" role="menuitem" disabled={selectedLocked} onClick={() => toggleVisibility(movable[0])}>
-        {movableEntity(movable[0])?.visibility === 'gm' ? '设为公开' : '仅主持人可见'}</button>}
-      <button type="button" role="menuitem" disabled={!copied.length} onClick={() => {
-        const origin = copied.length && movableEntity(copied[0])?.positionMm
-        if (origin) duplicate(copied, { x: Math.round(contextMenu.worldMm.x - origin.x), y: Math.round(contextMenu.worldMm.y - origin.y) })
-      }}>粘贴到此位置</button>
-      {(hit || movable.length > 0) && <button type="button" role="menuitem" className="sw-danger-text" disabled={selectedLocked} onClick={deleteSelection}>删除 <kbd>Delete</kbd></button>}
+    {isGM && show2D && eyedropperActive && eyedropperHover && !modal && <div className="sw-eyedropper-cursor-pill"
+      role="status" aria-live="polite"
+      style={{ left: Math.min(eyedropperHover.clientX + 14, window.innerWidth - 220), top: Math.max(8, eyedropperHover.clientY - 34) }}>
+      <span>吸取：{eyedropperHover.label}</span>
     </div>}
+
+    {contextMenu && isGM && !modal && <CanvasContextMenu
+      x={contextMenu.clientX}
+      y={contextMenu.clientY}
+      view={view}
+      districts={doc.districts}
+      hit={contextMenu.hit}
+      hits={contextMenu.hits}
+      selectedItems={visibleSelection}
+      locked={selectedLocked}
+      canCopy={movable.length > 0 || !!selectedRoom}
+      canDuplicate={movable.length > 0 || !!selectedRoom}
+      canPaste={canPasteClipboard}
+      canRotate={buildingGroup || movable.some(item => item.kind === 'prop')}
+      canMirror={!!selectedRoom || buildingGroup || movable.length > 0}
+      canEyedropper={!!sampleEyedropperTarget(view, hit ?? contextMenu.hit, doc.districts)}
+      canReorderZ={hit?.kind === 'prop' || hit?.kind === 'terrainArea'}
+      visibilityTarget={movable.length === 1
+        ? { visibility: movableEntity(movable[0])?.visibility ?? 'public' }
+        : selectedRoom ? { visibility: selectedRoom.visibility }
+          : selectedPath ? { visibility: selectedPath.visibility }
+            : selectedArea ? { visibility: selectedArea.visibility }
+              : null}
+      canDelete={!!hit || movable.length > 0}
+      showGrid={showGrid}
+      canOnionSkin={floors.length > 1 && (!!belowFloor || !!aboveFloor)}
+      onionSkinLabel={onionSkinFloor
+        ? `洋葱皮：${effectiveOnionSkinMode === 'below' ? '下层' : '上层'} ${floorCodeLabel(onionSkinFloor.index)}`
+        : '开启跨层洋葱皮'}
+      onSelectHit={nextHit => selectHit(nextHit)}
+      onCopy={copyCurrentSelection}
+      onDuplicate={() => {
+        if (movable.length) duplicate(movable)
+        else if (selectedRoom) duplicateRoomById(selectedRoom.id)
+      }}
+      onPasteHere={() => pasteClipboardAt(contextMenu.worldMm)}
+      onRotate={() => rotateSelection()}
+      onMirror={mirrorSelection}
+      onEyedropper={() => applyEyedropperHit(hit ?? contextMenu.hit)}
+      onBringToFront={() => reorderSelectionZ('front')}
+      onSendToBack={() => reorderSelectionZ('back')}
+      onToggleVisibility={toggleQuickVisibility}
+      onDelete={deleteSelection}
+      onFitView={() => editor.current?.fitToView()}
+      onToggleGrid={() => setShowGrid(value => !value)}
+      onCycleOnionSkin={() => setOnionSkinMode(current => nextOnionSkinMode(current, !!belowFloor, !!aboveFloor))}
+      onClose={() => setContextMenu(null)} />}
 
     <ViewportRail viewMode={preparing && show2D ? '2d' : viewMode} activeViewport={nav.activeViewport}
       planQuality={planQuality} onPlanQualityChange={changePlanQuality}
@@ -7085,6 +7851,11 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         && (isGM || effects.hasGrass || effects.hasWater || effects.hasTrees || effects.hasClouds) ? setAnimateMap : undefined}
       showContours={relief === 'contours'} onContoursChange={isGM && view.floor.heightfield
         ? enabled => setRelief(enabled ? 'contours' : 'off') : undefined}
+      onionSkinMode={effectiveOnionSkinMode}
+      onionSkinLabel={onionSkinFloor ? floorCodeLabel(onionSkinFloor.index) : undefined}
+      canOnionSkinBelow={!!belowFloor}
+      canOnionSkinAbove={!!aboveFloor}
+      onOnionSkinChange={isGM && floors.length > 1 ? setOnionSkinMode : undefined}
       floorCount={floors.length} composition={composition} onCompositionChange={switchComposition}
       viewpoints={scene?.cameraViewpoints ?? []} onVisitViewpoint={id => {
         const next = scene?.cameraViewpoints.find(pose => pose.id === id)
@@ -7314,7 +8085,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         initialCutaway={roofChoice === 'cutaway'} initialWorld={composition === 'world'} initialRoofMode={roofMode}
         planSliceConfig={planSlice ? planConfig : undefined} planSpaceId={buildSpaceId}
         capture3DReady={show3D && !!activeThreePack && !threeError}
-        defaultImageEngine={show3D || planQuality !== 'vector' ? 'ortho' : 'vector'}
+        defaultImageEngine={viewMode === '3d' || isOrthoPlanQuality(planQuality) ? 'ortho' : 'vector'}
         onExportFloor={isGM && atlas?.onExportScope ? () => {
           setModal(null)
           atlas.onExportScope!({ kind: 'floor', mapId: doc.id, floorId: activeFloor.id })
