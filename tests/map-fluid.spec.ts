@@ -125,10 +125,23 @@ test('a river uses the drawn guide, width handles and same-side bank strokes in 
 test('a pool keeps its outline when a guide is added and a locked or private pool cannot leak through inspection', async ({ page }) => {
   const { canvas, stroke } = await openBlankMap(page)
   const playerCanvas = page.getByLabel('玩家战术地图')
-  const playerPixels = () => playerCanvas.evaluate(async (element: HTMLCanvasElement) => {
-    await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
-    return element.toDataURL()
-  })
+  const playerPixels = async () => {
+    await expect.poll(() => playerCanvas.evaluate((element: HTMLCanvasElement) => {
+      const rect = element.getBoundingClientRect()
+      if (!rect.width || !rect.height) return false
+      const ratio = window.devicePixelRatio || 1
+      if (Math.abs(element.width - Math.max(1, Math.round(rect.width * ratio))) > 1) return false
+      if (Math.abs(element.height - Math.max(1, Math.round(rect.height * ratio))) > 1) return false
+      if (element.hasAttribute('data-refining')) return false
+      const ctx = element.getContext('2d')
+      if (!ctx) return false
+      return ctx.getImageData(Math.floor(element.width / 2), Math.floor(element.height / 2), 1, 1).data[3] > 0
+    })).toBe(true)
+    return playerCanvas.evaluate(async (element: HTMLCanvasElement) => {
+      await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
+      return element.toDataURL()
+    })
+  }
   await button(page, '玩家').click()
   const blankPlayer = await playerPixels()
   await button(page, '主持人 GM').click()
