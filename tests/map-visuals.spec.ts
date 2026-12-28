@@ -5,6 +5,12 @@ import { allowLongThreeSequence, expectThreeReady, openStudioPanel, useSidebarLa
 
 useSidebarLayout()
 
+test.beforeEach(async ({ page }) => {
+  await page.addInitScript(() => {
+    window.localStorage.setItem('sceneweave-v2-render-profile', JSON.stringify({ preset: 'high', adaptiveFallback: false }))
+  })
+})
+
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
 const slider = (page: Page, name: string) => page.getByRole('slider', { name, exact: true })
 const metrics = (page: Page) => page.evaluate(() => window.__sceneweave3dMetrics?.())

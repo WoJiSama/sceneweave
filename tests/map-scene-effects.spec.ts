@@ -6,6 +6,12 @@ import { allowLongThreeSequence, createBlankMap, expectThreeReady, openStudioPan
 
 useSidebarLayout()
 
+test.beforeEach(async ({ page }) => {
+  await page.addInitScript(() => {
+    window.localStorage.setItem('sceneweave-v2-render-profile', JSON.stringify({ preset: 'high', adaptiveFallback: false }))
+  })
+})
+
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
 const camera = (page: Page) => page.getByRole('combobox', { name: '取景', exact: true })
 const metrics = (page: Page) => page.evaluate(() => window.__sceneweave3dMetrics?.())
